@@ -1,10 +1,19 @@
 # Genzu（源図）
 
-Java Web のソースコードから、日本の保守・改修案件でレビューできる **現行実装ベースの詳細設計書** を復元するプロジェクトです。設計書の記述から、根拠となるソースコードや設定ファイルの該当行をたどれるようにします。
+ソースコードから、日本の保守・改修案件でレビューできる **根拠付きの設計文書** を AI が作成するプロジェクトです。Java Web は初期検証例であり、対象を Java に限定しません。設計書の記述から、根拠となるソースコードや設定ファイルの該当行をたどれるようにします。
 
 > 現在は初期設計段階です。このリポジトリには、まだ実行できるアプリケーションは含まれていません。
 
-## 対象とする構成
+## 設計資料
+
+- [詳細設計 v0.2](docs/design/detailed-design-v0.2-ja.md)
+- [AI 調査・文書生成の詳細設計](docs/design/ai-generation-v0.2-ja.md)
+- [文書カタログ](docs/design/document-catalog-v0.2-ja.md)
+- [Web ワークベンチ設計](docs/design/web-workbench-v0.2-ja.md)
+
+Genzu 自体の実装言語と技術スタックは未決定です。
+
+## 初期検証の構成
 
 | 構成 | 調査する経路の例 |
 | --- | --- |
@@ -48,6 +57,6 @@ JSP や従来の構造を残した Spring Boot 移行案件も対象とします
 - [Apache Struts 1 MailReader](https://svn.apache.org/repos/asf/struts/struts1/tags/STRUTS_1_2_7/web/example/tour.html)：JSP、XML のルーティング、Java の処理のつながりを確認。
 - [Spring PetClinic Angular](https://github.com/spring-petclinic/spring-petclinic-angular) と [REST バックエンド](https://github.com/spring-petclinic/spring-petclinic-rest)：画面から API までを追跡し、同梱の OpenAPI と実装を照合。
 
-合格条件は、正しい処理を指し、記述から根拠に戻れ、根拠不足を断定しないことです。Web ベースで、利用者が指定した AI API を使える構成を想定しますが、ナレッジベース接続は初版の前提としません。
+合格条件は、正しい処理を指し、記述から根拠に戻れ、根拠不足を断定しないことです。Web ベースで、利用者が指定した AI API を使える構成を想定しますが、生成した文書は将来 RAG 知識基盤への取込に利用しますが、接続・入庫機能は今回の設計範囲に含みません。
 
 画面成果物の構成には、IPA の[機能要件の合意形成ガイド・画面編](https://www.ipa.go.jp/archive/files/000004521.pdf#page=10)を参考にしています。
