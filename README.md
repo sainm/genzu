@@ -2,9 +2,31 @@
 
 日本の複雑な既存システムから、**一度復元して、人に引き継げる日本語の設計書**を AI で作るプロジェクトです。論点の根拠を仕様やソースの固定版に戻せるようにし、交付後は受領チームが Excel を手動で維持できます。
 
-> 現在は設計・操作原型の段階です。このリポジトリに運用アプリケーションは含まれていません。
+> Rust と React/TypeScript によるローカル開発版が起動できます。現在の実装は取込・固定版・根拠・調査範囲までです。
+
+## ローカル開発版を起動
+
+リポジトリのルートで実行します。Rust 1.90 以上と Node.js 22 以上が必要です。
+
+```sh
+npm --prefix web ci
+npm --prefix web run build
+cargo run --locked --manifest-path server/Cargo.toml
+```
+
+ブラウザーで `http://127.0.0.1:4318` を開きます。Git のないフォルダー、または ZIP を展開したフォルダーを追加し、固定版として保存します。「原文を開く」で根拠 ID と SHA-256 を確認できます。別の固定版を保存しても、既存版の引用は残ります。
+
+現在は UTF-8 のテキスト資料が対象です。ZIP の直接展開、バイナリ Office/PDF、構造解析、実 Graph、AI、MCP、正式な Excel 交付は未実装です。取込上限は 2,500 ファイル・合計 16 MiB・1 ファイル 1 MiB。この段階は大規模案件の性能を保証しません。保存先は既定で `.genzu/`、上書きする場合は `GENZU_DATA_DIR` を設定します。ローカル単一利用者用なのでネットワークに公開しないでください。
+
+```sh
+cargo test --locked --manifest-path server/Cargo.toml
+cargo build --locked --manifest-path server/Cargo.toml
+python3 tests/smoke.py
+```
 
 ## 現行設計
+
+- [取込・証拠スライスの実装ノート](docs/design/implementation-intake-v0.3-ja.md)
 
 - [詳細設計 v0.3：一回の復元と引継ぎ](docs/design/detailed-design-v0.3-ja.md)
 - [開発着手仕様](docs/design/development-start-v0.3-ja.md)
@@ -18,6 +40,6 @@
 - フォルダー、ZIP、管理系からのエクスポートを入力とする。Git commit は任意の来歴で、必須ではない。
 - 構造索引と解析は AI 調査を助ける。業務仕様と実装を分け、Graph の関係も根拠を確認する。
 - 編集できる日本語設計書、根拠、残課題、照合用マニフェストを交付する。運用時の常時同期と RAG 入庫は対象外。
-- 実装言語は未確定。 Java は検証例の一つであり、製品を Java に限定しない。
+- 実装は Rust と React/TypeScript。解析対象の言語とは独立しており、Java は検証例の一つです。
 
 旧版の詳細、AI 調査、画面構成は v0.2 として履歴に残しています。矛盾する箇所は v0.3 を優先します。
