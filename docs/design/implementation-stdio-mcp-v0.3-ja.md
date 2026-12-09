@@ -2,6 +2,8 @@
 
 ## 動作する範囲
 
+これは読取スライスの実装メモ。現在はさらに既存 Snapshot の列挙、Run の作成、Graph 照会、Attempt の取得と同じ Run への草案提出に対応（署名と引数は MCP のツール一覧に掲載）。レビューと交付は Web 専用。[現在の非 AI ワークフロー](implementation-non-ai-workbench-ja.md)
+
 Web の Run ID をローカル Agent に渡し、MCP stdio で同じ Run、固定版の資料範囲、検索結果、原文と Evidence ID を確認できる。Rust の単一バイナリは引数なしで HTTP を提供し、`mcp` 引数で stdio を提供する。両者は同じ Rust の Repository と同じローカルデータディレクトリを使用する。プロトコルは公式 Rust SDK（rmcp）で処理する。
 
 | Tool | 引数 | 出力 |
@@ -48,4 +50,4 @@ Web の Run ID をローカル Agent に渡し、MCP stdio で同じ Run、固�
 node tests/workbench-mcp.cjs
 ```
 
-この検証は MCP プロトコルと Web の連携確認であり、VS Code Copilot の実機確認ではない。本番の Run 取得権・期限管理、Agent からの Run 作成と草案提出、Web での承認、Graph、AI 内蔵実行、正式な Excel/ZIP 交付は後続実装。
+この検証は MCP プロトコルと Web の連携確認であり、VS Code Copilot の実機確認ではない。AI 内蔵実行は対象外。企業向け認証・権限管理と実クライアントの受入は、このローカル実装では提供・検証していない。

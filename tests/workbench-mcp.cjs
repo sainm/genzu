@@ -36,7 +36,7 @@ async function main() {
     await page.goto(url);
     await page.locator('input[webkitdirectory]').setInputFiles(groupA);
     await page.getByText('1 件を準備中').waitFor();
-    await page.getByLabel('ソース群 ID').fill('source-02');
+    await page.getByLabel('ソース群 ID', {exact:true}).fill('source-02');
     await page.locator('input[webkitdirectory]').setInputFiles(groupB);
     await page.getByText('2 件を準備中').waitFor();
     const saved = page.waitForResponse(r => r.url().endsWith(api + '/snapshots') && r.request().method() === 'POST' && r.ok());
@@ -83,7 +83,16 @@ async function main() {
     assert.ok(init.result.capabilities.tools);
     await rpc('notifications/initialized', {}, true);
     const list = (await rpc('tools/list')).result.tools;
-    assert.deepEqual(list.map(x => x.name).sort(), ['genzu_get_run', 'genzu_list_sources', 'genzu_read_source', 'genzu_search_source']);
+    assert.deepEqual(list.map(x => x.name).sort(), ['genzu_claim_run', 'genzu_create_run', 'genzu_get_run', 'genzu_list_snapshots', 'genzu_list_sources', 'genzu_query_graph', 'genzu_read_source', 'genzu_search_source', 'genzu_submit_draft']);
+    const ctx = page.request;
+    const http = async (suffix, payload, expected = 200) => {
+      const res = await ctx.fetch(url + api + '/runs/' + run.runId + suffix, {
+        method: payload === undefined ? 'GET' : 'POST', headers: {'X-Genzu-Local': '1'},
+        ...(payload === undefined ? {} : {data: payload}),
+      });
+      assert.equal(res.status(), expected, `${suffix}: ${await res.text()}`);
+      return res;
+    };
     async function tool(name, args, err = false) {
       const response = await rpc('tools/call', {name, arguments: {runId: run.runId, ...args}});
       assert.ok(response.result, JSON.stringify(response));
@@ -115,10 +124,65 @@ async function main() {
     assert.notEqual(different.snapshotId, snap.snapshotId);
     assert.equal((await tool('genzu_read_source', {...args, sourceId: different.files[0].sourceId}, true)).code, 'not_found');
     assert.deepEqual((await tool('genzu_read_source', args)).evidence, quoted);
+    // Local Agent route and human-only approval/exports.
+    const snapshotList = (await rpc('tools/call', {name:'genzu_list_snapshots', arguments:{}})).result.structuredContent;
+    assert.ok(snapshotList.items.includes(snap.snapshotId));
+    const agentRun = (await rpc('tools/call', {name:'genzu_create_run', arguments:{
+      snapshotId:snap.snapshotId, target:'Agent 起点の別件', idempotencyKey:'agent-creates-run',
+    }})).result.structuredContent;
+    assert.notEqual(agentRun.run.runId, run.runId);
+    assert.equal(agentRun.workflow.state, 'scope_frozen');
+    await page.goto(url + agentRun.runPath);
+    await page.getByRole('link', {name: 'この Run のリンク'}).waitFor();
+    assert.equal(await page.getByRole('link', {name: 'この Run のリンク'}).getAttribute('href'), `/?run=${agentRun.run.runId}#run`);
+    await page.goto(url + runLink);
+    const claim = await tool('genzu_claim_run', {change:{expectedRevision:0,idempotencyKey:'claim-1'}});
+    assert.equal(claim.workflow.state, 'investigating');
+    const publicClaim = await (await http('/workflow')).json();
+    assert.equal(publicClaim.revision, 1);
+    assert.equal(JSON.stringify(publicClaim).includes(claim.attemptId), false);
+    assert.equal((await tool('genzu_claim_run', {change:{expectedRevision:0,idempotencyKey:'claim-2'}}, true)).code, 'conflict');
+    const statements = [
+      {id:'s1',profileId:'business_rule',sectionId:'条件',text:'出荷条件を確認する',status:'observed',
+       sourceRefs:[{...args,evidenceId:quoted.evidenceId,side:'implementation'}]},
+      {id:'s2',profileId:'implementation_map',sectionId:'例外',text:'旧エンコード資料の規則は未確認',
+       status:'unresolved',reason:'別途原本確認が必要',sourceRefs:[]},
+    ];
+    const proposed = {attemptId:claim.attemptId,draft:{expectedRevision:1,idempotencyKey:'draft-1',statements}};
+    assert.equal((await tool('genzu_submit_draft', {...proposed,attemptId:'wrong'}, true)).code,'conflict');
+    const badProof = structuredClone(proposed);
+    badProof.draft.statements[0].sourceRefs[0].evidenceId = '1'.repeat(64);
+    assert.equal((await tool('genzu_submit_draft', badProof, true)).code,'invalid_request');
+    const submitted = await tool('genzu_submit_draft', proposed);
+    assert.deepEqual(await tool('genzu_submit_draft', proposed), submitted);
+    assert.equal(submitted.workflow.state, 'review_ready');
+    assert.equal(submitted.workflow.draft.origin, 'agent');
+    await http('/export?kind=handoff&revision=2', undefined, 409);
+    assert.equal((await http('/export?kind=draft&revision=2')).headers()['content-type'], 'application/zip');
+    await page.goto(url + submitted.reviewPath);
+    await page.getByText('出荷条件を確認する', {exact:true}).waitFor();
+    const review = {expectedRevision:2,idempotencyKey:'approve-1',reviewer:'検証担当',
+      decisions:[{statementId:'s1',decision:'confirmed'},
+        {statementId:'s2',decision:'deferred',reason:'元資料を保管先で確認',nextOwner:'運用担当',nextAction:'規則を原本で照合'}]};
+    await http('/review', {...review,decisions:[review.decisions[0],{statementId:'s2',decision:'confirmed'}]}, 422);
+    const approved = await (await http('/review', review)).json();
+    assert.equal(approved.state, 'reviewed');
+    const final = await http('/export?kind=handoff&revision=3');
+    assert.equal(final.headers()['content-type'],'application/zip');
+    const bytes = await final.body();
+    assert.equal(bytes.subarray(0,4).toString('hex'),'504b0304');
+    if (process.env.GENZU_TEST_EXPORT) await writeFile(process.env.GENZU_TEST_EXPORT, bytes);
+    const reopened = await (await http('/reopen',{expectedRevision:3,idempotencyKey:'correction-1'})).json();
+    assert.equal(reopened.state,'scope_frozen');
+    const retryClaim = await tool('genzu_claim_run', {change:{expectedRevision:4,idempotencyKey:'claim-again'}});
+    await http('/cancel',{expectedRevision:5,idempotencyKey:'cancel-1'});
+    const late = {...proposed,attemptId:retryClaim.attemptId,draft:{...proposed.draft,expectedRevision:5,idempotencyKey:'late-1'}};
+    assert.equal((await tool('genzu_submit_draft', late, true)).code,'conflict');
+    assert.equal((await (await http('/workflow')).json()).state, 'cancelled');
     await unlink(path.join(data, 'workspace', 'blobs', locator.file.contentHash));
     assert.equal((await tool('genzu_search_source', {query: 'unique text'}, true)).code, 'source_unavailable');
     assert.deepEqual(pageErrors, []);
-    console.log('Passed: real Chromium import of two folders, receipt persistence, deep link, and MCP JSON-RPC tools sharing the same Run, Snapshot and Evidence.');
+    console.log('Passed: real Chromium import of two folders, receipt persistence, MCP Run handoff, quote guards, human review, ZIP gate and cancellation.');
   } finally {
     await browser?.close();
     for (const process of [agent, server]) {
@@ -130,5 +194,5 @@ async function main() {
     await rm(tmp, {recursive: true, force: true});
   }
 }
-const timeout = setTimeout(() => { console.error('MCP/workbench test timed out'); process.exitCode = 1; process.exit(); }, 80_000);
+const timeout = setTimeout(() => { console.error('MCP/workbench test timed out'); process.exitCode = 1; process.exit(); }, 120_000);
 main().catch(err => { console.error(err); process.exitCode = 1; }).finally(() => clearTimeout(timeout));

@@ -1,0 +1,65 @@
+// Real Chromium flow: fixed Run -> structure -> source locator -> original Evidence.
+const assert = require('node:assert/strict');
+const {once} = require('node:events');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const {spawn} = require('node:child_process');
+const {createInterface} = require('node:readline');
+const {chromium} = require('playwright');
+
+const root = path.resolve(__dirname, '..');
+const binary = path.join(root, 'server', 'target', 'debug', process.platform === 'win32' ? 'genzu.exe' : 'genzu');
+const api = '/api/v1/projects/workspace';
+
+async function main() {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'genzu-source-structure-'));
+  let server, browser;
+  try {
+    server = spawn(binary, {cwd: root, env: {...process.env, GENZU_PORT:'0', GENZU_DATA_DIR:tmp}, stdio:['ignore','pipe','inherit']});
+    const [line] = await once(createInterface({input:server.stdout}), 'line');
+    const url = line.replace('Genzu: ', '');
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+    const headers = {'X-Genzu-Local':'1','Content-Type':'application/json'};
+    async function write(path, data) {
+      const response = await fetch(url+api+path,{method:'POST',headers,body:JSON.stringify(data)});
+      assert.ok(response.ok, await response.clone().text());
+      return response.json();
+    }
+    const snapshot = await write('/snapshots',{files:[
+      {sourceSetId:'legacy',relativePath:'views/order.jsp',text:'<html:form\n  action="/order">\n</html:form>'},
+      {sourceSetId:'legacy',relativePath:'WEB-INF/struts-config.xml',text:'<action path="/order" type="example.Order"/>'},
+      {sourceSetId:'modern',relativePath:'Order.java',text:'@GetMapping(\n path = "/orders/{id}")'},
+      {sourceSetId:'modern',relativePath:'order.py',text:"@router.post(target + '/dynamic')"},
+    ],excluded:[]});
+    const run = await write('/runs',{snapshotId:snapshot.snapshotId,target:'注文',idempotencyKey:'structure-browser-1'});
+    browser = await chromium.launch({executablePath: process.env.CHROMIUM_BIN || undefined});
+    const page = await browser.newPage();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(url+'/?run='+run.runId+'#structure');
+    await page.getByRole('button',{name:'構造を抽出'}).click();
+    const section = page.locator('#structure');
+    await section.getByText('同一パス候補（実行時の接続は未確認） 1 件',{exact:true}).waitFor();
+    await section.getByText('未解決：単一の文字列定数として確認できない',{exact:true}).waitFor();
+    await section.getByLabel('宣言値／ファイルで絞る').fill('/orders/{id}');
+    const quote = page.waitForResponse(response=>response.url().endsWith('/read') && response.status() === 200);
+    await section.getByRole('button',{name:'modern / Order.java:1–2'}).click();
+    const evidence = await (await quote).json();
+    assert.equal(evidence.snapshotId,snapshot.snapshotId);
+    assert.equal(evidence.startLine,1);
+    assert.equal(evidence.endLine,2);
+    assert.match(evidence.excerpt,/path = "\/orders\/\{id\}"/);
+    assert.match(evidence.evidenceId,/^[a-f0-9]{64}$/);
+    assert.deepEqual(errors,[]);
+    console.log('Passed: real browser structural index, candidate/unknown separation, filters, and fixed-version Evidence click.');
+  } finally {
+    await browser?.close();
+    if (server && server.exitCode === null && server.signalCode === null) {
+      const done=once(server,'exit'); server.kill(); await done;
+    }
+    await fs.rm(tmp,{recursive:true,force:true});
+  }
+}
+const timeout = setTimeout(()=>{console.error('Structure browser test timed out');process.exit(1);},45000);
+main().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>clearTimeout(timeout));

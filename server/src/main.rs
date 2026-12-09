@@ -2,8 +2,8 @@ mod mcp;
 
 use axum::{
     Json, Router,
-    body::Body,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -12,6 +12,13 @@ use axum::{
 use genzu::{
     Error, Evidence, Import, NewRun, ReadRequest, Repository, Run, Search, SearchRequest, Snapshot,
 };
+use genzu::{
+    archive::MAX_ARCHIVE_BYTES,
+    business_graph::{Graph, GraphQuery, GraphResult, SaveGraph},
+    handoff::OutputKind,
+    workflow::{Change, ReviewInput, Submit, Workflow},
+};
+use serde::Deserialize;
 use serde_json::json;
 use std::{env, io, net::Ipv4Addr, path::PathBuf};
 use tokio::net::TcpListener;
@@ -37,7 +44,7 @@ impl IntoResponse for ApiError {
             Error::Conflict => (
                 StatusCode::CONFLICT,
                 "conflict",
-                "同じ識別子に異なるデータがあります",
+                "状態・版番号・識別子が一致しません。最新の状態を確認してください",
             ),
             Error::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -91,6 +98,11 @@ async fn imports(
     Path(p): Path<String>,
     Json(x): Json<Import>,
 ) -> Api<Snapshot> {
+    if x.files.iter().any(|f| f.archive_origin.is_some()) {
+        return Err(ApiError(Error::Invalid(
+            "ZIP の原本情報はサーバーが計算します",
+        )));
+    }
     work(move || a.repo.import(&p, x)).await
 }
 async fn list(State(a): State<App>, Path(p): Path<String>) -> Api<Vec<String>> {
@@ -122,6 +134,128 @@ async fn create_run(
 }
 async fn run(State(a): State<App>, Path((p, id)): Path<(String, String)>) -> Api<Run> {
     work(move || a.repo.run(&p, &id)).await
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ArchiveQuery {
+    #[serde(default)]
+    cp932: bool,
+    base_snapshot_id: Option<String>,
+}
+async fn archive(
+    State(a): State<App>,
+    Path((p, group)): Path<(String, String)>,
+    Query(q): Query<ArchiveQuery>,
+    bytes: Bytes,
+) -> Api<Snapshot> {
+    work(move || {
+        let added = genzu::archive::decode_zip(&group, &bytes, q.cp932)?;
+        match q.base_snapshot_id {
+            Some(id) => a.repo.extend_snapshot(&p, &id, &group, added),
+            None => a.repo.import(&p, added),
+        }
+    })
+    .await
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowQuery {
+    revision: Option<u64>,
+}
+async fn workflow(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Query(q): Query<WorkflowQuery>,
+) -> Api<Workflow> {
+    work(move || match q.revision {
+        Some(revision) => a.repo.workflow_at(&p, &id, revision),
+        None => a.repo.workflow(&p, &id),
+    })
+    .await
+}
+async fn draft(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<Submit>,
+) -> Api<Workflow> {
+    work(move || a.repo.submit(&p, &id, x, None)).await
+}
+async fn review(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<ReviewInput>,
+) -> Api<Workflow> {
+    work(move || a.repo.review(&p, &id, x)).await
+}
+async fn cancel(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<Change>,
+) -> Api<Workflow> {
+    work(move || a.repo.end_or_reopen(&p, &id, x, false)).await
+}
+async fn reopen(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<Change>,
+) -> Api<Workflow> {
+    work(move || a.repo.end_or_reopen(&p, &id, x, true)).await
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportQuery {
+    kind: OutputKind,
+    revision: u64,
+}
+async fn export(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Query(q): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    let is_handoff = matches!(q.kind, OutputKind::Handoff);
+    let bytes = tokio::task::spawn_blocking(move || a.repo.delivery(&p, &id, q.revision, q.kind))
+        .await
+        .map_err(|_| ApiError(Error::Unavailable))?
+        .map_err(ApiError)?;
+    let name = if is_handoff {
+        "genzu-handoff.zip"
+    } else {
+        "genzu-draft.zip"
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/zip"),
+            (
+                header::CONTENT_DISPOSITION,
+                &format!("attachment; filename={name}"),
+            ),
+        ],
+        Body::from(bytes),
+    )
+        .into_response())
+}
+async fn graph(State(a): State<App>, Path((p, id)): Path<(String, String)>) -> Api<Graph> {
+    work(move || a.repo.graph(&p, &id)).await
+}
+async fn save_graph(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<SaveGraph>,
+) -> Api<Graph> {
+    work(move || a.repo.save_graph(&p, &id, x)).await
+}
+async fn query_graph(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<GraphQuery>,
+) -> Api<GraphResult> {
+    work(move || a.repo.query_graph(&p, &id, x)).await
+}
+async fn structure(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+) -> Api<genzu::structure::Structure> {
+    work(move || a.repo.structure(&p, &id)).await
 }
 async fn static_file(dir: PathBuf, name: String, mime: &'static str) -> Response {
     tokio::task::spawn_blocking(move || match std::fs::read(dir.join(name)) {
@@ -191,7 +325,7 @@ async fn main() -> io::Result<()> {
         .route("/assets/{name}", get(asset))
         .route(
             "/api/v1/health",
-            get(|| async { Json(json!({"status":"ok","stage":"intake"})) }),
+            get(|| async { Json(json!({"status":"ok","stage":"non_ai_workbench"})) }),
         )
         .route(
             "/api/v1/projects/{project}/snapshots",
@@ -208,6 +342,31 @@ async fn main() -> io::Result<()> {
         )
         .route("/api/v1/projects/{project}/runs", post(create_run))
         .route("/api/v1/projects/{project}/runs/{id}", get(run))
+        .route(
+            "/api/v1/projects/{project}/archive/{source_set}",
+            post(archive).layer(DefaultBodyLimit::max(MAX_ARCHIVE_BYTES)),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/workflow",
+            get(workflow),
+        )
+        .route("/api/v1/projects/{project}/runs/{id}/draft", post(draft))
+        .route("/api/v1/projects/{project}/runs/{id}/review", post(review))
+        .route("/api/v1/projects/{project}/runs/{id}/cancel", post(cancel))
+        .route("/api/v1/projects/{project}/runs/{id}/reopen", post(reopen))
+        .route("/api/v1/projects/{project}/runs/{id}/export", get(export))
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/graph",
+            get(graph).post(save_graph),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/graph/query",
+            post(query_graph),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/structure",
+            get(structure),
+        )
         .layer(DefaultBodyLimit::max(36 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app);

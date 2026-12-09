@@ -1,0 +1,77 @@
+// Real Chromium -> built React -> Rust archive route; no model needed.
+const assert = require('node:assert/strict');
+const { spawn, execFileSync } = require('node:child_process');
+const { once } = require('node:events');
+const { mkdtemp, rm } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
+const { createInterface } = require('node:readline');
+const { chromium } = require('playwright');
+
+const ROOT = path.resolve(__dirname, '..');
+const binary = path.join(ROOT, 'server/target/debug', process.platform === 'win32' ? 'genzu.exe' : 'genzu');
+
+async function main() {
+  const tmp = await mkdtemp(path.join(tmpdir(), 'genzu-zip-browser-'));
+  const zip = path.join(tmp, 'source.zip');
+  let browser, server;
+  try {
+    execFileSync('python3', ['-c', [
+      'import sys, zipfile',
+      'with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:',
+      '    z.writestr("app/start.ts", b"export const active = true;\\n")',
+      '    z.writestr("設計/発送.txt", "出荷条件：保留".encode("cp932"))',
+    ].join('\n'), zip]);
+    server = spawn(binary, [], {
+      cwd: ROOT,
+      env: { ...process.env, GENZU_PORT: '0', GENZU_DATA_DIR: path.join(tmp, 'data') },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const [line] = await once(createInterface({ input: server.stdout }), 'line');
+    const url = line.replace('Genzu: ', '');
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+    browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || undefined });
+    const page = await browser.newPage();
+    const pageErrors = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await page.goto(url);
+    await page.getByText('ZIP から固定版を作る', { exact: true }).click();
+    const file = page.getByLabel('ZIP ファイル', { exact: true });
+    const encoding = page.getByLabel('Windows-31J（CP932）を許可');
+    const button = page.getByRole('button', { name: 'ZIP を取り込む' });
+    await file.setInputFiles(zip);
+    await button.click();
+    await page.getByText('ZIP を固定版として保存しました。索引 1 件、除外 1 件。').waitFor();
+    await page.getByText('索引対象外の資料 1 件', { exact: true }).click();
+    await page.getByText('archive-01 / 設計/発送.txt', { exact: false }).waitFor();
+
+    await encoding.check();
+    await file.setInputFiles(zip);
+    await button.click();
+    await page.getByText('ZIP を固定版として保存しました。索引 2 件、除外 0 件。').waitFor();
+    assert.ok(await encoding.isChecked());
+    await page.getByLabel('検索語').fill('出荷条件');
+    await page.getByRole('button', { name: '検索', exact: true }).click();
+    await page.getByText('出荷条件：保留', { exact: true }).waitFor();
+    const merge = page.getByLabel('選択中の固定版に資料群を加える（新しい固定版）');
+    assert.equal(await merge.isChecked(), false, 'merging must be opt-in');
+    await page.getByLabel('ZIP のソース群 ID').fill('archive-02');
+    await merge.check();
+    await file.setInputFiles(zip);
+    await button.click();
+    await page.getByText('ZIP を固定版として保存しました。索引 4 件、除外 0 件。').waitFor();
+    assert.equal(await merge.isChecked(), false);
+    assert.deepEqual(pageErrors, []);
+    console.log('Passed: Chromium ZIP upload, visible exclusions, explicit CP932 and search of the normalized source.');
+  } finally {
+    await browser?.close();
+    if (server && server.exitCode === null && server.signalCode === null) {
+      const exit = once(server, 'exit');
+      server.kill();
+      await exit;
+    }
+    await rm(tmp, { recursive: true, force: true });
+  }
+}
+const timeout = setTimeout(() => { console.error('ZIP browser test timed out'); process.exit(1); }, 80_000);
+main().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => clearTimeout(timeout));

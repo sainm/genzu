@@ -58,7 +58,7 @@ def main():
             call(url, "/api/v1/health", headers={"Origin":"https://other.example"}, status=403)
             call(url, "/api/v1/health", headers={"Host":"other.example"}, status=403)
             call(url, "/api/v1/health", headers={"X-Genzu-Local":"0"}, status=403)
-            assert call(url, "/api/v1/health") == {"status":"ok","stage":"intake"}
+            assert call(url, "/api/v1/health") == {"status":"ok","stage":"non_ai_workbench"}
 
             f = {"sourceSetId": "business", "relativePath": "注文.md", "text": "業務条件\r\n出荷できない\r\n"}
             g = {"sourceSetId": "implementation", "relativePath": "注文.md", "text": "処理\n出荷条件\n"}

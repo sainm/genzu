@@ -2,7 +2,7 @@
 
 日本の複雑な既存システムから、**一度復元して、人に引き継げる日本語の設計書**を AI で作るプロジェクトです。論点の根拠を仕様やソースの固定版に戻せるようにし、交付後は受領チームが Excel を手動で維持できます。
 
-> Rust と React/TypeScript によるローカル開発版が起動できます。取込・固定版・根拠・調査範囲と、ローカル Agent の読取専用 MCP が動作します。
+> Rust と React/TypeScript によるローカル開発版が起動できます。モデル接続なしで取込・根拠照合・草案・レビュー・日本語 XLSX/ZIP 交付まで操作できます。
 
 ## ローカル開発版を起動
 
@@ -14,9 +14,14 @@ npm --prefix web run build
 cargo run --locked --manifest-path server/Cargo.toml
 ```
 
-ブラウザーで `http://127.0.0.1:4318` を開きます。Git のないフォルダー、または ZIP を展開したフォルダーを追加し、固定版として保存します。「原文を開く」で根拠 ID と SHA-256 を確認できます。別の固定版を保存しても、既存版の引用は残ります。
+ブラウザーで `http://127.0.0.1:4318` を開き、次の順に操作します。
 
-現在は UTF-8 のテキスト資料が対象です。ZIP の直接展開、バイナリ Office/PDF、構造解析、実 Graph、内蔵 AI、Agent 草案の書戻し、正式な Excel 交付は未実装です。取込上限は 2,500 ファイル・合計 16 MiB・1 ファイル 1 MiB。この段階は大規模案件の性能を保証しません。保存先は既定で `.genzu/`、上書きする場合は `GENZU_DATA_DIR` を設定します。ローカル単一利用者用なのでネットワークに公開しないでください。
+1. Git のないフォルダー、ファイル、または ZIP を取り込みます。索引外の資料と理由は固定版に残ります。
+2. 固定 Run を作り、原文検索・構造アンカー・業務関係図から根拠を確認します。
+3. Web で設計書草案を入力するか、外部クライアントから MCP で同じ Run に提出します。
+4. 人が確認または理由付きで留保し、日本語 XLSX・台帳・残課題・ハッシュ一覧の ZIP をダウンロードします。
+
+テキストは UTF-8、ZIP は利用者が明示した場合に Windows-31J にも対応します。直接取込は 2,500 ファイル・合計 16 MiB・1 ファイル 1 MiB まで。未対応の Office/PDF は除外として残ります。実企業ソースでの性能、VS Code Copilot 実機、各社テンプレートの忠実出力は未検証または範囲外です。保存先は既定で `.genzu/`。ローカル単一利用者用でネットワークに公開しないでください。
 
 ```sh
 cargo test --locked --manifest-path server/Cargo.toml
@@ -24,7 +29,7 @@ cargo build --locked --manifest-path server/Cargo.toml
 python3 tests/smoke.py
 ```
 
-## ローカル Agent と同じ Run を参照
+## ローカル Agent と同じ Run を参照・提出
 
 Web で Run を作り、表示された ID をローカル Agent に渡します。MCP は `genzu mcp` で起動し、Web と同じ既存の `GENZU_DATA_DIR` を絶対パスで指定します。検索範囲と除外資料は区別され、Agent の引用は Web と同じ Evidence ID になります。
 
@@ -33,6 +38,11 @@ Web で Run を作り、表示された ID をローカル Agent に渡します
 
 ## 現行設計
 
+- [非 AI ワークベンチの実装と運用](docs/design/implementation-non-ai-workbench-ja.md)
+- [ZIP 取込](docs/design/implementation-archive-ja.md)
+- [構造アンカー](docs/design/implementation-structure-ja.md)
+- [業務関係図](docs/design/implementation-graph-ja.md)
+- [オフライン交付](docs/design/implementation-handoff-ja.md)
 - [取込・証拠スライスの実装ノート](docs/design/implementation-intake-v0.3-ja.md)
 
 - [詳細設計 v0.3：一回の復元と引継ぎ](docs/design/detailed-design-v0.3-ja.md)

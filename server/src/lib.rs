@@ -1,3 +1,9 @@
+pub mod archive;
+pub mod business_graph;
+mod delivery;
+pub mod handoff;
+pub mod structure;
+pub mod workflow;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -55,6 +61,14 @@ pub struct InputFile {
     pub source_set_id: String,
     pub relative_path: String,
     pub text: String,
+    #[serde(default)]
+    pub archive_origin: Option<ArchiveOrigin>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArchiveOrigin {
+    pub encoding: String,
+    pub original_sha256: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +79,8 @@ pub struct FileMeta {
     pub content_hash: String,
     pub bytes: usize,
     pub lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_origin: Option<ArchiveOrigin>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -182,6 +198,16 @@ impl Repository {
             if !keys.insert((f.source_set_id.clone(), f.relative_path.clone())) {
                 return Err(Error::Invalid("同一ソース群に同じパスがあります"));
             }
+            if let Some(origin) = &f.archive_origin {
+                hash_id(&origin.original_sha256)?;
+                if !matches!(origin.encoding.as_str(), "utf-8" | "windows-31j")
+                    || (origin.encoding == "utf-8" && digest(&f.text) != origin.original_sha256)
+                {
+                    return Err(Error::Invalid(
+                        "取込時の文字コードまたは原本ハッシュが不正です",
+                    ));
+                }
+            }
             let meta = FileMeta {
                 source_id: digest(format!("{}\0{}", f.source_set_id, f.relative_path)),
                 source_set_id: f.source_set_id,
@@ -189,6 +215,7 @@ impl Repository {
                 content_hash: digest(&f.text),
                 bytes: f.text.len(),
                 lines: f.text.lines().count(),
+                archive_origin: f.archive_origin,
             };
             inventory.push((meta, f.text));
         }
@@ -233,6 +260,46 @@ impl Repository {
             &snapshot,
         )?;
         Ok(snapshot)
+    }
+
+    pub fn extend_snapshot(
+        &self,
+        project: &str,
+        id: &str,
+        group: &str,
+        mut added: Import,
+    ) -> Result<Snapshot> {
+        slug(group)?;
+        let prior = self.snapshot(project, id)?;
+        let mut exclusions = prior.excluded.ok_or(Error::Invalid(
+            "取込範囲の記録がない旧版には追加できません。元資料を再取込してください",
+        ))?;
+        if prior.files.iter().any(|f| f.source_set_id == group)
+            || exclusions.iter().any(|f| f.source_set_id == group)
+        {
+            return Err(Error::Invalid("同じソース群 ID を上書きできません"));
+        }
+        if prior.files.len() + added.files.len() > MAX_FILES
+            || prior.files.iter().map(|f| f.bytes).sum::<usize>()
+                + added.files.iter().map(|f| f.text.len()).sum::<usize>()
+                > MAX_SOURCE_BYTES
+        {
+            return Err(Error::Invalid(
+                "追加後のファイル数または資料サイズが上限を超えます",
+            ));
+        }
+        for file in prior.files {
+            let text = self.content(project, &file)?;
+            added.files.push(InputFile {
+                source_set_id: file.source_set_id,
+                relative_path: file.relative_path,
+                text,
+                archive_origin: file.archive_origin,
+            });
+        }
+        exclusions.append(&mut added.excluded.take().unwrap_or_default());
+        added.excluded = Some(exclusions);
+        self.import(project, added)
     }
 
     pub fn snapshot(&self, project: &str, id: &str) -> Result<Snapshot> {

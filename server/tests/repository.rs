@@ -21,6 +21,7 @@ fn immutable_snapshot_is_content_addressed_and_project_scoped() {
             source_set_id: "spec".into(),
             relative_path: "出荷.md".into(),
             text: body.into(),
+            archive_origin: None,
         }],
     };
     let original = repo.import("one", input("規則\r\n旧版\r\n")).unwrap();

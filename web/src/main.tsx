@@ -1,6 +1,10 @@
 import { StrictMode, useEffect, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
+import RunReview from './RunReview';
+import BusinessGraph from './BusinessGraph';
+import SourceStructure from './SourceStructure';
+import { ArchiveImport } from './ArchiveImport';
 
 type Source = { sourceId: string; sourceSetId: string; relativePath: string; bytes: number; lines: number; contentHash: string };
 type Snapshot = { snapshotId: string; files: Source[]; excluded?: Excluded[] };
@@ -101,6 +105,20 @@ function App() {
     setRoots(previous => [...new Set([...previous, s.snapshotId])]);
     setMessage('固定版を保存しました。');
   }
+  function imported(s: Snapshot) {
+    showSnapshot(s);
+    setRoots(previous => [...new Set([...previous, s.snapshotId])]);
+    setMessage('ZIP の資料を固定版に保存しました。');
+  }
+  function openEvidence(sourceId: string, startLine: number, endLine: number) {
+    const f = snap?.files.find(x => x.sourceId === sourceId);
+    if (!f || !snap) return;
+    selectFile(f, startLine); setEnd(endLine);
+    void handling(async () => {
+      setEvidence(await api<Evidence>(`/snapshots/${snap.snapshotId}/read`, {sourceId,startLine,endLine}));
+      document.getElementById('evidence')?.scrollIntoView({behavior: 'smooth'});
+    });
+  }
   async function search(e: FormEvent) {
     e.preventDefault();
     if (!snap) return;
@@ -139,8 +157,8 @@ function App() {
   return <div className="shell">
     <aside className="rail">
       <div className="logo"><span>源</span><div><strong>Genzu</strong><small>復元・引継ぎ</small></div></div>
-      <nav aria-label="ワークフロー"><a href="#intake">01　ソース取込</a><a href="#evidence">02　原文と根拠</a><a href="#run">03　調査範囲</a></nav>
-      <footer>ローカル開発版<br/>MCP 原文調査 · ローカル</footer>
+      <nav aria-label="ワークフロー"><a href="#intake">01　ソース取込</a><a href="#evidence">02　原文と根拠</a><a href="#run">03　調査範囲</a><a href="#review">04　草案・レビュー</a><a href="#graph">05　業務関係図</a><a href="#source-structure">06　実装構造</a></nav>
+      <footer>ローカル開発版<br/>非 AI ワークベンチ · ローカル</footer>
     </aside>
     <main>
       <header className="hero"><div className="eyebrow">GENZU / SOURCE WORKSPACE</div><h1>復元の根拠を固定する</h1><p>Git なしのソースから、異なる版を混ぜずに資料と引用を準備します。</p></header>
@@ -148,7 +166,7 @@ function App() {
       <div className="grid">
         <section className="panel" id="intake" aria-labelledby="intake-title">
           <div className="tag">01 / INTAKE</div><h2 id="intake-title">ソースを取り込む</h2>
-          <p>フォルダーや解凍済みのエクスポートを選択します。複数のソース群を一つの固定版にまとめられます。</p>
+          <p>フォルダー、ファイル、ZIP を取込めます。複数のソース群は一つの固定版にまとめられます。</p>
           <label>ソース群 ID<input value={sourceSet} disabled={busy} onChange={e => setSourceSet(e.target.value)}/></label>
           <div className="actions">
             <label className="upload">フォルダーを追加<input type="file" multiple {...folderAttributes} disabled={busy} onChange={e => {
@@ -162,6 +180,7 @@ function App() {
           </div>
           <div className="actions"><span>{queued.length} 件を準備中</span><button disabled={busy || !queued.length} onClick={() => void handling(importNow)}>固定版として保存</button><button className="secondary" disabled={busy || (!queued.length && !skipped.length)} onClick={() => {setQueued([]); setSkipped([]);}}>選択をクリア</button></div>
           {skipped.length > 0 && <Exclusions list={skipped} />}
+          <ArchiveImport busy={busy} onImported={imported} baseSnapshotId={snap?.excluded ? snap.snapshotId : undefined}/>
         </section>
         <section className="panel">
           <div className="tag">SNAPSHOT</div><h2>固定済みの資料</h2>
@@ -194,11 +213,16 @@ function App() {
         </>}
       </section>
       <section className="panel" id="run">
-        <div className="tag">03 / RUN</div><h2>調査範囲を固定する</h2><p>選んだ固定版で調査記録を作り、同じ Run をローカル Agent の MCP で読み出せます。</p>
+        <div className="tag">03 / RUN</div><h2>調査範囲を固定する</h2><p>選んだ固定版で調査記録を作り、同じ Run をローカル Agent の MCP から調査・草案提出できます。AI 生成は内蔵していません。</p>
         <form onSubmit={freeze} className="filter"><label>調査対象<input value={target} onChange={e=>setTarget(e.target.value)} maxLength={160} required/></label><button disabled={!snap || busy}>Run を作成</button></form>
         <form className="filter" onSubmit={e => { e.preventDefault(); void handling(() => openRun(lookupId.trim())); }}><label>Run ID で開く<input value={lookupId} onChange={e=>setLookupId(e.target.value)} required/></label><button className="secondary" disabled={busy}>開く</button></form>
         {run && <div className="muted"><p>Run <code>{run.runId}</code> · {run.state}</p><p>{run.input.target}</p><a href={`/?run=${run.runId}#run`}>この Run のリンク</a></div>}
       </section>
+      {run && <>
+        <RunReview key={run.runId + "-review"} runId={run.runId} evidence={evidence} onEvidence={openEvidence}/>
+        <SourceStructure key={run.runId + "-structure"} runId={run.runId} onEvidence={openEvidence}/>
+        <BusinessGraph key={run.runId + "-graph"} runId={run.runId} selectedEvidence={evidence} onEvidence={openEvidence}/>
+      </>}
     </main>
   </div>;
 }

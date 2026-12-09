@@ -1,0 +1,8 @@
+.source-structure-filters{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:8px 0}
+.source-structure-scroll{overflow:auto}
+.source-structure table{border-collapse:collapse;width:100%;font-size:.82rem;text-align:left}
+.source-structure th,.source-structure td{padding:8px;border-bottom:1px solid var(--line);vertical-align:top}
+.source-structure th{color:var(--pine);background:#edf6f2;font-size:.78rem}
+.source-structure td button{font-size:.76rem;text-align:left;overflow-wrap:anywhere}
+.source-structure-warning{color:#85442a;font-size:.82rem}
+@media(max-width:650px){.source-structure-filters{grid-template-columns:1fr}}

@@ -1,0 +1,534 @@
+//! Durable, versioned non-AI authoring and review for a fixed Run.
+use crate::{
+    Error, Evidence, ReadRequest, Repository, Result, digest, read_json, slug, write_json,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+const MAX_REV: u64 = 500;
+const LEASE_SECONDS: u64 = 1200;
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Change {
+    pub expected_revision: u64,
+    pub idempotency_key: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceRef {
+    pub source_id: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub evidence_id: String,
+    pub side: Side,
+}
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Business,
+    Implementation,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Observed,
+    Candidate,
+    Unresolved,
+    Conflict,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Statement {
+    pub id: String,
+    pub profile_id: String,
+    pub section_id: String,
+    pub text: String,
+    pub status: Status,
+    pub reason: Option<String>,
+    pub source_refs: Vec<SourceRef>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Submit {
+    pub expected_revision: u64,
+    pub idempotency_key: String,
+    pub statements: Vec<Statement>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Human,
+    Agent,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Draft {
+    pub draft_id: String,
+    pub origin: Origin,
+    pub statements: Vec<Statement>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionKind {
+    Confirmed,
+    Deferred,
+    Rejected,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Decision {
+    pub statement_id: String,
+    pub decision: DecisionKind,
+    pub reason: Option<String>,
+    pub next_owner: Option<String>,
+    pub next_action: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewInput {
+    pub expected_revision: u64,
+    pub idempotency_key: String,
+    pub reviewer: String,
+    pub decisions: Vec<Decision>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Review {
+    pub reviewer: String,
+    pub decisions: Vec<Decision>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    ScopeFrozen,
+    Investigating,
+    ReviewReady,
+    Reviewed,
+    Cancelled,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workflow {
+    pub run_id: String,
+    pub snapshot_id: String,
+    pub revision: u64,
+    pub state: State,
+    pub lease_until: Option<u64>,
+    pub draft: Option<Draft>,
+    pub review: Option<Review>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Event {
+    view: Workflow,
+    idempotency_key: String,
+    request_hash: String,
+    secret: Option<String>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Claim {
+    pub attempt_id: String,
+    pub workflow: Workflow,
+}
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Unavailable)?
+        .as_secs())
+}
+fn check_text(text: &str, max: usize) -> Result<()> {
+    if text.trim().is_empty() || text.len() > max || text.contains('\0') {
+        return Err(Error::Invalid("入力の長さまたは内容が不正です"));
+    }
+    Ok(())
+}
+fn optional_text(text: &Option<String>, max: usize) -> Result<()> {
+    text.as_deref().map_or(Ok(()), |s| check_text(s, max))
+}
+fn hash_input(tag: &str, input: &impl Serialize) -> Result<String> {
+    serde_json::to_vec(&(tag, input))
+        .map(digest)
+        .map_err(|_| Error::Unavailable)
+}
+
+impl Repository {
+    fn workflow_base(&self, project: &str, id: &str) -> Result<(PathBuf, Workflow)> {
+        let run = self.run(project, id)?;
+        let path = self.project(project)?.join("workflow").join(id);
+        let view = Workflow {
+            run_id: run.run_id,
+            snapshot_id: run.input.snapshot_id,
+            revision: 0,
+            state: State::ScopeFrozen,
+            lease_until: None,
+            draft: None,
+            review: None,
+        };
+        Ok((path, view))
+    }
+
+    fn latest_event(dir: &PathBuf, base: &Workflow) -> Result<Option<Event>> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Error::Unavailable),
+        };
+        let mut highest = 0;
+        for entry in entries {
+            let name = entry.map_err(|_| Error::Unavailable)?.file_name();
+            if let Some(n) = name.to_str().and_then(|s| s.parse::<u64>().ok()) {
+                highest = highest.max(n);
+            }
+        }
+        if highest > MAX_REV {
+            return Err(Error::Unavailable);
+        }
+        if highest == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self::workflow_event(dir, base, highest)?))
+    }
+
+    fn workflow_event(dir: &PathBuf, base: &Workflow, revision: u64) -> Result<Event> {
+        let event: Event = read_json(&dir.join(revision.to_string()))?;
+        if event.view.revision != revision
+            || event.view.run_id != base.run_id
+            || event.view.snapshot_id != base.snapshot_id
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(event)
+    }
+
+    pub fn workflow(&self, project: &str, id: &str) -> Result<Workflow> {
+        let (dir, base) = self.workflow_base(project, id)?;
+        Ok(Self::latest_event(&dir, &base)?.map_or(base, |e| e.view))
+    }
+
+    pub fn workflow_at(&self, project: &str, id: &str, revision: u64) -> Result<Workflow> {
+        let (dir, base) = self.workflow_base(project, id)?;
+        if revision == 0 {
+            return Ok(base);
+        }
+        if revision > MAX_REV {
+            return Err(Error::Missing);
+        }
+        Ok(Self::workflow_event(&dir, &base, revision)?.view)
+    }
+
+    fn append_workflow(
+        &self,
+        project: &str,
+        id: &str,
+        expected: u64,
+        key: &str,
+        request_hash: String,
+        change: impl FnOnce(&mut Workflow, Option<&str>) -> Result<Option<String>>,
+    ) -> Result<Event> {
+        slug(key)?;
+        let (dir, base) = self.workflow_base(project, id)?;
+        let latest = Self::latest_event(&dir, &base)?;
+        let revision = latest.as_ref().map_or(0, |e| e.view.revision);
+        // Every write occupies an immutable revision. No lock is held during source verification.
+        // The atomic create of the next revision is the compare-and-set across HTTP/MCP processes.
+        for i in (1..=revision).rev() {
+            let e = if let Some(e) = latest.as_ref().filter(|e| e.view.revision == i) {
+                e.clone()
+            } else {
+                Self::workflow_event(&dir, &base, i)?
+            };
+            if e.idempotency_key == key {
+                return if e.request_hash == request_hash {
+                    Ok(e)
+                } else {
+                    Err(Error::Conflict)
+                };
+            }
+        }
+        if revision != expected || expected >= MAX_REV {
+            return Err(Error::Conflict);
+        }
+        let (mut view, old_secret) = latest.map_or((base, None), |e| (e.view, e.secret));
+        view.revision += 1;
+        let secret = change(&mut view, old_secret.as_deref())?;
+        let mut event = Event {
+            view,
+            idempotency_key: key.to_owned(),
+            request_hash,
+            secret,
+        };
+        let path = dir.join(event.view.revision.to_string());
+        match write_json(&path, &event) {
+            Ok(()) => Ok(event),
+            Err(Error::Conflict) => {
+                let winner: Event = read_json(&path)?;
+                if winner.idempotency_key == key && winner.request_hash == event.request_hash {
+                    // A simultaneous replay of this exact request won.
+                    event = winner;
+                    Ok(event)
+                } else {
+                    Err(Error::Conflict)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn claim(&self, project: &str, id: &str, input: Change) -> Result<Claim> {
+        let request_hash = hash_input("claim", &input)?;
+        let t = now()?;
+        let event = self.append_workflow(
+            project,
+            id,
+            input.expected_revision,
+            &input.idempotency_key,
+            request_hash,
+            |view, _| {
+                if view.state != State::ScopeFrozen
+                    && !(view.state == State::Investigating
+                        && view.lease_until.is_some_and(|x| x <= t))
+                {
+                    return Err(Error::Conflict);
+                }
+                view.state = State::Investigating;
+                view.lease_until = Some(t + LEASE_SECONDS);
+                Ok(Some(Uuid::new_v4().to_string()))
+            },
+        )?;
+        Ok(Claim {
+            attempt_id: event.secret.ok_or(Error::Unavailable)?,
+            workflow: event.view,
+        })
+    }
+
+    pub fn verified_quote(
+        &self,
+        project: &str,
+        snapshot: &str,
+        reference: &SourceRef,
+    ) -> Result<Evidence> {
+        let evidence = self.evidence(
+            project,
+            snapshot,
+            ReadRequest {
+                source_id: reference.source_id.clone(),
+                start_line: reference.start_line,
+                end_line: reference.end_line,
+            },
+        )?;
+        if evidence.evidence_id != reference.evidence_id {
+            return Err(Error::Invalid("根拠 ID が固定版の原文と一致しません"));
+        }
+        Ok(evidence)
+    }
+
+    fn validate_statements(&self, project: &str, snapshot: &str, rows: &[Statement]) -> Result<()> {
+        if rows.is_empty() || rows.len() > 250 {
+            return Err(Error::Invalid("記述の件数が範囲外です"));
+        }
+        let mut ids = BTreeSet::new();
+        let mut evidence = BTreeMap::new();
+        let mut total_quotes = 0;
+        for s in rows {
+            slug(&s.id)?;
+            slug(&s.profile_id)?;
+            check_text(&s.section_id, 160)?;
+            check_text(&s.text, 4000)?;
+            optional_text(&s.reason, 1500)?;
+            total_quotes += s.source_refs.len();
+            if !ids.insert(&s.id) || s.source_refs.len() > 12 || total_quotes > 500 {
+                return Err(Error::Invalid("記述 ID の重複または根拠件数の上限超過です"));
+            }
+            let mut sides = BTreeSet::new();
+            let mut refs = BTreeSet::new();
+            for r in &s.source_refs {
+                let key = (&r.source_id, r.start_line, r.end_line, &r.evidence_id);
+                if !refs.insert(&r.evidence_id) {
+                    return Err(Error::Invalid("同じ原文を重複登録できません"));
+                }
+                if let std::collections::btree_map::Entry::Vacant(e) = evidence.entry(key) {
+                    self.verified_quote(project, snapshot, r)?;
+                    e.insert(());
+                }
+                sides.insert(r.side);
+            }
+            match s.status {
+                Status::Observed if s.source_refs.is_empty() => {
+                    return Err(Error::Invalid("観測済みの記述には根拠が必要です"));
+                }
+                Status::Conflict if sides.len() != 2 || s.reason.is_none() => {
+                    return Err(Error::Invalid(
+                        "相違には資料側と実装側の別々の根拠および理由が必要です",
+                    ));
+                }
+                Status::Candidate | Status::Unresolved if s.reason.is_none() => {
+                    return Err(Error::Invalid("候補・未確認には理由が必要です"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn submit(
+        &self,
+        project: &str,
+        id: &str,
+        input: Submit,
+        attempt: Option<&str>,
+    ) -> Result<Workflow> {
+        if let Some(a) = attempt {
+            slug(a)?;
+        }
+        let request_hash = hash_input("submit", &(&input, attempt))?;
+        let t = now()?;
+        Ok(self
+            .append_workflow(
+                project,
+                id,
+                input.expected_revision,
+                &input.idempotency_key,
+                request_hash.clone(),
+                |view, secret| {
+                    let active = view.state == State::Investigating
+                        && view.lease_until.is_some_and(|x| x > t);
+                    let origin = match attempt {
+                        Some(token) if active && secret == Some(token) => Origin::Agent,
+                        None if view.state == State::ScopeFrozen
+                            || (view.state == State::Investigating && !active) =>
+                        {
+                            Origin::Human
+                        }
+                        _ => return Err(Error::Conflict),
+                    };
+                    self.validate_statements(project, &view.snapshot_id, &input.statements)?;
+                    view.draft = Some(Draft {
+                        draft_id: digest(format!(
+                            "genzu.draft.v1\0{project}\0{id}\0{}\0{request_hash}",
+                            view.revision
+                        )),
+                        origin,
+                        statements: input.statements.clone(),
+                    });
+                    view.state = State::ReviewReady;
+                    view.lease_until = None;
+                    Ok(None)
+                },
+            )?
+            .view)
+    }
+
+    pub fn review(&self, project: &str, id: &str, input: ReviewInput) -> Result<Workflow> {
+        let request_hash = hash_input("review", &input)?;
+        Ok(self
+            .append_workflow(
+                project,
+                id,
+                input.expected_revision,
+                &input.idempotency_key,
+                request_hash,
+                |view, _| {
+                    if view.state != State::ReviewReady {
+                        return Err(Error::Conflict);
+                    }
+                    check_text(&input.reviewer, 200)?;
+                    let draft = view.draft.as_ref().ok_or(Error::Unavailable)?;
+                    if input.decisions.len() != draft.statements.len()
+                        || input.decisions.len() > 250
+                    {
+                        return Err(Error::Invalid("すべての記述に処置を指定してください"));
+                    }
+                    let rows: BTreeMap<_, _> =
+                        draft.statements.iter().map(|s| (&s.id, s.status)).collect();
+                    let mut decided = BTreeSet::new();
+                    for d in &input.decisions {
+                        let status = rows
+                            .get(&d.statement_id)
+                            .ok_or(Error::Invalid("存在しない記述への処置です"))?;
+                        if !decided.insert(&d.statement_id) {
+                            return Err(Error::Invalid("処置が重複しています"));
+                        }
+                        optional_text(&d.reason, 1500)?;
+                        optional_text(&d.next_owner, 200)?;
+                        optional_text(&d.next_action, 1500)?;
+                        match d.decision {
+                            DecisionKind::Confirmed if *status != Status::Observed => {
+                                return Err(Error::Invalid("観測済み以外を確認済みにできません"));
+                            }
+                            DecisionKind::Deferred
+                                if d.reason.is_none()
+                                    || d.next_owner.is_none()
+                                    || d.next_action.is_none() =>
+                            {
+                                return Err(Error::Invalid(
+                                    "留保には理由・次担当・次の確認が必要です",
+                                ));
+                            }
+                            DecisionKind::Rejected if d.reason.is_none() => {
+                                return Err(Error::Invalid("差戻し理由が必要です"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.validate_statements(project, &view.snapshot_id, &draft.statements)?;
+                    view.review = Some(Review {
+                        reviewer: input.reviewer.clone(),
+                        decisions: input.decisions.clone(),
+                    });
+                    view.state = State::Reviewed;
+                    Ok(None)
+                },
+            )?
+            .view)
+    }
+
+    pub fn end_or_reopen(
+        &self,
+        project: &str,
+        id: &str,
+        input: Change,
+        reopen: bool,
+    ) -> Result<Workflow> {
+        let hash = hash_input(if reopen { "reopen" } else { "cancel" }, &input)?;
+        Ok(self
+            .append_workflow(
+                project,
+                id,
+                input.expected_revision,
+                &input.idempotency_key,
+                hash,
+                |view, _| {
+                    if reopen {
+                        if !matches!(
+                            view.state,
+                            State::ReviewReady | State::Reviewed | State::Cancelled
+                        ) {
+                            return Err(Error::Conflict);
+                        }
+                        view.state = State::ScopeFrozen;
+                        view.draft = None;
+                        view.review = None;
+                    } else {
+                        if !matches!(view.state, State::ScopeFrozen | State::Investigating) {
+                            return Err(Error::Conflict);
+                        }
+                        view.state = State::Cancelled;
+                    }
+                    view.lease_until = None;
+                    Ok(None)
+                },
+            )?
+            .view)
+    }
+}

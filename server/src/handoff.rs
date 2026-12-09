@@ -1,0 +1,621 @@
+use crate::{Error, Result, digest};
+use rust_xlsxwriter::{Color, DocProperties, ExcelDateTime, Format, Workbook};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Cursor, Write},
+};
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    Draft,
+    Handoff,
+}
+impl OutputKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Draft => "草案（未交付）",
+            Self::Handoff => "交付用（レビュー済み）",
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Package {
+    pub project_id: String,
+    pub run_id: String,
+    pub snapshot_id: String,
+    pub revision: u64,
+    pub target: String,
+    pub kind: OutputKind,
+    pub reviewer: Option<String>,
+    pub excluded_count: Option<usize>,
+    pub sources: Vec<SourceRow>,
+    pub statements: Vec<StatementRow>,
+    pub citations: Vec<CitationRow>,
+    pub reviews: Vec<ReviewRow>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRow {
+    pub source_id: Option<String>,
+    pub source_set_id: String,
+    pub relative_path: String,
+    pub sha256: Option<String>,
+    pub original_sha256: Option<String>,
+    pub origin_encoding: Option<String>,
+    pub status: String,
+    pub reason: Option<String>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementRow {
+    pub id: String,
+    pub profile_id: String,
+    pub section_id: String,
+    pub text: String,
+    pub status: String,
+    pub reason: Option<String>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CitationRow {
+    pub evidence_id: String,
+    pub statement_id: String,
+    pub side: String,
+    pub source_id: String,
+    pub source_set_id: String,
+    pub relative_path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub excerpt_sha256: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewRow {
+    pub statement_id: String,
+    pub decision: String,
+    pub reason: Option<String>,
+    pub next_owner: Option<String>,
+    pub next_action: Option<String>,
+}
+
+type Row = Vec<String>;
+
+const DESIGN: &[&str] = &[
+    "記述 ID",
+    "文書種別",
+    "章",
+    "設計記述",
+    "根拠の区分",
+    "調査上の留保",
+    "レビュー判断",
+];
+const SOURCES: &[&str] = &[
+    "資料 ID",
+    "ソース群",
+    "種別",
+    "固定版",
+    "相対パス",
+    "位置",
+    "索引本文 SHA-256",
+    "原本 SHA-256",
+    "原本文字コード",
+    "状態",
+    "対象範囲",
+    "除外理由",
+];
+const EVIDENCE: &[&str] = &[
+    "根拠 ID",
+    "対象",
+    "記述 ID",
+    "資料／実装",
+    "資料 ID",
+    "ソース群",
+    "相対パス",
+    "開始行",
+    "終了行",
+    "引用 SHA-256",
+    "確認区分",
+    "抜粋許可",
+    "参照方法",
+];
+const OPEN: &[&str] = &[
+    "課題 ID",
+    "記述 ID",
+    "状態",
+    "不明点・相違",
+    "引継ぎ処置",
+    "次担当",
+    "次の確認",
+    "根拠 ID",
+];
+
+fn nonempty(s: Option<&str>) -> bool {
+    s.is_some_and(|s| !s.trim().is_empty())
+}
+
+fn validate(p: &Package) -> Result<()> {
+    if p.statements.is_empty() {
+        return Err(Error::Invalid("出力対象の記述がありません"));
+    }
+    let statements: BTreeMap<_, _> = p.statements.iter().map(|s| (s.id.as_str(), s)).collect();
+    let reviews: BTreeMap<_, _> = p
+        .reviews
+        .iter()
+        .map(|r| (r.statement_id.as_str(), r))
+        .collect();
+    let sources: BTreeMap<_, _> = p
+        .sources
+        .iter()
+        .filter_map(|s| Some((s.source_id.as_deref()?, s)))
+        .collect();
+    if statements.len() != p.statements.len()
+        || reviews.len() != p.reviews.len()
+        || p.reviews
+            .iter()
+            .any(|r| !statements.contains_key(r.statement_id.as_str()))
+        || p.citations.iter().any(|c| {
+            !statements.contains_key(c.statement_id.as_str())
+                || sources.get(c.source_id.as_str()).is_none_or(|s| {
+                    s.relative_path != c.relative_path || s.source_set_id != c.source_set_id
+                })
+                || c.start_line == 0
+                || c.end_line < c.start_line
+        })
+    {
+        return Err(Error::Invalid("交付台帳の参照が一致しません"));
+    }
+    if p.kind == OutputKind::Handoff {
+        for s in &p.statements {
+            let r = reviews
+                .get(s.id.as_str())
+                .ok_or(Error::Invalid("未レビューの記述があります"))?;
+            if r.decision != "confirmed"
+                && !(matches!(
+                    r.decision.as_str(),
+                    "deferred" | "rejected" | "carry_forward" | "carried_forward"
+                ) && nonempty(r.reason.as_deref())
+                    && nonempty(r.next_owner.as_deref())
+                    && nonempty(r.next_action.as_deref()))
+            {
+                return Err(Error::Invalid("留保事項の理由・担当・次の確認が必要です"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn status_label(s: &str) -> &str {
+    match s {
+        "indexed" => "索引済み",
+        "excluded" => "索引対象外",
+        "observed" => "観測",
+        "candidate" => "候補",
+        "unresolved" => "未確認",
+        "conflict" => "不一致",
+        "confirmed" => "確認済み",
+        "deferred" | "carry_forward" | "carried_forward" => "留保・引継ぎ",
+        "rejected" => "却下",
+        "business" => "業務",
+        "implementation" => "実装",
+        "unsupported" => "形式非対応",
+        "non_utf8_or_unreadable" => "UTF-8 以外または読取不可",
+        "too_large" => "サイズ上限超過",
+        "binary" => "バイナリ",
+        s => s,
+    }
+}
+fn review_label(r: Option<&ReviewRow>) -> &str {
+    r.map_or("未レビュー", |r| status_label(&r.decision))
+}
+
+fn csv(header: &[&str], rows: &[Row]) -> Vec<u8> {
+    fn value(out: &mut String, cell: &str) {
+        out.push('"');
+        // Excel may discard initial whitespace before trying to interpret a formula.
+        let trimmed = cell
+            .trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}');
+        if trimmed.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠'])
+            || cell.starts_with(['\t', '\r', '\n'])
+        {
+            out.push('\'');
+        }
+        for c in cell.chars() {
+            if c == '"' {
+                out.push('"');
+            }
+            out.push(c);
+        }
+        out.push('"');
+    }
+    let mut out = String::from("\u{feff}");
+    for row in std::iter::once(header.to_vec())
+        .chain(rows.iter().map(|r| r.iter().map(String::as_str).collect()))
+    {
+        for (i, s) in row.into_iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            value(&mut out, s);
+        }
+        out.push_str("\r\n");
+    }
+    out.into_bytes()
+}
+
+fn add_sheet(book: &mut Workbook, name: &str, header: &[&str], rows: &[Row]) -> Result<()> {
+    let heading = Format::new()
+        .set_bold()
+        .set_font_color(Color::White)
+        .set_background_color(Color::RGB(0x154357));
+    let body = Format::new().set_text_wrap();
+    let sheet = book.add_worksheet();
+    sheet.set_name(name).map_err(|_| Error::Unavailable)?;
+    sheet
+        .set_freeze_panes(1, 0)
+        .map_err(|_| Error::Unavailable)?;
+    for (column, label) in header.iter().enumerate() {
+        let width = match *label {
+            "設計記述" | "不明点・相違" | "値" => 55,
+            "相対パス" | "参照方法" | "次の確認" | "調査上の留保" => 38,
+            _ => 22,
+        };
+        sheet
+            .set_column_width(column as u16, width)
+            .map_err(|_| Error::Unavailable)?;
+        sheet
+            .write_string_with_format(0, column as u16, *label, &heading)
+            .map_err(|_| Error::Unavailable)?;
+    }
+    for (row, content) in rows.iter().enumerate() {
+        for (column, cell) in content.iter().enumerate() {
+            // Use literal cell storage, even for strings beginning with '+', '=' or '@'.
+            sheet
+                .write_string_with_format((row + 1) as u32, column as u16, cell, &body)
+                .map_err(|_| Error::Unavailable)?;
+        }
+    }
+    if !rows.is_empty() {
+        sheet
+            .autofilter(0, 0, rows.len() as u32, header.len() as u16 - 1)
+            .map_err(|_| Error::Unavailable)?;
+    }
+    Ok(())
+}
+
+fn sheet_name(profile: &str, index: usize) -> String {
+    let label = match profile {
+        "business_rule" => "業務ルール",
+        "implementation_map" => "実装対応",
+        "screen_spec" => "画面仕様",
+        "event_processing" => "イベント処理",
+        "database" => "DB処理",
+        "external_interface" => "外部インターフェース",
+        "batch" => "バッチ処理",
+        _ => "文書種別",
+    };
+    format!("{:02}_{}", index + 1, label)
+}
+
+pub fn build(p: &Package) -> Result<Vec<u8>> {
+    validate(p)?;
+    let canonical = serde_json::to_vec(&("genzu.handoff.v1", p)).map_err(|_| Error::Unavailable)?;
+    let delivery_id = digest(&canonical);
+    let review_by_id: BTreeMap<_, _> = p
+        .reviews
+        .iter()
+        .map(|r| (r.statement_id.as_str(), r))
+        .collect();
+    let indexed = p.sources.iter().filter(|s| s.status == "indexed").count();
+    let scope = p.excluded_count.map_or_else(
+        || format!("索引済み {indexed} 件。旧版のため除外数不明。"),
+        |n| format!("索引済み {indexed} 件、未検索（対象外）{n} 件。"),
+    );
+    let source_rows: Vec<_> = p
+        .sources
+        .iter()
+        .map(|s| {
+            vec![
+                s.source_id.clone().unwrap_or_default(),
+                s.source_set_id.clone(),
+                "ソース資料".into(),
+                p.snapshot_id.clone(),
+                s.relative_path.clone(),
+                "ファイル".into(),
+                s.sha256.clone().unwrap_or_default(),
+                s.original_sha256.clone().unwrap_or_default(),
+                s.origin_encoding.clone().unwrap_or_default(),
+                status_label(&s.status).into(),
+                (if s.status == "indexed" {
+                    "索引対象"
+                } else {
+                    "未検索"
+                })
+                .into(),
+                status_label(s.reason.as_deref().unwrap_or("")).into(),
+            ]
+        })
+        .collect();
+    let evidence_rows: Vec<_> = p
+        .citations
+        .iter()
+        .map(|e| {
+            vec![
+                e.evidence_id.clone(),
+                "statement".into(),
+                e.statement_id.clone(),
+                status_label(&e.side).into(),
+                e.source_id.clone(),
+                e.source_set_id.clone(),
+                e.relative_path.clone(),
+                e.start_line.to_string(),
+                e.end_line.to_string(),
+                e.excerpt_sha256.clone(),
+                review_label(review_by_id.get(e.statement_id.as_str()).copied()).into(),
+                "なし".into(),
+                "別途保管の固定版原本を相対パスと行範囲で照合".into(),
+            ]
+        })
+        .collect();
+    let mut by_statement: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for e in &p.citations {
+        by_statement
+            .entry(&e.statement_id)
+            .or_default()
+            .insert(&e.evidence_id);
+    }
+    let mut open_rows = Vec::new();
+    let mut profiles: BTreeMap<&str, Vec<Row>> = BTreeMap::new();
+    for s in &p.statements {
+        let review = review_by_id.get(s.id.as_str()).copied();
+        let disposition = review_label(review);
+        let mut design_text = s.text.clone();
+        if review.is_some_and(|r| r.decision == "rejected") {
+            design_text = format!("【採用せず】{design_text}");
+        }
+        profiles.entry(&s.profile_id).or_default().push(vec![
+            s.id.clone(),
+            s.profile_id.clone(),
+            s.section_id.clone(),
+            design_text,
+            status_label(&s.status).into(),
+            s.reason.clone().unwrap_or_default(),
+            disposition.into(),
+        ]);
+        if review.is_none_or(|r| r.decision != "confirmed") {
+            open_rows.push(vec![
+                format!("OPEN-{}", s.id),
+                s.id.clone(),
+                disposition.into(),
+                s.reason.clone().unwrap_or_else(|| s.text.clone()),
+                review.and_then(|r| r.reason.clone()).unwrap_or_default(),
+                review
+                    .and_then(|r| r.next_owner.clone())
+                    .unwrap_or_default(),
+                review
+                    .and_then(|r| r.next_action.clone())
+                    .unwrap_or_default(),
+                by_statement
+                    .get(s.id.as_str())
+                    .map(|ids| ids.iter().copied().collect::<Vec<_>>().join(";"))
+                    .unwrap_or_default(),
+            ]);
+        }
+    }
+    let info = vec![
+        vec!["交付区分".into(), p.kind.label().into()],
+        vec!["案件 ID".into(), p.project_id.clone()],
+        vec!["調査対象".into(), p.target.clone()],
+        vec!["Run ID".into(), p.run_id.clone()],
+        vec!["Snapshot ID".into(), p.snapshot_id.clone()],
+        vec!["文書版".into(), p.revision.to_string()],
+        vec![
+            "レビュー担当".into(),
+            p.reviewer.clone().unwrap_or_else(|| "未記録".into()),
+        ],
+        vec!["交付 ID".into(), delivery_id.clone()],
+        vec!["対象範囲".into(), scope.clone()],
+        vec![
+            "留保・未確認".into(),
+            format!("{} 件。残課題シートを参照。", open_rows.len()),
+        ],
+        vec![
+            "原文の取扱い".into(),
+            "原文・引用の本文は含めません。".into(),
+        ],
+    ];
+    let mut book = Workbook::new();
+    // The immutable revision, not the download clock, identifies this file.
+    // Use a fixed OOXML metadata timestamp so the same revision re-exports byte-for-byte.
+    let metadata_epoch = ExcelDateTime::from_ymd(2000, 1, 1).map_err(|_| Error::Unavailable)?;
+    book.set_properties(&DocProperties::new().set_creation_datetime(&metadata_epoch));
+    add_sheet(&mut book, "版情報", &["項目", "値"], &info)?;
+    for (index, (profile, rows)) in profiles.iter().enumerate() {
+        add_sheet(&mut book, &sheet_name(profile, index), DESIGN, rows)?;
+    }
+    add_sheet(&mut book, "根拠", EVIDENCE, &evidence_rows)?;
+    add_sheet(&mut book, "残課題", OPEN, &open_rows)?;
+    let book = book.save_to_buffer().map_err(|_| Error::Unavailable)?;
+    let readme = format!(
+        "# Genzu 設計書・引継ぎ資料\n\n区分：{}\n\n対象範囲：{}\n\n\
+         1. ZIP を展開し、design.xlsx の「版情報」と「残課題」を先に確認してください。\n\
+         2. 文書種別のシートを編集できます。根拠は記述 ID・固定版・相対パス・行範囲で照合します。\n\
+         3. 保存用の元 ZIP は保管し、受領後の手動更新はコピーに対して行ってください。編集後のハッシュが変わるのは正常です。\n\
+         4. 索引対象外・未確認・不一致を確認済みとして扱わないでください。\n\n\
+         Genzu、ネット接続やアカウントは不要です。原本や引用本文は含めていません。CSV は UTF-8 BOM 付きです。\n",
+        p.kind.label(),
+        scope
+    );
+    let mut files = vec![
+        ("README-HANDOFF.md", readme.into_bytes()),
+        ("design.xlsx", book),
+        ("source-register.csv", csv(SOURCES, &source_rows)),
+        ("evidence.csv", csv(EVIDENCE, &evidence_rows)),
+        ("open-items.csv", csv(OPEN, &open_rows)),
+    ];
+    let file_info: Vec<_> = files
+        .iter()
+        .map(|(path, bytes)| json!({"path":path,"sha256":digest(bytes),"size":bytes.len()}))
+        .collect();
+    let manifest = json!({
+        "schemaVersion":"genzu.handoff.v1",
+        "deliveryId": delivery_id,
+        "projectId":p.project_id, "runId":p.run_id, "snapshotId":p.snapshot_id,
+        "documentVersion":p.revision, "outputKind":p.kind, "reviewer":p.reviewer,
+        "scope":{"target":p.target,"indexedCount":indexed,"excludedCount":p.excluded_count},
+        "reviewSummary":{"confirmed":p.reviews.iter().filter(|r|r.decision=="confirmed").count(),"open":open_rows.len(),"total":p.statements.len()},
+        "files":file_info
+    });
+    files.push((
+        "delivery-manifest.json",
+        serde_json::to_vec_pretty(&manifest).map_err(|_| Error::Unavailable)?,
+    ));
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    for (path, bytes) in files {
+        // XLSX is already compressed. Stored ZIP entries are maximally portable.
+        archive
+            .start_file(
+                path,
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )
+            .map_err(|_| Error::Unavailable)?;
+        archive.write_all(&bytes).map_err(|_| Error::Unavailable)?;
+    }
+    Ok(archive
+        .finish()
+        .map_err(|_| Error::Unavailable)?
+        .into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn sample() -> Package {
+        let id = "st-01".to_owned();
+        let source = "source-a".to_owned();
+        let source_set = "legacy".to_owned();
+        let relative = "src/受注.java".to_owned();
+        Package {
+            project_id: "workspace".into(),
+            run_id: "fixture-run".into(),
+            snapshot_id: "fixture-snapshot".into(),
+            revision: 3,
+            target: "出荷条件".into(),
+            kind: OutputKind::Handoff,
+            reviewer: Some("確認担当".into()),
+            excluded_count: Some(1),
+            sources: vec![
+                SourceRow {
+                    source_id: Some(source.clone()),
+                    source_set_id: source_set.clone(),
+                    relative_path: relative.clone(),
+                    sha256: Some("hash-a".into()),
+                    original_sha256: Some("original-a".into()),
+                    origin_encoding: Some("windows-31j".into()),
+                    status: "indexed".into(),
+                    reason: None,
+                },
+                SourceRow {
+                    source_id: None,
+                    source_set_id: source_set.clone(),
+                    relative_path: "=除外.xls".into(),
+                    sha256: None,
+                    original_sha256: None,
+                    origin_encoding: None,
+                    status: "excluded".into(),
+                    reason: Some("unsupported".into()),
+                },
+            ],
+            statements: vec![
+                StatementRow {
+                    id: id.clone(),
+                    profile_id: "business_rule".into(),
+                    section_id: "出荷".into(),
+                    text: "=HYPERLINK(\"https://invalid.example\",\"出荷\")".into(),
+                    status: "observed".into(),
+                    reason: None,
+                },
+                StatementRow {
+                    id: "st-02".into(),
+                    profile_id: "implementation_map".into(),
+                    section_id: "例外".into(),
+                    text: "実装経路の確認が必要".into(),
+                    status: "unresolved".into(),
+                    reason: Some("資料不足".into()),
+                },
+            ],
+            citations: vec![CitationRow {
+                evidence_id: "evidence-a".into(),
+                statement_id: id.clone(),
+                side: "implementation".into(),
+                source_id: source,
+                source_set_id: source_set,
+                relative_path: relative,
+                start_line: 2,
+                end_line: 3,
+                excerpt_sha256: "excerpt-hash".into(),
+            }],
+            reviews: vec![
+                ReviewRow {
+                    statement_id: id,
+                    decision: "confirmed".into(),
+                    reason: None,
+                    next_owner: None,
+                    next_action: None,
+                },
+                ReviewRow {
+                    statement_id: "st-02".into(),
+                    decision: "deferred".into(),
+                    reason: Some("要件照合を継続".into()),
+                    next_owner: Some("移管先".into()),
+                    next_action: Some("承認資料を求める".into()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn verifies_manifest_and_rejects_unreviewed_delivery() {
+        let mut p = sample();
+        let result = build(&p).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(&result)).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_reader(archive.by_name("delivery-manifest.json").unwrap()).unwrap();
+        assert_eq!(archive.len(), 6);
+        assert_eq!(manifest["scope"]["excludedCount"], 1);
+        assert_eq!(manifest["reviewSummary"]["open"], 1);
+        for item in manifest["files"].as_array().unwrap() {
+            let mut bytes = Vec::new();
+            archive
+                .by_name(item["path"].as_str().unwrap())
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(digest(&bytes), item["sha256"].as_str().unwrap());
+            assert_eq!(bytes.len(), item["size"].as_u64().unwrap() as usize);
+        }
+        let mut source = String::new();
+        archive
+            .by_name("source-register.csv")
+            .unwrap()
+            .read_to_string(&mut source)
+            .unwrap();
+        assert!(source.starts_with('\u{feff}'));
+        assert!(source.contains("\"'=除外.xls\""));
+        if let Some(path) = std::env::var_os("GENZU_HANDOFF_FIXTURE_OUT") {
+            std::fs::write(path, result).unwrap();
+        }
+        p.reviews.pop();
+        assert!(matches!(build(&p), Err(Error::Invalid(_))));
+        p.kind = OutputKind::Draft;
+        assert!(build(&p).is_ok());
+    }
+}
