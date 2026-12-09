@@ -29,6 +29,9 @@ async function main() {
     const snapshot = await write('/snapshots',{files:[
       {sourceSetId:'legacy',relativePath:'views/order.jsp',text:'<html:form\n  action="/order">\n</html:form>'},
       {sourceSetId:'legacy',relativePath:'WEB-INF/struts-config.xml',text:'<action path="/order" type="example.Order"/>'},
+      {sourceSetId:'legacy',relativePath:'java/example/Order.java',text:'package example;\nclass Order {\n}'},
+      {sourceSetId:'modern',relativePath:'frontend/Product.tsx',text:"const value = fetch('/product');"},
+      {sourceSetId:'modern',relativePath:'backend/api.ts',text:"router.get('/product', handler);"},
       {sourceSetId:'modern',relativePath:'Order.java',text:'@GetMapping(\n path = "/orders/{id}")'},
       {sourceSetId:'modern',relativePath:'order.py',text:"@router.post(target + '/dynamic')"},
     ],excluded:[]});
@@ -40,7 +43,10 @@ async function main() {
     await page.goto(url+'/?run='+run.runId+'#structure');
     await page.getByRole('button',{name:'構造を抽出'}).click();
     const section = page.locator('#structure');
-    await section.getByText('同一パス候補（実行時の接続は未確認） 1 件',{exact:true}).waitFor();
+    await section.getByText('静的関係候補（実行時の接続は未確認） 3 件',{exact:true}).click();
+    await section.getByText('Action 設定 → Java クラス',{exact:true}).waitFor();
+    await section.getByText('fetch GET → ハンドラー候補',{exact:true}).waitFor();
+
     await section.getByText('未解決：単一の文字列定数として確認できない',{exact:true}).waitFor();
     await section.getByLabel('宣言値／ファイルで絞る').fill('/orders/{id}');
     const quote = page.waitForResponse(response=>response.url().endsWith('/read') && response.status() === 200);

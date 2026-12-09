@@ -1,7 +1,9 @@
 pub mod archive;
 pub mod business_graph;
 mod delivery;
+pub mod document_extract;
 pub mod handoff;
+pub mod search_index;
 pub mod structure;
 pub mod workflow;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -14,9 +16,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub const MAX_FILES: usize = 2500;
+pub const MAX_FILES: usize = 8_000;
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
-pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_LINES: usize = 100;
 pub const MAX_HITS: usize = 50;
 
@@ -122,6 +124,31 @@ pub struct Evidence {
     pub end_line: usize,
     pub excerpt_hash: String,
     pub excerpt: String,
+    /// Only present for server-extracted document inputs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub document_lines: Vec<DocumentLine>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentLine {
+    pub line: usize,
+    pub locator: serde_json::Value,
+    pub text: String,
+}
+impl DocumentLine {
+    pub fn display_locator(&self) -> String {
+        let l = &self.locator;
+        match l.get("kind").and_then(|x| x.as_str()) {
+            Some("cell") => format!(
+                "{}!{}",
+                l["sheet"].as_str().unwrap_or(""),
+                l["cell"].as_str().unwrap_or("")
+            ),
+            Some("paragraph") => format!("段落 {}", l["paragraph"]),
+            Some("page") => format!("ページ {}", l["page"]),
+            _ => format!("抽出行 {}", self.line),
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -178,13 +205,27 @@ impl Repository {
     }
 
     pub fn import(&self, project: &str, input: Import) -> Result<Snapshot> {
+        self.import_into(project, input, None)
+    }
+
+    fn import_into(
+        &self,
+        project: &str,
+        input: Import,
+        prior: Option<Snapshot>,
+    ) -> Result<Snapshot> {
         let root = self.project(project)?;
-        if input.files.is_empty() || input.files.len() > MAX_FILES {
+        let (mut files, mut prior_excluded) =
+            prior.map_or((Vec::new(), None), |s| (s.files, s.excluded));
+        if input.files.is_empty() || input.files.len().saturating_add(files.len()) > MAX_FILES {
             return Err(Error::Invalid("ファイル数が範囲外です"));
         }
         let mut inventory = Vec::with_capacity(input.files.len());
-        let mut keys = BTreeSet::new();
-        let mut size = 0usize;
+        let mut keys: BTreeSet<_> = files
+            .iter()
+            .map(|f| (f.source_set_id.clone(), f.relative_path.clone()))
+            .collect();
+        let mut size = files.iter().map(|f| f.bytes).sum::<usize>();
         for f in input.files {
             slug(&f.source_set_id)?;
             relative(&f.relative_path)?;
@@ -200,8 +241,17 @@ impl Repository {
             }
             if let Some(origin) = &f.archive_origin {
                 hash_id(&origin.original_sha256)?;
-                if !matches!(origin.encoding.as_str(), "utf-8" | "windows-31j")
-                    || (origin.encoding == "utf-8" && digest(&f.text) != origin.original_sha256)
+                if !matches!(
+                    origin.encoding.as_str(),
+                    "utf-8"
+                        | "windows-31j"
+                        | "xls-cells-v1"
+                        | "xlsx-cells-v1"
+                        | "docx-paragraphs-v1"
+                        | "rtf-paragraphs-v1"
+                        | "doc-paragraphs-v1"
+                        | "pdf-pages-v1"
+                ) || (origin.encoding == "utf-8" && digest(&f.text) != origin.original_sha256)
                 {
                     return Err(Error::Invalid(
                         "取込時の文字コードまたは原本ハッシュが不正です",
@@ -219,12 +269,18 @@ impl Repository {
             };
             inventory.push((meta, f.text));
         }
-        inventory.sort_unstable_by(|(a, _), (b, _)| {
+        files.extend(inventory.iter().map(|(f, _)| f.clone()));
+        files.sort_unstable_by(|a, b| {
             (&a.source_set_id, &a.relative_path).cmp(&(&b.source_set_id, &b.relative_path))
         });
-        let files: Vec<_> = inventory.iter().map(|(f, _)| f.clone()).collect();
-        let excluded = if let Some(mut excluded) = input.excluded {
-            if excluded.len() > 2500 {
+        let combined = if let Some(mut previous) = prior_excluded.take() {
+            previous.extend(input.excluded.unwrap_or_default());
+            Some(previous)
+        } else {
+            input.excluded
+        };
+        let excluded = if let Some(mut excluded) = combined {
+            if excluded.len() > MAX_FILES {
                 return Err(Error::Invalid("除外ファイル数が上限を超えています"));
             }
             let mut exclusion_keys = BTreeSet::new();
@@ -267,39 +323,27 @@ impl Repository {
         project: &str,
         id: &str,
         group: &str,
-        mut added: Import,
+        added: Import,
     ) -> Result<Snapshot> {
         slug(group)?;
         let prior = self.snapshot(project, id)?;
-        let mut exclusions = prior.excluded.ok_or(Error::Invalid(
+        let exclusions = prior.excluded.as_ref().ok_or(Error::Invalid(
             "取込範囲の記録がない旧版には追加できません。元資料を再取込してください",
         ))?;
         if prior.files.iter().any(|f| f.source_set_id == group)
             || exclusions.iter().any(|f| f.source_set_id == group)
-        {
-            return Err(Error::Invalid("同じソース群 ID を上書きできません"));
-        }
-        if prior.files.len() + added.files.len() > MAX_FILES
-            || prior.files.iter().map(|f| f.bytes).sum::<usize>()
-                + added.files.iter().map(|f| f.text.len()).sum::<usize>()
-                > MAX_SOURCE_BYTES
+            || added.files.iter().any(|f| f.source_set_id != group)
+            || added
+                .excluded
+                .iter()
+                .flatten()
+                .any(|f| f.source_set_id != group)
         {
             return Err(Error::Invalid(
-                "追加後のファイル数または資料サイズが上限を超えます",
+                "ソース群を上書きしたり混在させたりできません",
             ));
         }
-        for file in prior.files {
-            let text = self.content(project, &file)?;
-            added.files.push(InputFile {
-                source_set_id: file.source_set_id,
-                relative_path: file.relative_path,
-                text,
-                archive_origin: file.archive_origin,
-            });
-        }
-        exclusions.append(&mut added.excluded.take().unwrap_or_default());
-        added.excluded = Some(exclusions);
-        self.import(project, added)
+        self.import_into(project, added, Some(prior))
     }
 
     pub fn snapshot(&self, project: &str, id: &str) -> Result<Snapshot> {
@@ -370,6 +414,26 @@ impl Repository {
             "genzu.evidence.v1\0{id}\0{}\0{}\0{}\0{excerpt_hash}",
             file.source_id, req.start_line, req.end_line
         ));
+        let document_lines = if file
+            .archive_origin
+            .as_ref()
+            .is_some_and(|x| document_extract::is_projected(&x.encoding))
+        {
+            excerpt
+                .lines()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let (raw, text) = document_extract::split_line(s)?;
+                    Some(DocumentLine {
+                        line: req.start_line + i,
+                        locator: serde_json::from_str(raw).ok()?,
+                        text: text.to_owned(),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Evidence {
             evidence_id,
             snapshot_id: id.into(),
@@ -378,6 +442,7 @@ impl Repository {
             end_line: req.end_line,
             excerpt_hash,
             excerpt,
+            document_lines,
         })
     }
 
@@ -394,7 +459,16 @@ impl Repository {
         let excluded_count = snap.excluded.as_ref().map(Vec::len);
         'files: for file in snap.files {
             let body = self.content(project, &file)?;
-            for (i, line) in body.lines().enumerate() {
+            let projected = file
+                .archive_origin
+                .as_ref()
+                .is_some_and(|o| document_extract::is_projected(&o.encoding));
+            for (i, raw_line) in body.lines().enumerate() {
+                let line = if projected {
+                    document_extract::split_line(raw_line).map_or("", |(_, text)| text)
+                } else {
+                    raw_line
+                };
                 if line.contains(query) {
                     if hits.len() == limit {
                         truncated = true;

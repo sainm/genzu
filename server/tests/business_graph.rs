@@ -102,6 +102,8 @@ fn graph_checks_fixed_evidence_types_revision_and_query() {
         relation: Relation::Governs,
         status: RelationStatus::Observed,
         reason: String::new(),
+        statement_refs: vec![],
+        structure_candidate_id: None,
         evidence: vec![business.clone()],
     };
     let conflict = GraphEdge {
@@ -111,6 +113,8 @@ fn graph_checks_fixed_evidence_types_revision_and_query() {
         relation: Relation::Contradicts,
         status: RelationStatus::Conflict,
         reason: "実装では常に許可".into(),
+        statement_refs: vec![],
+        structure_candidate_id: None,
         evidence: vec![business, implementation],
     };
     let save = |revision, edges| {

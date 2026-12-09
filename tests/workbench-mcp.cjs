@@ -83,7 +83,7 @@ async function main() {
     assert.ok(init.result.capabilities.tools);
     await rpc('notifications/initialized', {}, true);
     const list = (await rpc('tools/list')).result.tools;
-    assert.deepEqual(list.map(x => x.name).sort(), ['genzu_claim_run', 'genzu_create_run', 'genzu_get_run', 'genzu_list_snapshots', 'genzu_list_sources', 'genzu_query_graph', 'genzu_read_source', 'genzu_search_source', 'genzu_submit_draft']);
+    assert.deepEqual(list.map(x => x.name).sort(), ['genzu_claim_run', 'genzu_create_run', 'genzu_get_run', 'genzu_indexed_search', 'genzu_list_snapshots', 'genzu_list_sources', 'genzu_query_graph', 'genzu_read_source', 'genzu_search_source', 'genzu_submit_draft']);
     const ctx = page.request;
     const http = async (suffix, payload, expected = 200) => {
       const res = await ctx.fetch(url + api + '/runs/' + run.runId + suffix, {

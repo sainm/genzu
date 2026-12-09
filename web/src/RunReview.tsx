@@ -5,7 +5,10 @@ type Evidence = { evidenceId: string; file: { sourceId: string }; startLine: num
 type Side = 'business' | 'implementation';
 type SourceRef = { sourceId: string; startLine: number; endLine: number; evidenceId: string; side: Side };
 type Finding = 'observed' | 'candidate' | 'unresolved' | 'conflict';
-type Statement = { id: string; profileId: string; sectionId: string; text: string; status: Finding; reason?: string; sourceRefs: SourceRef[] };
+type Statement = { id: string; profileId: string; sectionId: string; text: string; status: Finding; reason?: string; sourceRefs: SourceRef[]; fields?: Record<string,string> };
+type TemplateField = { key:string; label:string; required:boolean };
+type TemplateSection = {sectionId:string; sheet:string; fields:TemplateField[]};
+type TemplateProfile = {profileId:string; label:string; sections:TemplateSection[]};
 type Disposition = 'confirmed' | 'deferred' | 'rejected';
 type Decision = { statementId: string; decision: Disposition; reason?: string; nextOwner?: string; nextAction?: string };
 type Workflow = {
@@ -30,7 +33,12 @@ const workflowLabels: Record<Workflow['state'], string> = { scope_frozen: '草�
 const profiles = [
   ['business_rule', '業務ルール'],
   ['implementation_map', '実装対応'],
-  ['screen_spec', '画面仕様'],
+  ['screen_spec', '画面詳細設計'],
+  ['api_spec', 'API 仕様書'],
+  ['database', 'DB 定義書'],
+  ['screen_transition', '画面遷移'],
+  ['er', 'ER 関係'],
+  ['report', '帳票定義'],
   ['event_processing', 'イベント処理'],
   ['data_processing', 'データ処理'],
   ['interface', '外部インターフェース'],
@@ -98,6 +106,24 @@ function DecisionsView({ decisions }: { decisions: Decision[] }) {
 
 export default function RunReview({ runId, evidence, onEvidence }: Props) {
   const root = `/api/v1/projects/workspace/runs/${encodeURIComponent(runId)}`;
+  const [templates, setTemplates] = useState<TemplateProfile[]>([]);
+  const [graphRevision, setGraphRevision] = useState('');
+  useEffect(() => {
+    const signal = new AbortController();
+    fetch('/api/v1/templates', {headers:{'X-Genzu-Local':'1'},signal:signal.signal})
+      .then(r=>r.ok ? r.json() : null).then(data=>{if(data?.profiles && !signal.signal.aborted) setTemplates(data.profiles);})
+      .catch(()=>{});
+    return () => signal.abort();
+  }, []);
+  const templateProfile = (id:string) => templates.find(t=>t.profileId===id);
+  function templateSection(row:Statement) {
+    return templateProfile(row.profileId)?.sections.find(t=>t.sectionId===row.sectionId);
+  }
+  function displayedFields(row: Statement) {
+    const pairs = Object.entries(row.fields ?? {}).filter(([,value])=>value.trim());
+    if (!pairs.length) return null;
+    return <dl>{pairs.map(([key,value])=><div key={key}><dt>{templateSection(row)?.fields.find(f=>f.key===key)?.label ?? key}</dt><dd>{value}</dd></div>)}</dl>;
+  }
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
   const [historical, setHistorical] = useState<Workflow | null>(null);
   const [historyRev, setHistoryRev] = useState('');
@@ -212,6 +238,7 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
     if (issue) { setError(issue); return; }
     const statements = rows.map(row => ({
       ...row, text: row.text.trim(), sectionId: row.sectionId.trim(), reason: row.reason?.trim() || undefined,
+      fields: row.fields && Object.fromEntries(Object.entries(row.fields).filter(([,v])=>v.trim()).map(([k,v])=>[k,v.trim()])),
     }));
     void perform(async () => {
       const updated = await mutate('/draft', { expectedRevision: draftBase, statements });
@@ -303,8 +330,10 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
   function download(kind: 'draft' | 'handoff', record = workflow) {
     if (!record?.draft || (kind === 'handoff' && !deliverable(record))) return;
     const revision = record.revision;
+    if (graphRevision.trim() && (!/^[1-9]\d{0,3}$/.test(graphRevision.trim()) || Number(graphRevision)>1000)) {setError('Graph 版番号を確認してください。');return;}
+    const graph = graphRevision.trim() ? `&graphRevision=${encodeURIComponent(graphRevision.trim())}` : '';
     void perform(async () => {
-      const res = await fetch(`${root}/export?kind=${kind}&revision=${revision}`, { headers: { 'X-Genzu-Local': '1' } });
+      const res = await fetch(`${root}/export?kind=${kind}&revision=${revision}${graph}`, { headers: { 'X-Genzu-Local': '1' } });
       if (!res.ok) throw await responseError(res);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -363,15 +392,25 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
         {rows.map((row, i) => <fieldset key={row.id} disabled={busy} className="rr-card">
           <legend>記述 {i + 1}</legend>
           <div className="rr-fields">
-            <label>文書種別<select value={row.profileId} onChange={e => changeRow(row.id, { profileId: e.target.value })}>
+            <label>文書種別<select value={row.profileId} onChange={e => {
+                const profileId=e.target.value; const profile=templateProfile(profileId);
+                changeRow(row.id,{profileId,sectionId:profile?.sections[0]?.sectionId ?? 'main',fields:profile?{}:undefined});
+              }}>
               {!profiles.some(([key]) => key === row.profileId) && <option value={row.profileId}>{row.profileId}</option>}
               {profiles.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
             </select></label>
-            <label>セクション<input value={row.sectionId} maxLength={160} required onChange={e => changeRow(row.id, { sectionId: e.target.value })}/></label>
+            {templateProfile(row.profileId) ? <label>セクション<select value={row.sectionId} onChange={e=>changeRow(row.id,{sectionId:e.target.value,fields:{}})}>
+              {!templateSection(row) && <option value={row.sectionId}>{row.sectionId}（汎用）</option>}
+              {templateProfile(row.profileId)!.sections.map(x=><option key={x.sectionId} value={x.sectionId}>{x.sheet}</option>)}
+            </select></label> : <label>セクション<input value={row.sectionId} maxLength={160} required onChange={e => changeRow(row.id, { sectionId: e.target.value })}/></label>}
             <label>記述の状態<select value={row.status} onChange={e => changeRow(row.id, { status: e.target.value as Finding })}>
               {Object.entries(statusLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select></label>
           </div>
+          {templateSection(row) && <fieldset><legend>設計書の項目（※は確認時に必須）</legend>
+            {templateSection(row)!.fields.map(f=><label key={f.key}>{f.label}{f.required ? ' ※' : ''}<input value={row.fields?.[f.key] ?? ''} maxLength={650}
+              onChange={e=>changeRow(row.id,{fields:{...row.fields,[f.key]:e.target.value}})}/></label>)}
+          </fieldset>}
           <label>記述本文<textarea value={row.text} onChange={e => changeRow(row.id, { text: e.target.value })} rows={4} required maxLength={4000}/></label>
           <label>判定の理由{row.status === 'observed' ? '（任意）' : ''}<textarea value={row.reason ?? ''} onChange={e => changeRow(row.id, { reason: e.target.value })} required={row.status !== 'observed'} rows={2} maxLength={1000}/></label>
           {refs(row, true)}
@@ -404,6 +443,7 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
             return <article className="rr-card" key={row.id}>
               <div className="rr-title-line"><strong>記述 {i + 1} · {profileName(row.profileId)} / {row.sectionId}</strong><span className={`rr-pill rr-${row.status}`}>{statusLabels[row.status]}</span></div>
               <p className="rr-statement">{row.text}</p>
+              {displayedFields(row)}
               {row.reason && <p>判定理由：{row.reason}</p>}
               {refs(row)}
               {existing && <DecisionsView decisions={[existing]}/>}
@@ -442,6 +482,7 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
         <div className="rr-delivery">
           <div><strong>オフライン引継ぎ</strong><p>{canDeliver ? '確認済みの記述と留保を、編集可能な Excel と台帳にまとめます。' : hasReturned ? '差し戻しがあるため、交付版は出力できません。改訂してください。' : '照合済みになるまでは草案版のみ出力できます。'}</p></div>
           <div className="rr-actions">
+            <label>ZIP に追加する Graph 版（任意）<input inputMode="numeric" value={graphRevision} size={6} onChange={e=>setGraphRevision(e.target.value)} placeholder="なし"/></label>
             <button type="button" className="secondary" onClick={() => download('draft')} disabled={busy}>草案 ZIP</button>
             <button type="button" onClick={() => download('handoff')} disabled={busy || !canDeliver}>交付 ZIP</button>
           </div>
@@ -463,6 +504,7 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
             return <article className="rr-card" key={row.id}>
               <div className="rr-title-line"><strong>記述 {i + 1} · {profileName(row.profileId)} / {row.sectionId}</strong><span className={`rr-pill rr-${row.status}`}>{statusLabels[row.status]}</span></div>
               <p className="rr-statement">{row.text}</p>
+              {displayedFields(row)}
               {row.reason && <p>判定理由：{row.reason}</p>}
               {refs(row)}
               {outcome && <DecisionsView decisions={[outcome]}/>}

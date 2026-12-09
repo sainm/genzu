@@ -6,7 +6,7 @@
 
 ## ローカル開発版を起動
 
-リポジトリのルートで実行します。Rust 1.90 以上と Node.js 22 以上が必要です。
+リポジトリのルートで実行します。Rust 1.90 以上、Node.js 22 以上、同梱 SQLite をビルドするための C コンパイラーが必要です。
 
 ```sh
 npm --prefix web ci
@@ -16,12 +16,12 @@ cargo run --locked --manifest-path server/Cargo.toml
 
 ブラウザーで `http://127.0.0.1:4318` を開き、次の順に操作します。
 
-1. Git のないフォルダー、ファイル、または ZIP を取り込みます。索引外の資料と理由は固定版に残ります。
-2. 固定 Run を作り、原文検索・構造アンカー・業務関係図から根拠を確認します。
+1. Git のないフォルダー、ファイル、または ZIP を取り込みます。Excel・Word/RTF・テキスト PDF は対応範囲で原文位置付きで取り込めます。索引外の資料と理由は固定版に残ります。
+2. 固定 Run を作り、永続索引・構造アンカー・業務関係図から根拠を確認します。構造の関係候補は人が Graph に取り込み、草案の記述と関連付けられます。
 3. Web で設計書草案を入力するか、外部クライアントから MCP で同じ Run に提出します。
-4. 人が確認または理由付きで留保し、日本語 XLSX・台帳・残課題・ハッシュ一覧の ZIP をダウンロードします。
+4. 人が確認または理由付きで留保し、種類別の日本語 XLSX・台帳・残課題・ハッシュ一覧、選択した Graph 版（任意）の ZIP をダウンロードします。
 
-テキストは UTF-8、ZIP は利用者が明示した場合に Windows-31J にも対応します。直接取込は 2,500 ファイル・合計 16 MiB・1 ファイル 1 MiB まで。未対応の Office/PDF は除外として残ります。実企業ソースでの性能、VS Code Copilot 実機、各社テンプレートの忠実出力は未検証または範囲外です。保存先は既定で `.genzu/`。ローカル単一利用者用でネットワークに公開しないでください。
+テキストは UTF-8、ZIP は利用者が明示した場合に Windows-31J にも対応します。固定版は 8,000 ファイル・索引本文合計 64 MiB・1 ファイルの索引本文 1 MiB まで。ZIP 送信は 16 MiB、直接送信する設計資料は 1 MiB まで。PDF と旧バイナリ Word の本文抽出は任意のローカル変換器に依存し、読み取れない資料は確認済みとして扱いません。実企業ソースでの性能、VS Code Copilot 実機、各社テンプレートの忠実出力は未検証または範囲外です。保存先は既定で `.genzu/`。ローカル単一利用者用でネットワークに公開しないでください。
 
 ```sh
 cargo test --locked --manifest-path server/Cargo.toml
@@ -39,6 +39,8 @@ Web で Run を作り、表示された ID をローカル Agent に渡します
 ## 現行設計
 
 - [非 AI ワークベンチの実装と運用](docs/design/implementation-non-ai-workbench-ja.md)
+- [設計資料とセル・段落・ページの根拠](docs/design/implementation-document-archive-ja.md)
+- [永続検索索引](docs/design/implementation-index-ja.md)
 - [ZIP 取込](docs/design/implementation-archive-ja.md)
 - [構造アンカー](docs/design/implementation-structure-ja.md)
 - [業務関係図](docs/design/implementation-graph-ja.md)

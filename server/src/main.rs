@@ -4,6 +4,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, Request, State},
+    handler::Handler,
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -125,6 +126,13 @@ async fn search(
 ) -> Api<Search> {
     work(move || a.repo.search(&p, &id, x)).await
 }
+async fn indexed_search(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(req): Json<genzu::search_index::IndexedSearchRequest>,
+) -> Api<genzu::search_index::IndexedSearchPage> {
+    work(move || a.repo.indexed_search(&p, &id, req)).await
+}
 async fn create_run(
     State(a): State<App>,
     Path(p): Path<String>,
@@ -153,6 +161,34 @@ async fn archive(
         match q.base_snapshot_id {
             Some(id) => a.repo.extend_snapshot(&p, &id, &group, added),
             None => a.repo.import(&p, added),
+        }
+    })
+    .await
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DocumentInput {
+    name: String,
+    base_snapshot_id: Option<String>,
+}
+async fn add_document(
+    State(a): State<App>,
+    Path((p, group)): Path<(String, String)>,
+    Query(q): Query<DocumentInput>,
+    bytes: Bytes,
+) -> Api<Snapshot> {
+    work(move || {
+        if q.name.contains('/') {
+            return Err(Error::Invalid("資料名はファイル名だけ指定してください"));
+        }
+        let file = genzu::document_extract::extract_for_import(&group, &q.name, &bytes)?;
+        let input = Import {
+            files: vec![file],
+            excluded: Some(Vec::new()),
+        };
+        match q.base_snapshot_id {
+            Some(id) => a.repo.extend_snapshot(&p, &id, &group, input),
+            None => a.repo.import(&p, input),
         }
     })
     .await
@@ -202,10 +238,11 @@ async fn reopen(
     work(move || a.repo.end_or_reopen(&p, &id, x, true)).await
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ExportQuery {
     kind: OutputKind,
     revision: u64,
+    graph_revision: Option<u64>,
 }
 async fn export(
     State(a): State<App>,
@@ -213,10 +250,13 @@ async fn export(
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
     let is_handoff = matches!(q.kind, OutputKind::Handoff);
-    let bytes = tokio::task::spawn_blocking(move || a.repo.delivery(&p, &id, q.revision, q.kind))
-        .await
-        .map_err(|_| ApiError(Error::Unavailable))?
-        .map_err(ApiError)?;
+    let bytes = tokio::task::spawn_blocking(move || {
+        a.repo
+            .delivery(&p, &id, q.revision, q.kind, q.graph_revision)
+    })
+    .await
+    .map_err(|_| ApiError(Error::Unavailable))?
+    .map_err(ApiError)?;
     let name = if is_handoff {
         "genzu-handoff.zip"
     } else {
@@ -234,8 +274,23 @@ async fn export(
     )
         .into_response())
 }
-async fn graph(State(a): State<App>, Path((p, id)): Path<(String, String)>) -> Api<Graph> {
-    work(move || a.repo.graph(&p, &id)).await
+async fn graph(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Query(q): Query<WorkflowQuery>,
+) -> Api<Graph> {
+    work(move || match q.revision {
+        Some(rev) => a.repo.graph_at(&p, &id, rev),
+        None => a.repo.graph(&p, &id),
+    })
+    .await
+}
+async fn graph_import(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(input): Json<genzu::business_graph::ImportStructureCandidate>,
+) -> Api<Graph> {
+    work(move || a.repo.import_structure_candidate(&p, &id, input)).await
 }
 async fn save_graph(
     State(a): State<App>,
@@ -329,7 +384,7 @@ async fn main() -> io::Result<()> {
         )
         .route(
             "/api/v1/projects/{project}/snapshots",
-            get(list).post(imports),
+            get(list).post(imports.layer(DefaultBodyLimit::max(144 * 1024 * 1024))),
         )
         .route("/api/v1/projects/{project}/snapshots/{id}", get(snapshot))
         .route(
@@ -339,6 +394,18 @@ async fn main() -> io::Result<()> {
         .route(
             "/api/v1/projects/{project}/snapshots/{id}/search",
             post(search),
+        )
+        .route(
+            "/api/v1/projects/{project}/snapshots/{id}/indexed-search",
+            post(indexed_search),
+        )
+        .route(
+            "/api/v1/projects/{project}/document/{source_set}",
+            post(add_document).layer(DefaultBodyLimit::max(genzu::MAX_FILE_BYTES)),
+        )
+        .route(
+            "/api/v1/templates",
+            get(|| async { Json(genzu::handoff::template_schema()) }),
         )
         .route("/api/v1/projects/{project}/runs", post(create_run))
         .route("/api/v1/projects/{project}/runs/{id}", get(run))
@@ -358,6 +425,10 @@ async fn main() -> io::Result<()> {
         .route(
             "/api/v1/projects/{project}/runs/{id}/graph",
             get(graph).post(save_graph),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/graph/import",
+            post(graph_import),
         )
         .route(
             "/api/v1/projects/{project}/runs/{id}/graph/query",

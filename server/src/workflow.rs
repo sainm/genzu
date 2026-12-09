@@ -56,6 +56,8 @@ pub struct Statement {
     pub status: Status,
     pub reason: Option<String>,
     pub source_refs: Vec<SourceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<BTreeMap<String, String>>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -346,6 +348,9 @@ impl Repository {
             check_text(&s.section_id, 160)?;
             check_text(&s.text, 4000)?;
             optional_text(&s.reason, 1500)?;
+            if let Some(fields) = &s.fields {
+                crate::handoff::validate_template_fields(&s.profile_id, &s.section_id, fields)?;
+            }
             total_quotes += s.source_refs.len();
             if !ids.insert(&s.id) || s.source_refs.len() > 12 || total_quotes > 500 {
                 return Err(Error::Invalid("記述 ID の重複または根拠件数の上限超過です"));
@@ -450,7 +455,7 @@ impl Repository {
                         return Err(Error::Invalid("すべての記述に処置を指定してください"));
                     }
                     let rows: BTreeMap<_, _> =
-                        draft.statements.iter().map(|s| (&s.id, s.status)).collect();
+                        draft.statements.iter().map(|s| (&s.id, s)).collect();
                     let mut decided = BTreeSet::new();
                     for d in &input.decisions {
                         let status = rows
@@ -463,8 +468,22 @@ impl Repository {
                         optional_text(&d.next_owner, 200)?;
                         optional_text(&d.next_action, 1500)?;
                         match d.decision {
-                            DecisionKind::Confirmed if *status != Status::Observed => {
+                            DecisionKind::Confirmed if status.status != Status::Observed => {
                                 return Err(Error::Invalid("観測済み以外を確認済みにできません"));
+                            }
+                            DecisionKind::Confirmed
+                                if status.fields.as_ref().is_some_and(|fields| {
+                                    !crate::handoff::missing_template_fields(
+                                        &status.profile_id,
+                                        &status.section_id,
+                                        fields,
+                                    )
+                                    .is_empty()
+                                }) =>
+                            {
+                                return Err(Error::Invalid(
+                                    "確認にはテンプレートの必須項目を入力してください",
+                                ));
                             }
                             DecisionKind::Deferred
                                 if d.reason.is_none()

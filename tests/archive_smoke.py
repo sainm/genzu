@@ -49,7 +49,7 @@ def main():
             url = process.stdout.readline().strip().removeprefix("Genzu: ")
             assert url.startswith("http://127.0.0.1:"), url
             # Japanese filenames via ZIP Unicode metadata; only the contents optionally
-            # need an explicit Windows-31J conversion. Office content remains unsupported.
+            # need an explicit Windows-31J conversion. This malformed workbook cannot be read.
             payload = archive([
                 ("仕様/発送.txt", SOURCE_TEXT.encode("cp932")),
                 ("app/Main.java", b"class Main {}\n"),
@@ -59,7 +59,7 @@ def main():
             ordinary = upload(url, payload)
             assert len(ordinary["files"]) == 1
             excluded = {e["relativePath"]: e["reason"] for e in ordinary["excluded"]}
-            assert excluded == {"仕様/発送.txt": "non_utf8_or_unreadable", "reference/仕様.xlsx": "unsupported"}
+            assert excluded == {"仕様/発送.txt": "non_utf8_or_unreadable", "reference/仕様.xlsx": "non_utf8_or_unreadable"}
             legacy = upload(url, payload, cp932=True)
             assert legacy["snapshotId"] != ordinary["snapshotId"]
             assert len(legacy["files"]) == 2

@@ -11,6 +11,7 @@ type Anchor = {
   profile: string;
   kind: string;
   value: string | null;
+  relatedValue: string | null;
   status: 'literal_declaration' | 'unresolved';
   note: string | null;
 };
@@ -25,7 +26,8 @@ type Structure = {
   profiles: Record<string, number>;
   detectedAnchors: number;
   anchors: Anchor[];
-  links: {fromAnchorId:string; toAnchorId:string}[];
+  links: {candidateId:string; fromAnchorId:string; toAnchorId:string; kind:string}[];
+  gaps: {anchorId:string; kind:string; reason:string}[];
   truncated: boolean;
   linkCandidatesPartial: boolean;
 };
@@ -36,14 +38,17 @@ type Props = {
 
 const profileLabels: Record<string,string> = {
   jsp:'JSP フォーム／遷移',struts:'Struts 設定',spring:'Java／Spring 注釈',
-  python_web:'Python ルート形式',sql:'SQL テーブル定義',
+  python_web:'Python ルート形式',sql:'SQL テーブル定義',webxml:'Web 配置設定',js_http:'JS/TS HTTP 呼出し',
 };
 const kindLabels: Record<string,string> = {
   jsp_form_action:'フォーム送信先',jsp_page_reference:'ページ参照',
-  struts_action:'Action パス',struts_forward:'Forward パス',
+  struts_action:'Action パス',struts_forward:'Forward パス',struts_config_file:'Struts 構成ファイル',
+  java_declared_class:'Java 完全修飾クラス名',webxml_struts_config:'Struts 構成参照',
   spring_request:'RequestMapping',spring_get:'GET',spring_post:'POST',
   spring_put:'PUT',spring_patch:'PATCH',spring_delete:'DELETE',
   python_route_candidate:'ルート形式のデコレーター',sql_create_table:'CREATE TABLE',
+  spring_class_prefix:'クラス共通パス',spring_composed_route:'合成されたルート候補',
+  orm_table:'ORM テーブル名',frontend_fetch_get:'fetch GET',express_get:'GET ハンドラー',
 };
 const notes: Record<string,string> = {
   missing_or_dynamic_literal:'属性がない、または値を静的に取得できない',
@@ -52,6 +57,11 @@ const notes: Record<string,string> = {
   unclosed_declaration:'閉じ括弧を確認できない',
   non_literal_identifier:'単純な識別子として確認できない',
   no_explicit_route_arguments:'明示的なパス指定がない',
+};
+const linkLabels: Record<string,string> = {
+  same_literal_path:'画面 → Action パス',declared_action_class:'Action 設定 → Java クラス',
+  literal_config_reference:'配置設定 → Struts 構成',spring_prefix_composition:'Spring クラス／メソッドのパス合成',
+  literal_http_route:'fetch GET → ハンドラー候補',explicit_orm_table:'ORM テーブル宣言 → DDL',
 };
 const PAGE = 30;
 
@@ -91,7 +101,7 @@ export default function SourceStructure({runId,onEvidence}: Props) {
   const anchorsById = new Map(data?.anchors.map(a=>[a.anchorId,a]));
   const linkRows = data?.links.flatMap(link => {
     const from=anchorsById.get(link.fromAnchorId),to=anchorsById.get(link.toAnchorId);
-    return from && to ? [{from,to}] : [];
+    return from && to ? [{from,to,link}] : [];
   }) ?? [];
 
   return <section id="structure" className="panel source-structure">
@@ -114,7 +124,7 @@ export default function SourceStructure({runId,onEvidence}: Props) {
         <ul>{data.unavailable.map(x=><li key={x.sourceId}>{x.sourceSetId} / {x.relativePath}</li>)}</ul>
       </details>}
       {data.truncated && <p className="source-structure-warning">表示上限あり：返却された宣言は {data.anchors.length} / {data.detectedAnchors} 件です。</p>}
-      {data.linkCandidatesPartial && <p className="source-structure-warning">除外・読出不能・表示上限がある場合、同一パス候補の照合は部分的です。</p>}
+      {data.linkCandidatesPartial && <p className="source-structure-warning">除外・読出不能・表示上限がある場合、構造候補の照合は部分的です。</p>}
       <div className="source-structure-filters">
         <label>抽出プロファイル
           <select value={profile} onChange={event=>{setProfile(event.target.value);setPage(0);}}>
@@ -132,7 +142,7 @@ export default function SourceStructure({runId,onEvidence}: Props) {
           <thead><tr><th>宣言種別</th><th>宣言値</th><th>出典</th></tr></thead>
           <tbody>{rows.slice(page*PAGE,(page+1)*PAGE).map(a=><tr key={a.anchorId}>
             <td>{kindLabels[a.kind] ?? a.kind}</td>
-            <td>{a.value ? <code>{a.value}</code> : <span className="source-structure-warning">未解決{a.note ? `：${notes[a.note] ?? a.note}` : ''}</span>}</td>
+            <td>{a.value ? <><code>{a.value}</code>{a.relatedValue && <> · <code>{a.relatedValue}</code></>}</> : <span className="source-structure-warning">未解決{a.note ? `：${notes[a.note] ?? a.note}` : ''}</span>}</td>
             <td>
               {onEvidence ? <button className="secondary" type="button" onClick={()=>onEvidence(a.sourceId,a.startLine,a.endLine)}>
                 {a.sourceSetId} / {a.relativePath}:{a.startLine}{a.endLine === a.startLine ? '' : `–${a.endLine}`}
@@ -147,10 +157,22 @@ export default function SourceStructure({runId,onEvidence}: Props) {
         <button type="button" className="secondary" disabled={(page+1)*PAGE>=rows.length} onClick={()=>setPage(x=>x+1)}>次へ</button>
       </div>}
       {linkRows.length>0 && <details>
-        <summary>同一パス候補（実行時の接続は未確認） {linkRows.length} 件</summary>
-        <ul>{linkRows.map(({from,to})=><li key={from.anchorId+to.anchorId}>
-          <code>{from.value}</code>：{from.relativePath}:{from.startLine} → {to.relativePath}:{to.startLine}
+        <summary>静的関係候補（実行時の接続は未確認） {linkRows.length} 件</summary>
+        <p>候補を利用する場合は <a href="#graph">業務関係図</a> で同じ固定版の原文を確認してください。</p>
+        <ul>{linkRows.map(({from,to,link})=><li key={link.candidateId}>
+          <strong>{linkLabels[link.kind] ?? link.kind}</strong> <code>{from.value}</code>：
+          {onEvidence ? <button className="secondary" type="button" onClick={()=>onEvidence(from.sourceId,from.startLine,from.endLine)}>{from.relativePath}:{from.startLine}</button> : <span>{from.relativePath}:{from.startLine}</span>}
+          {' → '}
+          {onEvidence ? <button className="secondary" type="button" onClick={()=>onEvidence(to.sourceId,to.startLine,to.endLine)}>{to.relativePath}:{to.startLine}</button> : <span>{to.relativePath}:{to.startLine}</span>}
         </li>)}</ul>
+      </details>}
+      {data.gaps.length>0 && <details>
+        <summary>自動接続しない関係 {data.gaps.length} 件</summary>
+        <ul>{data.gaps.map(gap=>{
+          const anchor=anchorsById.get(gap.anchorId);
+          return <li key={gap.anchorId+gap.kind}><code>{anchor?.value}</code> {anchor?.relativePath}:{anchor?.startLine}：
+            {gap.reason==='ambiguous_static_targets' ? '候補が複数あり未確定' : '一意な静的参照先なし'}</li>;
+        })}</ul>
       </details>}
     </>}
   </section>;

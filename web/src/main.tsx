@@ -4,6 +4,7 @@ import './style.css';
 import RunReview from './RunReview';
 import BusinessGraph from './BusinessGraph';
 import SourceStructure from './SourceStructure';
+import IndexedSearch from './IndexedSearch';
 import { ArchiveImport } from './ArchiveImport';
 
 type Source = { sourceId: string; sourceSetId: string; relativePath: string; bytes: number; lines: number; contentHash: string };
@@ -11,15 +12,14 @@ type Snapshot = { snapshotId: string; files: Source[]; excluded?: Excluded[] };
 type Excluded = { sourceSetId: string; relativePath: string; reason: keyof typeof exclusionLabels };
 const exclusionLabels = { unsupported: '対象外', non_utf8_or_unreadable: 'UTF-8 ではない、または読取不可', too_large: '1 MiB 超', binary: 'バイナリ' };
 type Input = { sourceSetId: string; relativePath: string; text: string };
-type Hit = { file: Source; line: number; excerpt: string };
-type Search = { snapshotId: string; status: 'matched' | 'no_match'; hits: Hit[]; truncated: boolean; indexedCount: number; excludedCount: number | null };
-type Evidence = { evidenceId: string; snapshotId: string; file: Source; startLine: number; endLine: number; excerptHash: string; excerpt: string };
+type DocumentLine = { line:number; locator:{kind:string; sheet?:string; cell?:string; paragraph?:number; page?:number; textLine?:number}; text:string };
+type Evidence = { evidenceId: string; snapshotId: string; file: Source; startLine: number; endLine: number; excerptHash: string; excerpt: string; documentLines?:DocumentLine[] };
 type Run = { runId: string; state: 'scope_frozen'; input: { snapshotId: string; target: string } };
 
 const ROOT = '/api/v1/projects/workspace';
-const extensions = /\.(java|cs|ts|tsx|js|jsx|vue|jsp|jspx|xml|html|json|yaml|yml|properties|sql|md|txt|rs|go|py|rb|php|kt|scala|groovy|sh|bat|ps1|toml|ini|cfg|vb|c|cpp|h|hpp|css)$/i;
+const extensions = /\.(java|cs|ts|tsx|js|jsx|vue|jsp|jspx|xml|html|json|yaml|yml|properties|sql|md|txt|rs|go|py|rb|php|kt|scala|groovy|sh|bat|ps1|toml|ini|cfg|vb|c|cpp|h|hpp|css|csv|tsv)$/i;
 const ignored = /(^|\/)(\.git|node_modules|\.svn|target|\.genzu)(\/|$)/;
-const MAX_FILES = 2500, MAX_FILE = 1024 * 1024, MAX_TOTAL = 16 * 1024 * 1024;
+const MAX_FILES = 8000, MAX_FILE = 1024 * 1024, MAX_TOTAL = 64 * 1024 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 async function api<T>(path: string, body?: object): Promise<T> {
@@ -43,8 +43,7 @@ function App() {
   const [roots, setRoots] = useState<string[]>([]);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [selection, setSelection] = useState<Source | null>(null);
-  const [query, setQuery] = useState('');
-  const [result, setResult] = useState<Search | null>(null);
+  const [extendDocument, setExtendDocument] = useState(false);
   const [evidence, setEvidence] = useState<Evidence | null>(null);
   const [start, setStart] = useState(1), [end, setEnd] = useState(1);
   const [target, setTarget] = useState('');
@@ -66,7 +65,7 @@ function App() {
     finally { setBusy(false); }
   }
   function showSnapshot(s: Snapshot) {
-    setSnap(s); setResult(null); setEvidence(null); setRun(null); setSelection(null); setStart(1); setEnd(1);
+    setSnap(s); setExtendDocument(false); setEvidence(null); setRun(null); setSelection(null); setStart(1); setEnd(1);
   }
   function selectFile(f: Source, line = 1) {
     setSelection(f); setEvidence(null); setStart(line); setEnd(line);
@@ -92,10 +91,10 @@ function App() {
       catch { reject('non_utf8_or_unreadable'); continue; }
       if (text.includes('\0')) { reject('binary'); continue; }
       if (queued.length + next.length >= MAX_FILES || bytes + file.size > MAX_TOTAL)
-        throw Error('取込上限（2,500 ファイル、合計 16 MiB）を超えます。この選択は追加していません。');
+        throw Error('取込上限（8,000 ファイル、合計 64 MiB）を超えます。この選択は追加していません。');
       bytes += file.size; keys.add(k); rejected.delete(k); next.push({ ...entry, text });
     }
-    if (rejected.size > 2500) throw Error('除外ファイル数の上限（2,500 件）を超えます。この選択は追加していません。');
+    if (rejected.size > MAX_FILES) throw Error('除外ファイル数の上限（8,000 件）を超えます。この選択は追加していません。');
     setQueued([...queued, ...next]); setSkipped([...rejected.values()]);
     setMessage(`${next.length} 件追加 · 除外は全選択で ${rejected.size} 件`);
   }
@@ -119,11 +118,19 @@ function App() {
       document.getElementById('evidence')?.scrollIntoView({behavior: 'smooth'});
     });
   }
-  async function search(e: FormEvent) {
-    e.preventDefault();
-    if (!snap) return;
-    setResult(null); setSelection(null); setEvidence(null);
-    await handling(async () => setResult(await api<Search>(`/snapshots/${snap.snapshotId}/search`, { query, limit: 20 })));
+  async function importDocument(file: File) {
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(sourceSet)) throw Error('資料のソース群 ID を指定してください。');
+    if (file.size > MAX_FILE) throw Error('資料の上限は 1 MiB です。');
+    const query = new URLSearchParams({name:file.name});
+    if (extendDocument && snap?.excluded) query.set('baseSnapshotId',snap.snapshotId);
+    const res = await fetch(`${ROOT}/document/${encodeURIComponent(sourceSet)}?${query}`, {
+      method:'POST', headers:{'X-Genzu-Local':'1','Content-Type':'application/octet-stream'}, body:file,
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw Error(data?.message ?? `資料の取込に失敗しました（HTTP ${res.status}）`);
+    showSnapshot(data as Snapshot);
+    setRoots(previous => [...new Set([...previous, (data as Snapshot).snapshotId])]);
+    setMessage('設計資料を固定版に保存しました。抽出位置から根拠を確認できます。');
   }
   async function read(e: FormEvent) {
     e.preventDefault();
@@ -180,6 +187,13 @@ function App() {
           </div>
           <div className="actions"><span>{queued.length} 件を準備中</span><button disabled={busy || !queued.length} onClick={() => void handling(importNow)}>固定版として保存</button><button className="secondary" disabled={busy || (!queued.length && !skipped.length)} onClick={() => {setQueued([]); setSkipped([]);}}>選択をクリア</button></div>
           {skipped.length > 0 && <Exclusions list={skipped} />}
+          <div className="actions">
+            <label className="upload">設計資料を直接取り込む<input type="file" accept=".xls,.xlsx,.doc,.docx,.rtf,.pdf" disabled={busy} onChange={e=>{
+              const file=e.currentTarget.files?.[0]; e.currentTarget.value='';
+              if(file) void handling(()=>importDocument(file));
+            }}/></label>
+            {snap?.excluded && <label><input type="checkbox" checked={extendDocument} disabled={busy} onChange={e=>setExtendDocument(e.target.checked)}/>選択中の固定版に設計資料を追加</label>}
+          </div>
           <ArchiveImport busy={busy} onImported={imported} baseSnapshotId={snap?.excluded ? snap.snapshotId : undefined}/>
         </section>
         <section className="panel">
@@ -197,18 +211,18 @@ function App() {
       <section className="panel" id="evidence">
         <div className="tag">02 / EVIDENCE</div><h2>固定版の検索と引用</h2>
         {!snap ? <p>上の画面から固定版を保存または選択してください。</p> : <>
-          <form onSubmit={search} className="filter">
-            <label>検索語<input value={query} onChange={e => setQuery(e.target.value)} required placeholder="例：受注"/></label><button disabled={busy}>検索</button>
-          </form>
-          {result && <div><p className="muted">{result.status === 'no_match' ? '索引済みの資料内で該当 0 件' : `${result.hits.length} 件`}{result.truncated && ' · 上限で打ち切り'}{result.excludedCount === null ? ' · 取込範囲の記録なし' : result.excludedCount > 0 ? ` · 除外 ${result.excludedCount} 件は未検索` : ''}</p>
-          <ul className="hits">{result.hits.map(h => <li key={h.file.sourceId + ':' + h.line}><button className="hit" disabled={busy} onClick={() => selectFile(h.file,h.line)}><strong>{h.file.sourceSetId} / {h.file.relativePath}:{h.line}</strong><span>{h.excerpt}</span></button></li>)}</ul></div>}
+          <IndexedSearch key={snap.snapshotId} snapshotId={snap.snapshotId} busy={busy}
+            onHit={(sourceId,line)=>{const f=snap.files.find(x=>x.sourceId===sourceId);if(f) selectFile(f,line);}}/>
           {selection && <form onSubmit={read} className="filter"><p>{selection.sourceSetId} / {selection.relativePath}（{selection.lines} 行）</p>
             <label>開始行<input type="number" min="1" max={selection.lines} required value={start} onChange={e=>setStart(+e.target.value)}/></label>
             <label>終了行<input type="number" min={start} max={Math.min(selection.lines,start+99)} required value={end} onChange={e=>setEnd(+e.target.value)}/></label>
             <button disabled={busy || !selection.lines}>原文を開く</button>
           </form>}
           {evidence && <div className="quote"><p>固定版 {short(evidence.snapshotId)} · {evidence.startLine}–{evidence.endLine} 行</p>
-            <pre>{evidence.excerpt}</pre><details><summary>根拠を識別する値</summary><p>Evidence <code>{evidence.evidenceId}</code></p><p>SHA-256 <code>{evidence.excerptHash}</code></p></details>
+            {evidence.documentLines?.length ? <ul className="hits">{evidence.documentLines.map(row=><li key={row.line}>
+              <strong>{row.locator.kind==='cell' ? `${row.locator.sheet}!${row.locator.cell}` : row.locator.kind==='paragraph' ? `段落 ${row.locator.paragraph}` : `ページ ${row.locator.page}${row.locator.textLine ? ` · 抽出行 ${row.locator.textLine}` : ''}`}</strong>
+              <pre>{row.text}</pre>
+            </li>)}</ul> : <pre>{evidence.excerpt}</pre>}<details><summary>根拠を識別する値</summary><p>Evidence <code>{evidence.evidenceId}</code></p><p>SHA-256 <code>{evidence.excerptHash}</code></p></details>
           </div>}
         </>}
       </section>

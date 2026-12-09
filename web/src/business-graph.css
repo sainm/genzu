@@ -37,3 +37,9 @@
 .bz-editor textarea { width:100%; min-height:3.6rem; border:1px solid #bdcfc4; border-radius:.35rem; padding:.55rem; color:#203b2e; font:inherit; }
 .bz-proof { border:1px solid #bdcfc4; border-radius:.35rem; min-width:0; }
 .bz-proof .bz-columns { margin-bottom:.5rem; }
+
+.bz-selector { margin: .85rem 0; border: 1px solid var(--line, #d7dfed); border-radius: .65rem; padding: .7rem .9rem; }
+.bz-selector summary { cursor: pointer; font-weight: 700; }
+.bz-selector select, .bz-proof select { max-width: 100%; }
+.bz-selector li { overflow-wrap: anywhere; }
+.bz-statement { padding: .7rem; border-left: 3px solid #809ec8; overflow-wrap: anywhere; }

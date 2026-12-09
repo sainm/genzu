@@ -31,7 +31,11 @@ async function main() {
       const res = await page.request.post(api+u,{data,headers});
       assert.ok(res.ok(), await res.text()); return res.json();
     };
-    const snap = await post('/snapshots',{files:[{sourceSetId:'business',relativePath:'rules.md',text:'決済済みの場合のみ出荷可能'}],excluded:[]});
+    const snap = await post('/snapshots',{files:[
+      {sourceSetId:'business',relativePath:'rules.md',text:'決済済みの場合のみ出荷可能'},
+      {sourceSetId:'legacy',relativePath:'form.jsp',text:'<html:form action="/ship">'},
+      {sourceSetId:'legacy',relativePath:'struts-config.xml',text:'<action path="/ship" type="demo.Ship" />'}
+    ],excluded:[]});
     const proof = await post('/snapshots/'+snap.snapshotId+'/read',{sourceId:snap.files[0].sourceId,startLine:1,endLine:1});
     const run = await post('/runs',{snapshotId:snap.snapshotId,target:'出荷条件',idempotencyKey:'graph'});
     await page.goto(base+'/?run='+run.runId+'#graph');
@@ -65,8 +69,62 @@ async function main() {
     await graph.getByLabel('名称・説明・ID').fill('not-in-graph');
     await graph.getByRole('button',{name:'グラフを検索',exact:true}).click();
     await graph.getByText('該当するノードがありません。',{exact:true}).waitFor();
+    const runPath = '/runs/' + run.runId;
+    const get = async (url) => {
+      const res = await page.request.get(api+url,{headers});
+      assert.ok(res.ok(), await res.text()); return res.json();
+    };
+    const beforeImport = await get(runPath + '/graph');
+    const forged = await page.request.post(api+runPath+'/graph/import', {
+      headers,data:{expectedRevision:beforeImport.revision,candidateId:'f'.repeat(64)}
+    });
+    assert.equal(forged.status(),404);
+    await graph.getByText('構造索引から候補を取り込む',{exact:true}).click();
+    await graph.getByRole('button',{name:'構造候補を読み出す',exact:true}).click();
+    await graph.getByLabel('取込候補').waitFor();
+    const inventory = await get(runPath + '/structure');
+    const candidate = inventory.links.find(c => c.kind === 'same_literal_path');
+    assert.ok(candidate);
+    await graph.getByLabel('取込候補').selectOption(candidate.candidateId);
+    await graph.getByRole('button',{name:'候補として取り込む',exact:true}).click();
+    await graph.getByText('構造索引由来', {exact:false}).waitFor();
+    const importedGraph = await get(runPath + '/graph');
+    const imported = importedGraph.edges.find(e => e.structureCandidateId === candidate.candidateId);
+    assert.equal(imported.status,'candidate');
+    assert.equal(imported.evidence.length,2);
+    const revisionBeforePromotion = importedGraph.revision;
+    assert.deepEqual(await post(runPath+'/graph/import',{expectedRevision:revisionBeforePromotion,candidateId:candidate.candidateId}),importedGraph);
+    const saved = await post(runPath+'/draft', {
+      expectedRevision:0,idempotencyKey:'draft-graph-1',
+      statements:[{id:'S1',profileId:'screen_detail',sectionId:'event',text:'出荷フォームの実装根拠',status:'observed',
+        sourceRefs:[imported.evidence[0]]}]
+    });
+    const malicious = {...imported,statementRefs:[{draftId:saved.draft.draftId,statementId:'S1',workflowRevision:saved.revision}]};
+    let invalid = await page.request.post(api+runPath+'/graph',{headers,data:{
+      expectedRevision:revisionBeforePromotion,nodes:importedGraph.nodes,edges:importedGraph.edges.map(e => e.id===imported.id?malicious:e)
+    }});
+    assert.equal(invalid.status(),422,'a candidate cannot be linked to a design statement as if confirmed');
+    const spoofed = {...malicious,structureCandidateId:'a'.repeat(64),status:'observed'};
+    invalid = await page.request.post(api+runPath+'/graph',{headers,data:{
+      expectedRevision:revisionBeforePromotion,nodes:importedGraph.nodes,edges:importedGraph.edges.map(e => e.id===imported.id?spoofed:e)
+    }});
+    assert.equal(invalid.status(),422,'a candidate ID cannot be forged by the save endpoint');
+    await graph.getByRole('button',{name:'関係を編集',exact:true}).click();
+    await graph.getByLabel('確認区分').selectOption('observed');
+    await graph.getByLabel('理由・確認事項').fill('画面の action と Struts の path を原文から照合。');
+    await graph.getByRole('button',{name:'現在の草案を確認',exact:true}).click();
+    await graph.getByLabel('関連する設計記述').selectOption('S1');
+    await graph.getByRole('button',{name:'設計記述を関連付ける',exact:true}).click();
+    await graph.getByRole('button',{name:'関係を保存',exact:true}).click();
+    await graph.getByRole('button',{name:'固定改訂の記述を表示',exact:true}).click();
+    await graph.getByText('出荷フォームの実装根拠',{exact:true}).waitFor();
+    const historic = await get(runPath + '/graph?revision=' + revisionBeforePromotion);
+    assert.equal(historic.edges.find(e => e.id===imported.id).status,'candidate');
+    const after = await get(runPath + '/graph');
+    const linked = after.edges.find(e => e.id===imported.id);
+    assert.deepEqual(linked.statementRefs,malicious.statementRefs);
     assert.deepEqual(errors,[]);
-    console.log('Passed: browser graph creation, persisted evidence link, traversal, and query.');
+    console.log('Passed: browser graph creation, persisted evidence, traversal, verified candidate import, and immutable draft links.');
   } catch (e) {
     if (page) console.error(await page.locator('body').innerText().catch(() => ''), errors);
     throw e;

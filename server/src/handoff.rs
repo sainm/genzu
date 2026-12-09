@@ -8,6 +8,29 @@ use std::{
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+#[path = "handoff_templates.rs"]
+mod templates;
+
+pub fn template_schema() -> serde_json::Value {
+    json!({"profiles": templates::PROFILES})
+}
+
+pub fn validate_template_fields(
+    profile: &str,
+    section: &str,
+    fields: &BTreeMap<String, String>,
+) -> Result<()> {
+    templates::validate(profile, section, fields)
+}
+
+pub fn missing_template_fields(
+    profile: &str,
+    section: &str,
+    fields: &BTreeMap<String, String>,
+) -> Vec<&'static str> {
+    templates::missing_required(profile, section, fields)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputKind {
@@ -38,6 +61,8 @@ pub struct Package {
     pub statements: Vec<StatementRow>,
     pub citations: Vec<CitationRow>,
     pub reviews: Vec<ReviewRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph: Option<Vec<u8>>,
 }
 
 #[derive(Serialize)]
@@ -59,6 +84,8 @@ pub struct StatementRow {
     pub profile_id: String,
     pub section_id: String,
     pub text: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
     pub status: String,
     pub reason: Option<String>,
 }
@@ -73,6 +100,8 @@ pub struct CitationRow {
     pub relative_path: String,
     pub start_line: usize,
     pub end_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
     pub excerpt_sha256: String,
 }
 #[derive(Serialize)]
@@ -120,6 +149,7 @@ const EVIDENCE: &[&str] = &[
     "相対パス",
     "開始行",
     "終了行",
+    "原本の位置",
     "引用 SHA-256",
     "確認区分",
     "抜粋許可",
@@ -171,15 +201,28 @@ fn validate(p: &Package) -> Result<()> {
     {
         return Err(Error::Invalid("交付台帳の参照が一致しません"));
     }
+    for s in &p.statements {
+        if !s.fields.is_empty() {
+            templates::validate(&s.profile_id, &s.section_id, &s.fields)?;
+        }
+    }
     if p.kind == OutputKind::Handoff {
         for s in &p.statements {
             let r = reviews
                 .get(s.id.as_str())
                 .ok_or(Error::Invalid("未レビューの記述があります"))?;
+            if r.decision == "confirmed"
+                && !s.fields.is_empty()
+                && !templates::missing_required(&s.profile_id, &s.section_id, &s.fields).is_empty()
+            {
+                return Err(Error::Invalid(
+                    "確認済みの設計書行に必須項目の未入力があります",
+                ));
+            }
             if r.decision != "confirmed"
                 && !(matches!(
                     r.decision.as_str(),
-                    "deferred" | "rejected" | "carry_forward" | "carried_forward"
+                    "deferred" | "carry_forward" | "carried_forward"
                 ) && nonempty(r.reason.as_deref())
                     && nonempty(r.next_owner.as_deref())
                     && nonempty(r.next_action.as_deref()))
@@ -293,7 +336,7 @@ fn sheet_name(profile: &str, index: usize) -> String {
     let label = match profile {
         "business_rule" => "業務ルール",
         "implementation_map" => "実装対応",
-        "screen_spec" => "画面仕様",
+        "screen_spec" => "画面仕様・未分類",
         "event_processing" => "イベント処理",
         "database" => "DB処理",
         "external_interface" => "外部インターフェース",
@@ -305,7 +348,7 @@ fn sheet_name(profile: &str, index: usize) -> String {
 
 pub fn build(p: &Package) -> Result<Vec<u8>> {
     validate(p)?;
-    let canonical = serde_json::to_vec(&("genzu.handoff.v1", p)).map_err(|_| Error::Unavailable)?;
+    let canonical = serde_json::to_vec(&("genzu.handoff.v2", p)).map_err(|_| Error::Unavailable)?;
     let delivery_id = digest(&canonical);
     let review_by_id: BTreeMap<_, _> = p
         .reviews
@@ -356,10 +399,15 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
                 e.relative_path.clone(),
                 e.start_line.to_string(),
                 e.end_line.to_string(),
+                e.locator.clone().unwrap_or_default(),
                 e.excerpt_sha256.clone(),
                 review_label(review_by_id.get(e.statement_id.as_str()).copied()).into(),
                 "なし".into(),
-                "別途保管の固定版原本を相対パスと行範囲で照合".into(),
+                if e.locator.is_some() {
+                    "別途保管の固定版原本を相対パスと原本の位置で照合".into()
+                } else {
+                    "別途保管の固定版原本を相対パスと行範囲で照合".into()
+                },
             ]
         })
         .collect();
@@ -372,6 +420,11 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
     }
     let mut open_rows = Vec::new();
     let mut profiles: BTreeMap<&str, Vec<Row>> = BTreeMap::new();
+    let mut by_sheet: BTreeMap<&str, Vec<Row>> = BTreeMap::new();
+    let has_screen = p
+        .statements
+        .iter()
+        .any(|s| templates::is_screen(&s.profile_id));
     for s in &p.statements {
         let review = review_by_id.get(s.id.as_str()).copied();
         let disposition = review_label(review);
@@ -379,7 +432,7 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         if review.is_some_and(|r| r.decision == "rejected") {
             design_text = format!("【採用せず】{design_text}");
         }
-        profiles.entry(&s.profile_id).or_default().push(vec![
+        let base = vec![
             s.id.clone(),
             s.profile_id.clone(),
             s.section_id.clone(),
@@ -387,7 +440,29 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
             status_label(&s.status).into(),
             s.reason.clone().unwrap_or_default(),
             disposition.into(),
-        ]);
+        ];
+        if let Some(section) = templates::select(&s.profile_id, &s.section_id) {
+            let mut columns = vec![s.id.clone()];
+            columns.extend(
+                section
+                    .fields
+                    .iter()
+                    .map(|f| s.fields.get(f.key).cloned().unwrap_or_default()),
+            );
+            columns.extend(base.into_iter().skip(1));
+            columns.push(
+                by_statement
+                    .get(s.id.as_str())
+                    .map(|ids| ids.iter().copied().collect::<Vec<_>>().join(";"))
+                    .unwrap_or_default(),
+            );
+            columns.push(
+                templates::missing_required(&s.profile_id, &s.section_id, &s.fields).join("、"),
+            );
+            by_sheet.entry(section.sheet).or_default().push(columns);
+        } else {
+            profiles.entry(&s.profile_id).or_default().push(base);
+        }
         if review.is_none_or(|r| r.decision != "confirmed") {
             open_rows.push(vec![
                 format!("OPEN-{}", s.id),
@@ -436,6 +511,51 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
     let metadata_epoch = ExcelDateTime::from_ymd(2000, 1, 1).map_err(|_| Error::Unavailable)?;
     book.set_properties(&DocProperties::new().set_creation_datetime(&metadata_epoch));
     add_sheet(&mut book, "版情報", &["項目", "値"], &info)?;
+    if has_screen {
+        add_sheet(&mut book, "表紙", &["項目", "値"], &info)?;
+        add_sheet(
+            &mut book,
+            "改訂履歴",
+            &[
+                "文書版",
+                "対象範囲",
+                "作成・照合区分",
+                "レビュー担当",
+                "Run ID",
+                "注記",
+            ],
+            &[vec![
+                p.revision.to_string(),
+                p.target.clone(),
+                p.kind.label().into(),
+                p.reviewer.clone().unwrap_or_default(),
+                p.run_id.clone(),
+                "この交付版の履歴行。過去の改訂は推定しません。".into(),
+            ]],
+        )?;
+    }
+    for profile in templates::PROFILES {
+        for section in profile.sections {
+            if !(by_sheet.contains_key(section.sheet)
+                || profile.profile_id == "screen_spec" && has_screen)
+            {
+                continue;
+            }
+            let mut header = vec!["記述 ID"];
+            header.extend(section.fields.iter().map(|f| f.label));
+            header.extend_from_slice(&DESIGN[1..]);
+            header.extend_from_slice(&["根拠 ID", "未入力の必須項目"]);
+            add_sheet(
+                &mut book,
+                section.sheet,
+                &header,
+                by_sheet
+                    .get(section.sheet)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            )?;
+        }
+    }
     for (index, (profile, rows)) in profiles.iter().enumerate() {
         add_sheet(&mut book, &sheet_name(profile, index), DESIGN, rows)?;
     }
@@ -459,15 +579,35 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         ("evidence.csv", csv(EVIDENCE, &evidence_rows)),
         ("open-items.csv", csv(OPEN, &open_rows)),
     ];
+    if let Some(graph) = &p.graph {
+        files.push(("graph.json", graph.clone()));
+    }
+    let graph_revision = p
+        .graph
+        .as_ref()
+        .map(|bytes| {
+            let value: serde_json::Value =
+                serde_json::from_slice(bytes).map_err(|_| Error::Unavailable)?;
+            if value["runId"] != p.run_id || value["snapshotId"] != p.snapshot_id {
+                return Err(Error::Invalid(
+                    "Graph の Run／固定版が交付情報と一致しません",
+                ));
+            }
+            value["revision"]
+                .as_u64()
+                .filter(|r| *r > 0)
+                .ok_or(Error::Invalid("Graph の改訂を特定できません"))
+        })
+        .transpose()?;
     let file_info: Vec<_> = files
         .iter()
         .map(|(path, bytes)| json!({"path":path,"sha256":digest(bytes),"size":bytes.len()}))
         .collect();
     let manifest = json!({
-        "schemaVersion":"genzu.handoff.v1",
+        "schemaVersion":"genzu.handoff.v2",
         "deliveryId": delivery_id,
         "projectId":p.project_id, "runId":p.run_id, "snapshotId":p.snapshot_id,
-        "documentVersion":p.revision, "outputKind":p.kind, "reviewer":p.reviewer,
+        "documentVersion":p.revision, "outputKind":p.kind, "reviewer":p.reviewer, "graphRevision":graph_revision,
         "scope":{"target":p.target,"indexedCount":indexed,"excludedCount":p.excluded_count},
         "reviewSummary":{"confirmed":p.reviews.iter().filter(|r|r.decision=="confirmed").count(),"open":open_rows.len(),"total":p.statements.len()},
         "files":file_info
@@ -512,6 +652,7 @@ mod tests {
             kind: OutputKind::Handoff,
             reviewer: Some("確認担当".into()),
             excluded_count: Some(1),
+            graph: None,
             sources: vec![
                 SourceRow {
                     source_id: Some(source.clone()),
@@ -540,6 +681,7 @@ mod tests {
                     profile_id: "business_rule".into(),
                     section_id: "出荷".into(),
                     text: "=HYPERLINK(\"https://invalid.example\",\"出荷\")".into(),
+                    fields: BTreeMap::new(),
                     status: "observed".into(),
                     reason: None,
                 },
@@ -548,6 +690,7 @@ mod tests {
                     profile_id: "implementation_map".into(),
                     section_id: "例外".into(),
                     text: "実装経路の確認が必要".into(),
+                    fields: BTreeMap::new(),
                     status: "unresolved".into(),
                     reason: Some("資料不足".into()),
                 },
@@ -561,6 +704,7 @@ mod tests {
                 relative_path: relative,
                 start_line: 2,
                 end_line: 3,
+                locator: Some("画面項目!B11".into()),
                 excerpt_sha256: "excerpt-hash".into(),
             }],
             reviews: vec![
@@ -617,5 +761,146 @@ mod tests {
         assert!(matches!(build(&p), Err(Error::Invalid(_))));
         p.kind = OutputKind::Draft;
         assert!(build(&p).is_ok());
+    }
+    #[test]
+    fn template_payloads_are_editable_and_preserve_required_field_gaps() {
+        let mut p = sample();
+        p.kind = OutputKind::Draft;
+        let cases: &[(&str, &str, &str, &[(&str, &str)])] = &[
+            (
+                "screen_spec",
+                "image",
+                "画面の配置",
+                &[("screenId", "S-1"), ("screenName", "受注")],
+            ),
+            (
+                "screen_spec",
+                "io",
+                "受注を送信",
+                &[
+                    ("screenId", "S-1"),
+                    ("ioName", "受注"),
+                    ("direction", "入力"),
+                ],
+            ),
+            (
+                "screen_spec",
+                "items",
+                "番号を記入",
+                &[
+                    ("screenId", "S-1"),
+                    ("itemId", "order"),
+                    ("itemName", "注文番号"),
+                ],
+            ),
+            (
+                "screen_spec",
+                "events",
+                "確定をクリック",
+                &[
+                    ("screenId", "S-1"),
+                    ("eventId", "confirm"),
+                    ("trigger", "確定ボタン"),
+                ],
+            ),
+            (
+                "screen_spec",
+                "db",
+                "受注を更新",
+                &[
+                    ("screenId", "S-1"),
+                    ("operationId", "update"),
+                    ("tableName", "orders"),
+                ],
+            ),
+            (
+                "api_spec",
+                "main",
+                "出荷取得",
+                &[("method", "GET"), ("route", "/api/shipments")],
+            ),
+            (
+                "database",
+                "main",
+                "主キー",
+                &[
+                    ("tableName", "orders"),
+                    ("columnName", "id"),
+                    ("dataType", "BIGINT"),
+                ],
+            ),
+            (
+                "screen_transition",
+                "main",
+                "一覧へ戻る",
+                &[("fromScreen", "S-1"), ("toScreen", "S-2")],
+            ),
+            (
+                "er",
+                "main",
+                "内訳",
+                &[("fromEntity", "orders"), ("toEntity", "line_items")],
+            ),
+            (
+                "batch",
+                "main",
+                "出荷日の計算",
+                &[("jobId", "JOB-1"), ("jobName", "出荷日計算")],
+            ),
+            (
+                "report",
+                "main",
+                "出荷集計表",
+                &[("reportId", "R-1"), ("reportTitle", "出荷集計表")],
+            ),
+            (
+                "interface",
+                "main",
+                "得意先受注受信",
+                &[("interfaceId", "IF-1")],
+            ),
+        ];
+        for (i, (profile, section, text, fields)) in cases.iter().enumerate() {
+            p.statements.push(StatementRow {
+                id: format!("template-{i}"),
+                profile_id: (*profile).into(),
+                section_id: (*section).into(),
+                text: (*text).into(),
+                fields: fields
+                    .iter()
+                    .map(|(k, v)| ((*k).into(), (*v).into()))
+                    .collect(),
+                status: "unresolved".into(),
+                reason: Some("動作未確認".into()),
+            });
+        }
+        assert_eq!(
+            missing_template_fields("interface", "main", &p.statements.last().unwrap().fields),
+            vec!["相手先"]
+        );
+        let graph = br#"{"revision":2,"runId":"fixture-run","snapshotId":"fixture-snapshot","nodes":[],"edges":[]}"#.to_vec();
+        p.graph = Some(graph.clone());
+        let result = build(&p).unwrap();
+        assert_eq!(result, build(&p).unwrap());
+        let mut archive = zip::ZipArchive::new(Cursor::new(&result)).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_reader(archive.by_name("delivery-manifest.json").unwrap()).unwrap();
+        assert_eq!(archive.len(), 7);
+        assert!(
+            manifest["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["path"] == "graph.json" && x["sha256"] == digest(&graph))
+        );
+        if let Some(path) = std::env::var_os("GENZU_HANDOFF_TEMPLATE_FIXTURE_OUT") {
+            std::fs::write(path, result).unwrap();
+        }
+        p.statements
+            .last_mut()
+            .unwrap()
+            .fields
+            .insert("fakeField".into(), "ignored?".into());
+        assert!(matches!(build(&p), Err(Error::Invalid(_))));
     }
 }

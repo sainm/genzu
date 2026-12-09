@@ -11,6 +11,7 @@ impl Repository {
         run_id: &str,
         revision: u64,
         kind: OutputKind,
+        graph_revision: Option<u64>,
     ) -> Result<Vec<u8>> {
         let view = self.workflow_at(project, run_id, revision)?;
         let draft = view.draft.ok_or(Error::Conflict)?;
@@ -69,6 +70,17 @@ impl Repository {
         for s in draft.statements {
             for r in &s.source_refs {
                 let e = self.verified_quote(project, &view.snapshot_id, r)?;
+                let locator = if e.document_lines.is_empty() {
+                    None
+                } else {
+                    Some(
+                        e.document_lines
+                            .iter()
+                            .map(|row| row.display_locator())
+                            .collect::<Vec<_>>()
+                            .join(" / "),
+                    )
+                };
                 citations.push(CitationRow {
                     evidence_id: e.evidence_id,
                     statement_id: s.id.clone(),
@@ -83,6 +95,7 @@ impl Repository {
                     start_line: e.start_line,
                     end_line: e.end_line,
                     excerpt_sha256: e.excerpt_hash,
+                    locator,
                 });
             }
             statements.push(StatementRow {
@@ -91,6 +104,7 @@ impl Repository {
                 section_id: s.section_id,
                 text: s.text,
                 reason: s.reason,
+                fields: s.fields.unwrap_or_default(),
                 status: match s.status {
                     Status::Observed => "observed",
                     Status::Candidate => "candidate",
@@ -118,6 +132,36 @@ impl Repository {
                 .into(),
             })
             .collect();
+        let graph = graph_revision
+            .map(|revision| {
+                let graph = self.graph_at(project, run_id, revision)?;
+                if graph
+                    .edges
+                    .iter()
+                    .flat_map(|e| &e.statement_refs)
+                    .any(|r| r.draft_id != draft.draft_id)
+                {
+                    return Err(Error::Invalid(
+                        "Graph の記述参照が別の草案を指しています。対応する版を選択してください",
+                    ));
+                }
+                for proof in graph.edges.iter().flat_map(|e| &e.evidence) {
+                    let evidence = self.evidence(
+                        project,
+                        &view.snapshot_id,
+                        crate::ReadRequest {
+                            source_id: proof.source_id.clone(),
+                            start_line: proof.start_line,
+                            end_line: proof.end_line,
+                        },
+                    )?;
+                    if evidence.evidence_id != proof.evidence_id {
+                        return Err(Error::Invalid("Graph の根拠が固定版に一致しません"));
+                    }
+                }
+                self.graph_export(project, run_id, revision)
+            })
+            .transpose()?;
         handoff::build(&Package {
             project_id: project.into(),
             run_id: run_id.into(),
@@ -131,6 +175,7 @@ impl Repository {
             citations,
             reviews,
             reviewer,
+            graph,
         })
     }
 }

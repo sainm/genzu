@@ -1,7 +1,7 @@
 //! Bounded, read-only declaration inventory. No parser execution, build, network or code evaluation.
 use super::{Error, FileMeta, MAX_LINES, Repository, Result, digest};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const MAX_ANCHORS: usize = 400;
 const MAX_LINKS: usize = 200;
@@ -22,8 +22,9 @@ pub struct Structure {
     unavailable: Vec<Unavailable>,
     profiles: BTreeMap<&'static str, usize>,
     detected_anchors: usize,
-    anchors: Vec<Anchor>,
-    links: Vec<Link>,
+    pub anchors: Vec<Anchor>,
+    pub links: Vec<Link>,
+    gaps: Vec<Gap>,
     truncated: bool,
     link_candidates_partial: bool,
 }
@@ -38,27 +39,37 @@ struct Unavailable {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Anchor {
-    anchor_id: String,
-    source_id: String,
-    source_set_id: String,
-    relative_path: String,
-    start_line: usize,
-    end_line: usize,
-    profile: &'static str,
-    kind: &'static str,
-    value: Option<String>,
-    status: &'static str,
-    note: Option<&'static str>,
+pub struct Anchor {
+    pub anchor_id: String,
+    pub source_id: String,
+    pub source_set_id: String,
+    pub relative_path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub profile: &'static str,
+    pub kind: &'static str,
+    pub value: Option<String>,
+    pub related_value: Option<String>,
+    pub status: &'static str,
+    pub note: Option<&'static str>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Link {
-    from_anchor_id: String,
-    to_anchor_id: String,
+pub struct Link {
+    pub candidate_id: String,
+    pub from_anchor_id: String,
+    pub to_anchor_id: String,
+    pub kind: &'static str,
+    pub status: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Gap {
+    anchor_id: String,
     kind: &'static str,
-    status: &'static str,
+    reason: &'static str,
 }
 
 struct Match {
@@ -66,6 +77,7 @@ struct Match {
     last: usize,
     kind: &'static str,
     value: Option<String>,
+    related_value: Option<String>,
     note: Option<&'static str>,
 }
 
@@ -76,7 +88,7 @@ impl Repository {
         let mut inventory = Structure {
             run_id: run.run_id,
             snapshot_id: s.snapshot_id,
-            inventory_version: "literal-declarations-v1",
+            inventory_version: "literal-declarations-v2",
             indexed_count: s.files.len(),
             excluded_count: s.excluded.as_ref().map(Vec::len),
             scanned_count: 0,
@@ -87,6 +99,7 @@ impl Repository {
             detected_anchors: 0,
             anchors: Vec::new(),
             links: Vec::new(),
+            gaps: Vec::new(),
             truncated: false,
             link_candidates_partial: false,
         };
@@ -113,6 +126,11 @@ impl Repository {
             inventory.scanned_count += 1;
             *inventory.profiles.entry(profile).or_default() += 1;
             scan(profile, &contents, |m| inventory.push(profile, &file, m));
+            if profile == "spring" {
+                java_context(&file.relative_path, &contents, &mut |m| {
+                    inventory.push(profile, &file, m)
+                });
+            }
         }
         inventory.finish();
         Ok(inventory)
@@ -127,7 +145,7 @@ impl Structure {
             return;
         }
         let anchor_id = digest(format!(
-            "genzu.structure.v1\0{}\0{}\0{}\0{}\0{}\0{}",
+            "genzu.structure.v2\0{}\0{}\0{}\0{}\0{}\0{}",
             self.snapshot_id, file.source_id, m.first, m.last, m.kind, self.detected_anchors
         ));
         self.anchors.push(Anchor {
@@ -145,6 +163,7 @@ impl Structure {
                 "unresolved"
             },
             value: m.value,
+            related_value: m.related_value,
             note: m.note,
         });
     }
@@ -157,46 +176,134 @@ impl Structure {
         if self.truncated {
             return;
         }
-        let mut routes = BTreeMap::new();
-        let mut ambiguous = BTreeSet::new();
-        for a in self.anchors.iter().filter(|a| a.kind == "struts_action") {
-            if let Some(value) = &a.value
-                && value.starts_with('/')
-            {
-                let k = (&a.source_set_id, value);
-                if routes.insert(k, &a.anchor_id).is_some() {
-                    ambiguous.insert(k);
-                }
+        // Join only exact declarations inside a single source group; ambiguous peers are not connected.
+        let mut by_value: BTreeMap<(&str, &str, &str), Vec<&Anchor>> = BTreeMap::new();
+        let mut by_file: BTreeMap<(&str, &str, &str), Vec<&Anchor>> = BTreeMap::new();
+        for a in &self.anchors {
+            if let Some(v) = a.value.as_deref() {
+                by_value
+                    .entry((&a.source_set_id, a.kind, v))
+                    .or_default()
+                    .push(a);
+                by_file
+                    .entry((&a.source_set_id, a.kind, &a.relative_path))
+                    .or_default()
+                    .push(a);
             }
         }
-        for a in self.anchors.iter().filter(|a| a.kind == "jsp_form_action") {
-            let Some(value) = &a.value else { continue };
-            let k = (&a.source_set_id, value);
-            if !ambiguous.contains(&k)
-                && let Some(target) = routes.get(&k)
-            {
+        for a in &self.anchors {
+            let Some(value) = a.value.as_deref() else {
+                continue;
+            };
+            let group = a.source_set_id.as_str();
+            let (kind, targets): (&str, Vec<&Anchor>) = match a.kind {
+                "jsp_form_action" if http_path(value) => (
+                    "same_literal_path",
+                    by_value
+                        .get(&(group, "struts_action", value))
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+                "struts_action" if a.related_value.is_some() => (
+                    "declared_action_class",
+                    a.related_value
+                        .as_deref()
+                        .and_then(|value| by_value.get(&(group, "java_declared_class", value)))
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+                "webxml_struts_config" => {
+                    let segment = value.trim_start_matches('/');
+                    let root = a
+                        .relative_path
+                        .strip_suffix("WEB-INF/web.xml")
+                        .filter(|r| r.is_empty() || r.ends_with('/'));
+                    let expected = root.map(|r| format!("{r}{segment}"));
+                    (
+                        "literal_config_reference",
+                        self.anchors
+                            .iter()
+                            .filter(|b| {
+                                b.kind == "struts_config_file"
+                                    && b.source_set_id == group
+                                    && expected.as_deref() == Some(b.relative_path.as_str())
+                            })
+                            .collect(),
+                    )
+                }
+
+                "spring_composed_route" => (
+                    "spring_prefix_composition",
+                    by_file
+                        .get(&(group, "spring_class_prefix", &a.relative_path))
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+                "frontend_fetch_get" => (
+                    "literal_http_route",
+                    by_value
+                        .get(&(group, "express_get", value))
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+                "orm_table" => (
+                    "explicit_orm_table",
+                    by_value
+                        .get(&(group, "sql_create_table", value))
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+                _ => continue,
+            };
+            // A fetch or config path may map to its own file in malformed/examples. Neither is a cross-file candidate.
+            let targets: Vec<_> = targets
+                .into_iter()
+                .filter(|b| b.source_id != a.source_id || kind == "spring_prefix_composition")
+                .collect();
+            if let [b] = targets.as_slice() {
                 if self.links.len() == MAX_LINKS {
                     self.truncated = true;
                     self.link_candidates_partial = true;
                     return;
                 }
+                let candidate_id = digest(format!(
+                    "genzu.structure.candidate.v1\0{}\0{}\0{}\0{kind}",
+                    self.snapshot_id, a.anchor_id, b.anchor_id
+                ));
                 self.links.push(Link {
+                    candidate_id,
                     from_anchor_id: a.anchor_id.clone(),
-                    to_anchor_id: (*target).clone(),
-                    kind: "same_literal_path",
+                    to_anchor_id: b.anchor_id.clone(),
+                    kind,
                     status: "candidate",
                 });
+            } else if self.gaps.len() < MAX_LINKS {
+                self.gaps.push(Gap {
+                    anchor_id: a.anchor_id.clone(),
+                    kind,
+                    reason: if targets.is_empty() {
+                        "no_unique_static_target"
+                    } else {
+                        "ambiguous_static_targets"
+                    },
+                });
+            } else {
+                self.truncated = true;
+                self.link_candidates_partial = true;
             }
         }
     }
 }
+
 fn profile(path: &str) -> Option<&'static str> {
     let name = path.rsplit('/').next()?.to_ascii_lowercase();
     let extension = name.rsplit_once('.')?.1;
     match extension {
         "jsp" | "jspx" => Some("jsp"),
         "xml" if name == "struts.xml" || name.starts_with("struts-config") => Some("struts"),
+        "xml" if name == "web.xml" => Some("webxml"),
         "java" => Some("spring"),
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => Some("js_http"),
         "py" => Some("python_web"),
         "sql" => Some("sql"),
         _ => None,
@@ -206,12 +313,31 @@ fn profile(path: &str) -> Option<&'static str> {
 fn scan(profile: &str, source: &str, mut emit: impl FnMut(Match)) {
     match profile {
         "jsp" | "struts" => markup(profile, source, &mut emit),
+        "webxml" => webxml(source, &mut emit),
+        "js_http" => js_http(source, &mut emit),
         "spring" | "python_web" | "sql" => code(profile, source, &mut emit),
         _ => {}
     }
 }
 
 fn markup(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
+    if profile == "struts" && !source.trim().is_empty() {
+        // Source is a recognized Struts configuration by exact filename convention; this
+        // anchor identifies the referenced file, not an inferred mapping inside it.
+        let n = source
+            .lines()
+            .position(|l| !l.trim().is_empty())
+            .unwrap_or_default()
+            + 1;
+        emit(Match {
+            related_value: None,
+            first: n,
+            last: n,
+            kind: "struts_config_file",
+            value: Some("Struts configuration".into()),
+            note: None,
+        });
+    }
     let bytes = source.as_bytes();
     let mut cursor = 0;
     let mut line = 1;
@@ -279,7 +405,15 @@ fn markup(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
                 } else {
                     attribute(attrs, attr).and_then(literal_path)
                 };
+                let related_value = if kind == "struts_action" && !over_limit {
+                    attribute(attrs, "type")
+                        .filter(|s| qualified_java(s))
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
                 emit(Match {
+                    related_value,
                     first,
                     last: last.min(first + MAX_LINES - 1),
                     kind,
@@ -359,6 +493,393 @@ fn literal_path(text: &str) -> Option<String> {
     .then(|| s.to_owned())
 }
 
+fn http_path(s: &str) -> bool {
+    s.starts_with('/')
+        && !s.starts_with("//")
+        && s.len() <= MAX_TOKEN
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-' | b'.' | b'~'))
+}
+fn qualified_java(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_TOKEN
+        && s.split('.').all(|part| {
+            let mut b = part.bytes();
+            b.next()
+                .is_some_and(|x| x.is_ascii_alphabetic() || x == b'_')
+                && b.all(|x| x.is_ascii_alphanumeric() || x == b'_')
+        })
+}
+fn literal_expr(s: &str) -> Option<String> {
+    let s = s.trim();
+    let quote = s.chars().next().filter(|q| matches!(q, '"' | '\''))?;
+    let raw = s.strip_prefix(quote)?.strip_suffix(quote)?;
+    (!raw.contains(quote)).then_some(raw).and_then(literal_path)
+}
+
+// Mask quoted/comment text before asking structural questions. Retain byte offsets for
+// indexing into the original line and never interpret textual braces as class scopes.
+fn mask_quoted(s: &str) -> String {
+    let src = s.as_bytes();
+    let mut out = src.to_vec();
+    let mut quote = None;
+    let mut i = 0;
+    while i < src.len() {
+        let c = src[i];
+        if let Some(q) = quote {
+            out[i] = b' ';
+            if c == b'\\' && i + 1 < src.len() {
+                out[i + 1] = b' ';
+                i += 1;
+            } else if c == q {
+                quote = None;
+            }
+        } else if matches!(c, b'\'' | b'"') {
+            out[i] = b' ';
+            quote = Some(c);
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn java_context(path: &str, src: &str, emit: &mut impl FnMut(Match)) {
+    let mut lx = Lexer::default();
+    let mut depth = 0i32;
+    let mut scoped = Vec::new();
+    let mut package = None;
+    let mut classes = Vec::new();
+    // Limit extra work for one source and keep the core lexical anchors independent.
+    for (i, raw) in src.lines().enumerate() {
+        if i >= 20_000 {
+            return;
+        }
+        let clean = lx.line(raw, "spring");
+        let masked = mask_quoted(&clean);
+        let line = masked.trim();
+        if depth == 0 {
+            if let Some(p) = line
+                .strip_prefix("package ")
+                .and_then(|x| x.strip_suffix(';'))
+                && qualified_java(p.trim())
+            {
+                package = Some((p.trim().to_owned(), i + 1));
+            }
+            let mut words = line
+                .split(|x: char| x.is_ascii_whitespace() || x == '{')
+                .filter(|s| !s.is_empty());
+            if line.ends_with('{')
+                && words.by_ref().any(|x| x == "class")
+                && let Some(name) = words
+                    .next()
+                    .filter(|x| qualified_java(x) && !x.contains('.'))
+            {
+                classes.push((i + 1, name.to_owned()));
+            }
+        }
+        scoped.push((depth, clean));
+        for b in masked.bytes() {
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+            }
+        }
+        if depth < 0 {
+            return;
+        }
+    }
+    let [(class_line, class)] = classes.as_slice() else {
+        return;
+    };
+    if depth != 0
+        || path
+            .rsplit('/')
+            .next()
+            .and_then(|x| x.strip_suffix(".java"))
+            != Some(class.as_str())
+    {
+        return;
+    }
+    if let Some((p, package_line)) = package
+        && package_line <= *class_line
+        && *class_line - package_line < MAX_LINES
+    {
+        emit(Match {
+            related_value: None,
+            first: package_line,
+            last: *class_line,
+            kind: "java_declared_class",
+            value: Some(format!("{p}.{class}")),
+            note: None,
+        });
+    }
+    let mut route_matches = Vec::new();
+    code("spring", src, &mut |item| route_matches.push(item));
+    let adjacent = |from: usize, to: usize| {
+        (to > from && to - from <= 8)
+            && scoped.get(from..to - 1).is_some_and(|between| {
+                between.iter().all(|(_, line)| {
+                    let line = line.trim();
+                    line.is_empty()
+                        || matches!(line, "@Controller" | "@RestController" | "@ResponseBody")
+                })
+            })
+    };
+    let class_routes: Vec<_> = route_matches
+        .iter()
+        .filter(|m| {
+            m.kind == "spring_request"
+                && scoped.get(m.first - 1).is_some_and(|(d, _)| *d == 0)
+                && adjacent(m.last, *class_line)
+        })
+        .collect();
+    if let [m] = class_routes.as_slice()
+        && let Some(prefix) = m.value.as_deref().filter(|v| http_path(v))
+    {
+        emit(Match {
+            related_value: None,
+            first: m.first,
+            last: *class_line,
+            kind: "spring_class_prefix",
+            value: Some(prefix.into()),
+            note: None,
+        });
+        for m in route_matches.iter().filter(|m| {
+            m.first > *class_line && scoped.get(m.first - 1).is_some_and(|(d, _)| *d == 1)
+        }) {
+            // Only compose directly adjacent literal mapping + concrete method declaration
+            // within the sole recognized top-level class. No interface/DI/runtime resolution.
+            let Some((body, decl)) = scoped.get(m.last) else {
+                continue;
+            };
+            let author_line = decl.trim();
+            let method = author_line.split_once('(').map(|(head, _)| head.trim());
+            if *body != 1
+                || !author_line.ends_with('{')
+                || !author_line.contains(')')
+                || !method.is_some_and(|head| {
+                    !head.contains('=') && head.split_ascii_whitespace().count() >= 2
+                })
+            {
+                continue;
+            }
+            if let Some(child) = m
+                .value
+                .as_deref()
+                .filter(|v| v.starts_with('/') && !v.starts_with("//"))
+            {
+                let joined = format!(
+                    "{}/{}",
+                    prefix.trim_end_matches('/'),
+                    child.trim_start_matches('/')
+                );
+                if joined.len() <= MAX_TOKEN {
+                    emit(Match {
+                        related_value: None,
+                        first: m.first,
+                        last: m.last + 1,
+                        kind: "spring_composed_route",
+                        value: Some(joined),
+                        note: None,
+                    });
+                }
+            }
+        }
+    }
+    for (i, (depth, line)) in scoped.iter().enumerate().take(*class_line - 1) {
+        if *depth != 0 || !adjacent(i + 1, *class_line) {
+            continue;
+        }
+        let line = line.trim();
+        let Some(arg) = line
+            .strip_prefix("@Table(")
+            .and_then(|x| x.strip_suffix(')'))
+            .and_then(|x| x.trim().strip_prefix("name"))
+            .and_then(|x| x.trim_start().strip_prefix('='))
+        else {
+            continue;
+        };
+        let value = literal_expr(arg).filter(|v| qualified_java(v));
+        emit(Match {
+            related_value: None,
+            first: i + 1,
+            last: i + 1,
+            kind: "orm_table",
+            note: value.is_none().then_some("non_literal_identifier"),
+            value,
+        });
+    }
+}
+
+fn webxml(src: &str, emit: &mut impl FnMut(Match)) {
+    // Only ordinary recognized ActionServlet literal configuration. Expanded entities,
+    // context aliases, vendor keys and external locations are intentionally not resolved.
+    let mut clean = src.as_bytes().to_vec();
+    for (open, close) in [("<!--", "-->"), ("<![CDATA[", "]]>")] {
+        let mut from = 0;
+        while let Some(next) = src[from..].find(open) {
+            let start = from + next;
+            let end = src[start + open.len()..]
+                .find(close)
+                .map_or(src.len(), |n| start + open.len() + n + close.len());
+            for b in &mut clean[start..end] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+            from = end;
+        }
+    }
+    let Ok(clean) = std::str::from_utf8(&clean) else {
+        return;
+    };
+    let line_breaks: Vec<_> = clean
+        .bytes()
+        .enumerate()
+        .filter_map(|(offset, c)| (c == b'\n').then_some(offset))
+        .collect();
+    let mut from = 0;
+    while let Some(next) = clean[from..].find("<servlet>") {
+        let start = from + next;
+        let rest = &clean[start + 9..];
+        let Some(end) = rest.find("</servlet>") else {
+            break;
+        };
+        from = start + 9 + end + 10;
+        let section = &rest[..end];
+        if !xml_plain(section, "servlet-class")
+            .is_some_and(|v| v == "org.apache.struts.action.ActionServlet")
+        {
+            continue;
+        }
+        let mut inner = 0;
+        while let Some(i) = section[inner..].find("<init-param>") {
+            let a = inner + i;
+            let sub = &section[a + 12..];
+            let Some(j) = sub.find("</init-param>") else {
+                break;
+            };
+            inner = a + 12 + j + 13;
+            let block = &sub[..j];
+            if !xml_plain(block, "param-name").is_some_and(|v| {
+                v == "config"
+                    || v.strip_prefix("config/")
+                        .is_some_and(|m| !m.is_empty() && m.len() <= MAX_TOKEN)
+            }) {
+                continue;
+            }
+            let first = line_breaks.partition_point(|&offset| offset < start + 9 + a) + 1;
+            let len = block.bytes().filter(|&b| b == b'\n').count();
+            let value = xml_plain(block, "param-value")
+                .and_then(literal_path)
+                .filter(|v| {
+                    len < MAX_LINES
+                        && v.starts_with("/WEB-INF/")
+                        && http_path(v)
+                        && !v.split('/').any(|c| matches!(c, "." | ".."))
+                });
+            emit(Match {
+                related_value: None,
+                first,
+                last: first + len.min(MAX_LINES - 1),
+                kind: "webxml_struts_config",
+                note: value.is_none().then_some("missing_or_dynamic_literal"),
+                value,
+            });
+        }
+    }
+}
+fn xml_plain<'a>(input: &'a str, key: &str) -> Option<&'a str> {
+    let (_, tail) = input.split_once(&format!("<{key}>"))?;
+    let (body, _) = tail.split_once(&format!("</{key}>"))?;
+    let body = body.trim();
+    (!body.contains(['<', '&'])).then_some(body)
+}
+
+fn call_arguments(s: &str) -> Option<&str> {
+    let tail = s.strip_prefix('(')?;
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escape = false;
+    for (i, ch) in tail.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if matches!(ch, '(' | '[' | '{') {
+            depth += 1;
+        } else if ch == ')' && depth == 0 {
+            return Some(&tail[..i]);
+        } else if matches!(ch, ')' | ']' | '}') {
+            depth = depth.checked_sub(1)?;
+        }
+    }
+    None
+}
+
+fn js_http(src: &str, emit: &mut impl FnMut(Match)) {
+    let mut lexer = Lexer::default();
+    for (i, raw) in src.lines().enumerate() {
+        let line = lexer.line(raw, "js_http");
+        let masked = mask_quoted(&line);
+        if masked.trim_start().starts_with("import ") {
+            continue;
+        }
+        let mut covered = 0;
+        for (prefix, kind) in [
+            ("fetch(", "frontend_fetch_get"),
+            ("app.get(", "express_get"),
+            ("router.get(", "express_get"),
+        ] {
+            for (pos, _) in masked.match_indices(prefix).take(8) {
+                if pos < covered
+                    || masked[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '!'))
+                {
+                    continue;
+                }
+                if kind == "frontend_fetch_get" && masked[..pos].trim_end().ends_with("function") {
+                    continue;
+                }
+                covered = pos + prefix.len();
+                let tail = &line[pos + prefix.len() - 1..];
+                let value = if tail.len() > 1200 {
+                    None
+                } else {
+                    call_arguments(tail).and_then(|body| {
+                        covered = pos + prefix.len() + body.len() + 1;
+                        let parts = args(body);
+                        if (kind == "frontend_fetch_get" && parts.len() != 1)
+                            || (kind == "express_get" && parts.len() < 2)
+                        {
+                            return None;
+                        }
+                        literal_expr(parts[0]).filter(|v| http_path(v))
+                    })
+                };
+                emit(Match {
+                    related_value: None,
+                    first: i + 1,
+                    last: i + 1,
+                    kind,
+                    note: value.is_none().then_some("non_literal_or_multiple_routes"),
+                    value,
+                });
+            }
+            covered = 0;
+        }
+    }
+}
+
 fn code(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
     // Skip ordinary comments and multiline literals; only scan source that resembles a declaration.
     let mut lexer = Lexer::default();
@@ -376,6 +897,7 @@ fn code(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
                 args.push_str(line.trim());
                 if let Some(found) = route_call(&args) {
                     emit(Match {
+                        related_value: None,
                         first,
                         last: n,
                         kind,
@@ -388,6 +910,7 @@ fn code(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
                 continue;
             }
             emit(Match {
+                related_value: None,
                 first,
                 last: n - 1,
                 kind,
@@ -428,6 +951,7 @@ fn code(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
                     .then(|| name.to_owned())
                 });
                 emit(Match {
+                    related_value: None,
                     first: n,
                     last: n,
                     kind: "sql_create_table",
@@ -442,6 +966,7 @@ fn code(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
         };
         if remainder.len() > 1200 {
             emit(Match {
+                related_value: None,
                 first: n,
                 last: n,
                 kind,
@@ -450,6 +975,7 @@ fn code(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
             });
         } else if !remainder.starts_with('(') {
             emit(Match {
+                related_value: None,
                 first: n,
                 last: n,
                 kind,
@@ -458,6 +984,7 @@ fn code(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
             });
         } else if let Some(value) = route_call(remainder) {
             emit(Match {
+                related_value: None,
                 first: n,
                 last: n,
                 kind,
@@ -470,6 +997,7 @@ fn code(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
     }
     if let Some((first, kind, _)) = pending {
         emit(Match {
+            related_value: None,
             first,
             last: source.lines().count(),
             kind,
@@ -591,6 +1119,7 @@ fn args(s: &str) -> Vec<&str> {
 struct Lexer {
     block_comment: bool,
     triple: Option<u8>,
+    template: bool,
 }
 impl Lexer {
     fn line(&mut self, original: &str, profile: &str) -> String {
@@ -608,6 +1137,17 @@ impl Lexer {
                     i += 2;
                 } else {
                     out[i] = b' ';
+                    i += 1;
+                }
+            } else if self.template {
+                out[i] = b' ';
+                if c == b'\\' && i + 1 < bytes.len() {
+                    out[i + 1] = b' ';
+                    i += 2;
+                } else {
+                    if c == b'`' {
+                        self.template = false;
+                    }
                     i += 1;
                 }
             } else if let Some(q) = self.triple {
@@ -628,12 +1168,16 @@ impl Lexer {
                 } else {
                     1
                 };
+            } else if profile == "js_http" && c == b'`' {
+                out[i] = b' ';
+                self.template = true;
+                i += 1;
             } else if profile != "python_web" && tail.starts_with(b"/*") {
                 self.block_comment = true;
                 out[i..i + 2].fill(b' ');
                 i += 2;
             } else if (profile == "python_web" && c == b'#')
-                || (profile == "spring" && tail.starts_with(b"//"))
+                || (matches!(profile, "spring" | "js_http") && tail.starts_with(b"//"))
                 || (profile == "sql" && tail.starts_with(b"--"))
             {
                 out[i..].fill(b' ');
@@ -723,7 +1267,7 @@ mod tests {
             (output.unavailable_count, output.excluded_count),
             (0, Some(0))
         );
-        assert_eq!(output.anchors.len(), 12);
+        assert_eq!(output.anchors.len(), 13);
         assert_eq!(output.links.len(), 1);
         assert!(!output.link_candidates_partial);
         assert!(
@@ -764,6 +1308,162 @@ mod tests {
         assert_eq!(
             repo.structure("fixture", &run_id).unwrap().anchors[0].anchor_id,
             output.anchors[0].anchor_id
+        );
+    }
+
+    #[test]
+    fn joins_verified_literals_across_files_and_keeps_gaps() {
+        let docs = [
+            (
+                "shop",
+                "web/order.jsp",
+                r#"<html:form action="/orders"/><form action="/missing"/>"#,
+            ),
+            (
+                "shop",
+                "web/WEB-INF/web.xml",
+                r#"<!-- <servlet><servlet-class>org.apache.struts.action.ActionServlet</servlet-class><init-param><param-name>config</param-name><param-value>/WEB-INF/fake.xml</param-value></init-param></servlet> -->
+<servlet>
+<servlet-class>org.apache.struts.action.ActionServlet</servlet-class>
+<init-param>
+<param-name>config</param-name>
+<param-value>/WEB-INF/struts-config.xml</param-value>
+</init-param>
+</servlet>"#,
+            ),
+            (
+                "shop",
+                "web/WEB-INF/struts-config.xml",
+                r#"<action path="/orders" type="example.OrderAction"/>"#,
+            ),
+            (
+                "shop",
+                "src/main/java/example/OrderAction.java",
+                "package example;\npublic final class OrderAction {\n}",
+            ),
+            (
+                "shop",
+                "src/main/java/example/Order.java",
+                r#"package example;
+@Table(name = "orders")
+public class Order {
+}"#,
+            ),
+            ("shop", "db/schema.sql", "CREATE TABLE orders (id INT);"),
+            (
+                "modern",
+                "Controller.java",
+                r#"package modern;
+@RequestMapping("/v1")
+@RestController
+public class Controller {
+    @GetMapping(path = "/orders/{id}")
+    public int getOrder() {
+        return 1;
+    }
+    @GetMapping(Paths.DYNAMIC)
+    public int uncaptured() {
+        return 0;
+    }
+}"#,
+            ),
+            (
+                "modern",
+                "frontend/Orders.tsx",
+                r#"const ignored = "fetch('/fake')";
+const value = useQuery(() => fetch('/orders'));
+const scoped = window.fetch('/do-not-infer');
+const notGet = fetch('/orders', {'method':'POST'});
+const noEndpoint = fetch('/without');"#,
+            ),
+            (
+                "modern",
+                "backend/api.ts",
+                r#"// app.get('/fake', handler)
+router.get('/orders', handler);
+router.get('/dup', first);
+app.get('/dup', second);"#,
+            ),
+            ("modern", "frontend/Dup.jsx", "const x = fetch('/dup');"),
+        ];
+        let files = docs
+            .iter()
+            .map(|(group, path, body)| file(group, path, body.to_string()))
+            .collect();
+        let (_tmp, repo, snap, run) = prepare(files, Some(vec![]));
+        let result = repo.structure("fixture", &run).unwrap();
+        let ids: std::collections::BTreeSet<_> =
+            result.links.iter().map(|x| &x.candidate_id).collect();
+        assert_eq!(ids.len(), result.links.len());
+        for kind in [
+            "same_literal_path",
+            "declared_action_class",
+            "literal_config_reference",
+            "spring_prefix_composition",
+            "literal_http_route",
+            "explicit_orm_table",
+        ] {
+            let found = result
+                .links
+                .iter()
+                .find(|x| x.kind == kind)
+                .unwrap_or_else(|| panic!("missing {kind}"));
+            assert_eq!(found.status, "candidate");
+            for id in [&found.from_anchor_id, &found.to_anchor_id] {
+                let a = result.anchors.iter().find(|a| &a.anchor_id == id).unwrap();
+                repo.evidence(
+                    "fixture",
+                    &snap,
+                    ReadRequest {
+                        source_id: a.source_id.clone(),
+                        start_line: a.start_line,
+                        end_line: a.end_line,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(result.links.len(), 6);
+        assert!(result.links.iter().any(|x| {
+            x.kind == "same_literal_path"
+                && result.links.iter().any(|y| {
+                    y.kind == "declared_action_class" && x.to_anchor_id == y.from_anchor_id
+                })
+        }));
+        assert!(
+            result
+                .anchors
+                .iter()
+                .any(|a| a.kind == "spring_composed_route"
+                    && a.value.as_deref() == Some("/v1/orders/{id}"))
+        );
+        assert!(
+            result
+                .anchors
+                .iter()
+                .any(|a| a.kind == "frontend_fetch_get" && a.value.is_none())
+        );
+        assert!(
+            result
+                .gaps
+                .iter()
+                .any(|x| x.kind == "literal_http_route" && x.reason == "ambiguous_static_targets")
+        );
+        assert!(
+            result
+                .gaps
+                .iter()
+                .any(|x| x.kind == "same_literal_path" && x.reason == "no_unique_static_target")
+        );
+        assert!(!result.anchors.iter().any(|a| {
+            a.value
+                .as_deref()
+                .is_some_and(|v| v.contains("fake") || v.contains("do-not-infer"))
+        }));
+        let replay = repo.structure("fixture", &run).unwrap();
+        assert_eq!(
+            serde_json::to_value(&result.links).unwrap(),
+            serde_json::to_value(&replay.links).unwrap()
         );
     }
 

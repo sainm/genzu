@@ -1,4 +1,4 @@
-use crate::{Error, ReadRequest, Repository, Result, hash_id, read_json, slug, write_json};
+use crate::{Error, ReadRequest, Repository, Result, digest, hash_id, read_json, slug, write_json};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -80,6 +80,25 @@ pub struct GraphEdge {
     pub reason: String,
     #[serde(default)]
     pub evidence: Vec<GraphEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statement_refs: Vec<GraphStatementRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_candidate_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GraphStatementRef {
+    pub draft_id: String,
+    pub statement_id: String,
+    pub workflow_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportStructureCandidate {
+    pub expected_revision: u64,
+    pub candidate_id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,7 +171,7 @@ fn valid_relation(kind: Relation, from: NodeKind, to: NodeKind) -> bool {
 
 impl Repository {
     pub fn graph(&self, project: &str, run_id: &str) -> Result<Graph> {
-        let run = self.run(project, run_id)?;
+        hash_id(run_id)?;
         let dir = self.project(project)?.join("business-graph").join(run_id);
         let revision = match fs::read_dir(&dir) {
             Ok(entries) => {
@@ -174,6 +193,14 @@ impl Repository {
             Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
             Err(_) => return Err(Error::Unavailable),
         };
+        self.graph_at(project, run_id, revision)
+    }
+
+    pub fn graph_at(&self, project: &str, run_id: &str, revision: u64) -> Result<Graph> {
+        let run = self.run(project, run_id)?;
+        if revision > MAX_REVISIONS {
+            return Err(Error::Missing);
+        }
         if revision == 0 {
             return Ok(Graph {
                 run_id: run_id.into(),
@@ -183,8 +210,8 @@ impl Repository {
                 edges: Vec::new(),
             });
         }
-        let saved: Graph =
-            read_json(&dir.join(format!("{revision}.json"))).map_err(|_| Error::Unavailable)?;
+        let dir = self.project(project)?.join("business-graph").join(run_id);
+        let saved: Graph = read_json(&dir.join(format!("{revision}.json")))?;
         if saved.run_id != run_id
             || saved.snapshot_id != run.input.snapshot_id
             || saved.revision != revision
@@ -194,7 +221,130 @@ impl Repository {
         Ok(saved)
     }
 
+    pub fn graph_export(&self, project: &str, run_id: &str, revision: u64) -> Result<Vec<u8>> {
+        if revision == 0 {
+            return Err(Error::Invalid("保存したグラフ改訂を指定してください"));
+        }
+        let graph = self.graph_at(project, run_id, revision)?;
+        serde_json::to_vec_pretty(&graph).map_err(|_| Error::Unavailable)
+    }
+
+    pub fn import_structure_candidate(
+        &self,
+        project: &str,
+        run_id: &str,
+        input: ImportStructureCandidate,
+    ) -> Result<Graph> {
+        hash_id(&input.candidate_id)?;
+        let mut graph = self.graph(project, run_id)?;
+        if graph.revision != input.expected_revision {
+            return Err(Error::Conflict);
+        }
+        let index = self.structure(project, run_id)?;
+        let candidate = index
+            .links
+            .iter()
+            .find(|l| l.candidate_id == input.candidate_id && l.status == "candidate")
+            .ok_or(Error::Missing)?;
+        let edge_id = digest(format!(
+            "genzu.graph.candidate.v1\0{}",
+            candidate.candidate_id
+        ));
+        if graph.edges.iter().any(|e| e.id == edge_id) {
+            return Ok(graph);
+        }
+        let mut proof = Vec::new();
+        let mut endpoints = Vec::new();
+        for anchor_id in [&candidate.from_anchor_id, &candidate.to_anchor_id] {
+            let anchor = index
+                .anchors
+                .iter()
+                .find(|a| &a.anchor_id == anchor_id)
+                .ok_or(Error::Unavailable)?;
+            let quote = self.evidence(
+                project,
+                &graph.snapshot_id,
+                ReadRequest {
+                    source_id: anchor.source_id.clone(),
+                    start_line: anchor.start_line,
+                    end_line: anchor.end_line,
+                },
+            )?;
+            if !proof
+                .iter()
+                .any(|p: &GraphEvidence| p.evidence_id == quote.evidence_id)
+            {
+                proof.push(GraphEvidence {
+                    evidence_id: quote.evidence_id,
+                    source_id: anchor.source_id.clone(),
+                    start_line: anchor.start_line,
+                    end_line: anchor.end_line,
+                    side: EvidenceSide::Implementation,
+                });
+            }
+            let id = digest(format!("genzu.graph.anchor.v1\0{}", anchor.anchor_id));
+            if !graph.nodes.iter().any(|n| n.id == id) {
+                let label = anchor
+                    .value
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&anchor.relative_path);
+                graph.nodes.push(GraphNode {
+                    id: id.clone(),
+                    kind: NodeKind::Implementation,
+                    label: label
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(100)
+                        .collect(),
+                    description: format!(
+                        "{}:{}–{}",
+                        anchor.relative_path, anchor.start_line, anchor.end_line
+                    )
+                    .chars()
+                    .take(500)
+                    .collect(),
+                });
+            }
+            endpoints.push(id);
+        }
+        graph.edges.push(GraphEdge {
+            id: edge_id,
+            from: endpoints[0].clone(),
+            to: endpoints[1].clone(),
+            relation: Relation::References,
+            status: RelationStatus::Candidate,
+            reason: format!(
+                "構造索引の候補（{}）。原文比較による確認が必要です。",
+                candidate.kind
+            ),
+            evidence: proof,
+            statement_refs: Vec::new(),
+            structure_candidate_id: Some(input.candidate_id),
+        });
+        self.save_graph_impl(
+            project,
+            run_id,
+            SaveGraph {
+                expected_revision: graph.revision,
+                nodes: graph.nodes,
+                edges: graph.edges,
+            },
+            true,
+        )
+    }
+
     pub fn save_graph(&self, project: &str, run_id: &str, input: SaveGraph) -> Result<Graph> {
+        self.save_graph_impl(project, run_id, input, false)
+    }
+
+    fn save_graph_impl(
+        &self,
+        project: &str,
+        run_id: &str,
+        input: SaveGraph,
+        importing: bool,
+    ) -> Result<Graph> {
         let current = self.graph(project, run_id)?;
         if current.revision != input.expected_revision {
             return Err(Error::Conflict);
@@ -223,6 +373,7 @@ impl Repository {
         let mut relations = BTreeSet::new();
         let mut verified = BTreeMap::new();
         let mut refs = 0;
+        let mut workflow_revisions = BTreeMap::new();
         for edge in &input.edges {
             slug(&edge.id)?;
             let from = nodes.get(edge.from.as_str()).copied();
@@ -294,6 +445,80 @@ impl Repository {
                 };
                 if evidence_id != &proof.evidence_id {
                     return Err(Error::Invalid("Evidence ID が固定版の原文と一致しません"));
+                }
+            }
+            if let Some(id) = &edge.structure_candidate_id {
+                hash_id(id)?;
+                if edge.status == RelationStatus::Observed
+                    && (edge.reason.trim().is_empty()
+                        || current.edges.iter().any(|prior| {
+                            prior.id == edge.id
+                                && prior.status != RelationStatus::Observed
+                                && prior.reason.trim() == edge.reason.trim()
+                        }))
+                {
+                    return Err(Error::Invalid("構造候補を照合した内容を記録してください"));
+                }
+                if !importing
+                    && !current.edges.iter().any(|prior| {
+                        prior.id == edge.id
+                            && prior.structure_candidate_id.as_ref() == Some(id)
+                            && prior.from == edge.from
+                            && prior.to == edge.to
+                            && prior.relation == edge.relation
+                            && from == Some(NodeKind::Implementation)
+                            && to == Some(NodeKind::Implementation)
+                            && prior
+                                .evidence
+                                .iter()
+                                .all(|proof| edge.evidence.contains(proof))
+                    })
+                {
+                    return Err(Error::Invalid(
+                        "構造候補の由来・両端・根拠は専用取込のまま保持してください",
+                    ));
+                }
+            } else if current
+                .edges
+                .iter()
+                .any(|prior| prior.id == edge.id && prior.structure_candidate_id.is_some())
+            {
+                return Err(Error::Invalid("構造候補の由来は削除できません"));
+            }
+            if edge.statement_refs.len() > 8
+                || (!edge.statement_refs.is_empty() && edge.status != RelationStatus::Observed)
+            {
+                return Err(Error::Invalid(
+                    "設計記述との関連は根拠ありの関係に最大8件までです",
+                ));
+            }
+            let mut seen_statements = BTreeSet::new();
+            for reference in &edge.statement_refs {
+                hash_id(&reference.draft_id)?;
+                slug(&reference.statement_id)?;
+                if !seen_statements.insert(reference) {
+                    return Err(Error::Invalid("設計記述の関連が重複しています"));
+                }
+                let workflow = match workflow_revisions.entry(reference.workflow_revision) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(self.workflow_at(project, run_id, reference.workflow_revision)?)
+                    }
+                };
+                let statement = workflow
+                    .draft
+                    .as_ref()
+                    .filter(|d| d.draft_id == reference.draft_id)
+                    .and_then(|d| d.statements.iter().find(|s| s.id == reference.statement_id))
+                    .ok_or(Error::Invalid("指定した改訂に設計記述が存在しません"))?;
+                if !statement
+                    .source_refs
+                    .iter()
+                    .any(|r| seen.contains(r.evidence_id.as_str()))
+                {
+                    return Err(Error::Invalid(
+                        "設計記述と関係に共通する固定版の根拠が必要です",
+                    ));
                 }
             }
             if edge.status == RelationStatus::Conflict

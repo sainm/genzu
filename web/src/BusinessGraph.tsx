@@ -9,7 +9,12 @@ type Relation = keyof typeof relations;
 type Status = keyof typeof statuses;
 type Node = { id: string; kind: Kind; label: string; description: string };
 type Proof = { evidenceId: string; sourceId: string; startLine: number; endLine: number; side: 'business' | 'implementation' };
-type Edge = { id: string; from: string; to: string; relation: Relation; status: Status; reason: string; evidence: Proof[] };
+type StatementRef = { draftId: string; statementId: string; workflowRevision: number };
+type Workflow = { revision: number; draft: null | { draftId: string; statements: { id: string; text: string; sourceRefs: { evidenceId: string }[] }[] } };
+type Anchor = { anchorId: string; sourceId: string; relativePath: string; startLine: number; endLine: number; value?: string };
+type Candidate = { candidateId: string; fromAnchorId: string; toAnchorId: string; kind: string; status: string };
+type Structure = { anchors: Anchor[]; links: Candidate[]; linkCandidatesPartial: boolean };
+type Edge = { id: string; from: string; to: string; relation: Relation; status: Status; reason: string; evidence: Proof[]; statementRefs?: StatementRef[]; structureCandidateId?: string };
 type Graph = { runId: string; snapshotId: string; revision: number; nodes: Node[]; edges: Edge[] };
 type GraphView = Graph & { gaps?: string[]; truncated?: boolean };
 type Props = {
@@ -35,6 +40,12 @@ async function request<T>(runId: string, suffix = '', body?: object): Promise<T>
   return response.json() as Promise<T>;
 }
 
+async function runData<T>(runId: string, suffix: string): Promise<T> {
+  const res = await fetch(`/api/v1/projects/workspace/runs/${encodeURIComponent(runId)}${suffix}`, {headers:{'X-Genzu-Local':'1'}});
+  if (!res.ok) throw new Error(`Run の資料を取得できませんでした（${res.status}）。`);
+  return res.json() as Promise<T>;
+}
+
 export default function BusinessGraph(props: Props) {
   return <GraphPanel key={props.runId} {...props}/>;
 }
@@ -51,6 +62,11 @@ function GraphPanel({runId, onEvidence, selectedEvidence}: Props) {
   const [depth, setDepth] = useState(1);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
+  const [structure, setStructure] = useState<Structure | null>(null);
+  const [candidateId, selectCandidate] = useState('');
+  const [workflow, setWorkflow] = useState<Workflow | null>(null);
+  const [statementId, selectStatement] = useState('');
+  const [inspected, setInspected] = useState<{text:string;revision:number;id:string} | null>(null);
   const sending = useRef(false);
 
   useEffect(() => {
@@ -113,6 +129,40 @@ function GraphPanel({runId, onEvidence, selectedEvidence}: Props) {
     if (edge.evidence.length >= 8) { setError('一つの関係に付けられる根拠は 8 件までです。'); return; }
     setEdge({...edge, evidence: [...edge.evidence, p]}); setProof({...newProof(), side: p.side}); setError('');
   }
+  function applyCandidate() {
+    if (!graph || !candidateId) return;
+    void action(async () => {
+      const saved = await request<Graph>(runId, '/import', {expectedRevision:graph.revision,candidateId});
+      const imported = saved.edges.find(e => e.structureCandidateId === candidateId);
+      setGraph(saved); setView(null); setNode(null); setEdge(null); setInspected(null);
+      if (imported) setFocus({type:'edge',id:imported.id});
+    });
+  }
+  async function loadDraft() {
+    await action(async () => {setWorkflow(await runData<Workflow>(runId, '/workflow')); selectStatement('');});
+  }
+  function attachStatement() {
+    if (!edge || edge.status !== 'observed' || !workflow?.draft) return;
+    const entry = workflow.draft.statements.find(s => s.id === statementId);
+    if (!entry?.sourceRefs.some(r => edge.evidence.some(p => p.evidenceId === r.evidenceId))) return;
+    const reference = {draftId:workflow.draft.draftId, statementId:entry.id, workflowRevision:workflow.revision};
+    const current = edge.statementRefs ?? [];
+    if (!current.some(r => r.draftId === reference.draftId && r.statementId === reference.statementId)) {
+      setEdge({...edge, statementRefs:[...current,reference]});
+    }
+  }
+  function inspectStatement(ref: StatementRef) {
+    void action(async () => {
+      const prior = await runData<Workflow>(runId, `/workflow?revision=${ref.workflowRevision}`);
+      const entry = prior.draft?.draftId === ref.draftId ? prior.draft.statements.find(s => s.id === ref.statementId) : null;
+      if (!entry) throw new Error('固定改訂に設計記述がありません。');
+      setInspected({text:entry.text,revision:prior.revision,id:entry.id});
+    });
+  }
+  const anchorMap = new Map(structure?.anchors.map(a => [a.anchorId,a]));
+  const selectedCandidate = structure?.links.find(c => c.candidateId === candidateId);
+  const candidates = structure?.links.filter(c => c.status === 'candidate') ?? [];
+  const selectableStatements = workflow?.draft?.statements.filter(s => s.sourceRefs.some(r => edge?.evidence.some(p => p.evidenceId === r.evidenceId))) ?? [];
   const shown = view ?? graph;
   const selectedNode = focus?.type === 'node' ? graph?.nodes.find(n => n.id === focus.id) : undefined;
   const selectedEdge = focus?.type === 'edge' ? graph?.edges.find(e => e.id === focus.id) : undefined;
@@ -129,6 +179,26 @@ function GraphPanel({runId, onEvidence, selectedEvidence}: Props) {
     </header>
     {error && <p className="status error" role="alert">{error}</p>}
     {graph && <p className="bz-meta">固定版 <code>{graph.snapshotId.slice(0, 12)}</code> · グラフ改訂 {graph.revision} · 全 {graph.nodes.length} ノード／{graph.edges.length} 関係</p>}
+    {graph && <details className="bz-selector" id="graph-candidates"><summary>構造索引から候補を取り込む</summary>
+      <p>固定版から検出した関係だけを候補として取り込みます。根拠ありへの変更は原文を照合した後に行います。</p>
+      <button type="button" className="secondary" disabled={busy} onClick={() => void action(async () => {setStructure(await runData<Structure>(runId, '/structure')); selectCandidate('');})}>構造候補を読み出す</button>
+      {structure && <div>
+        {structure.linkCandidatesPartial && <p className="bz-meta">調査範囲は一部のみです。</p>}
+        {!candidates.length ? <p>取り込める構造候補はありません。</p> : <>
+          <label>取込候補<select value={candidateId} onChange={e => selectCandidate(e.target.value)}>
+            <option value="">選択してください</option>
+            {candidates.map(c => <option key={c.candidateId} value={c.candidateId}>{anchorMap.get(c.fromAnchorId)?.relativePath} → {anchorMap.get(c.toAnchorId)?.relativePath} ({c.kind})</option>)}
+          </select></label>
+          {selectedCandidate && <ul>{[selectedCandidate.fromAnchorId,selectedCandidate.toAnchorId].map(id => {
+            const a = anchorMap.get(id);
+            return a && <li key={id}>{a.relativePath}:{a.startLine}–{a.endLine} {a.value}
+              {onEvidence && <button type="button" className="secondary" onClick={() => onEvidence(a.sourceId,a.startLine,a.endLine)}>候補の原文を表示</button>}
+            </li>;
+          })}</ul>}
+          <button type="button" disabled={busy || !candidateId} onClick={applyCandidate}>候補として取り込む</button>
+        </>}
+      </div>}
+    </details>}
     {graph && <form className="bz-filter" onSubmit={e => {e.preventDefault(); void find();}}>
       <label>名称・説明・ID<input value={query} onChange={e => setQuery(e.target.value)} maxLength={100}/></label>
       <label>関係種別<select value={relation} onChange={e => setRelation(e.target.value as Relation | '')}><option value="">すべて</option>{Object.entries(relations).map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
@@ -154,6 +224,10 @@ function GraphPanel({runId, onEvidence, selectedEvidence}: Props) {
       <h3>{label(selectedEdge.from)} → {label(selectedEdge.to)}</h3>
       <p>{relations[selectedEdge.relation]} · <span className={`bz-${selectedEdge.status}`}>{statuses[selectedEdge.status]}</span> {selectedEdge.reason}</p>
       <ul>{selectedEdge.evidence.map(p => <li key={p.evidenceId}>{p.side === 'business' ? '業務側' : '実装側'} · {p.startLine}–{p.endLine} 行 · <code>{p.evidenceId}</code>{onEvidence && <button type="button" className="secondary" onClick={() => onEvidence(p.sourceId, p.startLine, p.endLine)}>原文を表示</button>}</li>)}</ul>
+      {selectedEdge.structureCandidateId && <p className="bz-meta">構造索引由来 · <code>{selectedEdge.structureCandidateId}</code></p>}
+      {(selectedEdge.statementRefs ?? []).map(r => <p key={`${r.workflowRevision}:${r.statementId}`}>設計記述: {r.statementId}（改訂 {r.workflowRevision}） <button type="button" className="secondary" disabled={busy} onClick={() => inspectStatement(r)}>固定改訂の記述を表示</button></p>)}
+      {inspected && selectedEdge.statementRefs?.some(r => r.workflowRevision === inspected.revision && r.statementId === inspected.id) &&
+        <div className="bz-statement"><strong>固定改訂 {inspected.revision} · {inspected.id}</strong><p>{inspected.text}</p><a href="#review">草案・レビューへ</a></div>}
       <div className="bz-actions">
         <button className="secondary" type="button" disabled={busy} onClick={() => {setEdge(selectedEdge); setProof(newProof()); setNode(null);}}>関係を編集</button>
         <button className="secondary" type="button" disabled={busy} onClick={() => void save(graph!.nodes, graph!.edges.filter(e => e.id !== selectedEdge.id), () => setFocus(null))}>関係を削除</button>
@@ -167,12 +241,12 @@ function GraphPanel({runId, onEvidence, selectedEvidence}: Props) {
     </form>}
     {edge && <form className="bz-editor" onSubmit={writeEdge}><h3>関係を編集</h3>
       <div className="bz-columns">
-        <label>起点<select value={edge.from} onChange={e => setEdge({...edge, from: e.target.value})}>{graph?.nodes.map(n => <option key={n.id} value={n.id}>{n.label}（{kinds[n.kind]}）</option>)}</select></label>
-        <label>終点<select value={edge.to} onChange={e => setEdge({...edge, to: e.target.value})}>{graph?.nodes.map(n => <option key={n.id} value={n.id}>{n.label}（{kinds[n.kind]}）</option>)}</select></label>
-        <label>関係<select aria-label="関係" value={edge.relation} onChange={e => setEdge({...edge, relation: e.target.value as Relation})}>{Object.entries(relations).map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
-        <label>確認区分<select value={edge.status} onChange={e => setEdge({...edge, status: e.target.value as Status})}>{Object.entries(statuses).map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+        <label>起点<select disabled={Boolean(edge.structureCandidateId)} value={edge.from} onChange={e => setEdge({...edge, from: e.target.value})}>{graph?.nodes.map(n => <option key={n.id} value={n.id}>{n.label}（{kinds[n.kind]}）</option>)}</select></label>
+        <label>終点<select disabled={Boolean(edge.structureCandidateId)} value={edge.to} onChange={e => setEdge({...edge, to: e.target.value})}>{graph?.nodes.map(n => <option key={n.id} value={n.id}>{n.label}（{kinds[n.kind]}）</option>)}</select></label>
+        <label>関係<select disabled={Boolean(edge.structureCandidateId)} aria-label="関係" value={edge.relation} onChange={e => setEdge({...edge, relation: e.target.value as Relation})}>{Object.entries(relations).map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+        <label>確認区分<select value={edge.status} onChange={e => setEdge({...edge, status: e.target.value as Status, statementRefs: e.target.value === 'observed' ? edge.statementRefs : []})}>{Object.entries(statuses).map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
       </div>
-      <label>理由・確認事項<textarea required={edge.status !== 'observed'} value={edge.reason} maxLength={500} onChange={e => setEdge({...edge, reason: e.target.value})}/></label>
+      <label>理由・確認事項<textarea required={edge.status !== 'observed' || Boolean(edge.structureCandidateId)} value={edge.reason} maxLength={500} onChange={e => setEdge({...edge, reason: e.target.value})}/></label>
       <fieldset className="bz-proof"><legend>固定版の根拠</legend>
         <div className="bz-columns">
           <label>根拠の側<select value={proof.side} onChange={e => setProof({...proof, side: e.target.value as Proof['side']})}><option value="business">業務資料</option><option value="implementation">実装資料</option></select></label>
@@ -183,8 +257,21 @@ function GraphPanel({runId, onEvidence, selectedEvidence}: Props) {
           <label>根拠の終了行<input type="number" min="1" value={proof.endLine} onChange={e => setProof({...proof, endLine: Number(e.target.value)})}/></label>
         </div>
         <button type="button" className="secondary" onClick={() => attach(proof)}>指定した根拠を追加</button>
-        <ul>{edge.evidence.map(p => <li key={p.evidenceId}>{p.side === 'business' ? '業務側' : '実装側'} · {p.startLine}–{p.endLine} 行 · <code>{p.evidenceId}</code> <button type="button" className="secondary" onClick={() => setEdge({...edge, evidence: edge.evidence.filter(e => e.evidenceId !== p.evidenceId)})}>取り外す</button></li>)}</ul>
+        <ul>{edge.evidence.map(p => <li key={p.evidenceId}>{p.side === 'business' ? '業務側' : '実装側'} · {p.startLine}–{p.endLine} 行 · <code>{p.evidenceId}</code> <button type="button" className="secondary" disabled={Boolean(edge.structureCandidateId)} onClick={() => setEdge({...edge, evidence: edge.evidence.filter(e => e.evidenceId !== p.evidenceId), statementRefs: []})}>取り外す</button></li>)}</ul>
       </fieldset>
+      {edge.status === 'observed' && <fieldset className="bz-proof"><legend>設計記述との関連</legend>
+        <p>関係と共通する固定版の根拠を持つ記述だけを関連付けます。</p>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void loadDraft()}>現在の草案を確認</button>
+        {workflow && <><p>参照する作業改訂：{workflow.revision}</p>
+          <label>関連する設計記述<select value={statementId} onChange={e => selectStatement(e.target.value)}>
+            <option value="">選択してください</option>
+            {selectableStatements.map(s => <option key={s.id} value={s.id}>{s.id} · {s.text.slice(0,60)}</option>)}
+          </select></label>
+          {!selectableStatements.length && <p>共通する根拠付き記述はありません。</p>}
+          <button type="button" className="secondary" disabled={!statementId || (edge.statementRefs?.length ?? 0) >= 8} onClick={attachStatement}>設計記述を関連付ける</button>
+        </>}
+        <ul>{(edge.statementRefs ?? []).map(r=><li key={`${r.workflowRevision}:${r.statementId}`}>{r.statementId}（改訂 {r.workflowRevision}） <button type="button" className="secondary" onClick={() => setEdge({...edge,statementRefs:edge.statementRefs?.filter(x => x !== r)})}>記述の関連を外す</button></li>)}</ul>
+      </fieldset>}
       <div className="bz-actions"><button disabled={busy}>関係を保存</button><button type="button" className="secondary" disabled={busy} onClick={() => setEdge(null)}>取り消す</button></div>
     </form>}
   </section>;

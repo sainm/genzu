@@ -47,6 +47,17 @@ struct Find {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FindIndexed {
+    run_id: String,
+    query: String,
+    limit: Option<usize>,
+    cursor: Option<String>,
+    source_set_id: Option<String>,
+    path_prefix: Option<String>,
+    extension: Option<String>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Quote {
     run_id: String,
     source_id: String,
@@ -296,6 +307,29 @@ impl LocalAgent {
                         limit: args.limit,
                     },
                 )?;
+                Ok(json!({"runId":run.run_id,"search":result}))
+            })
+            .await)
+    }
+
+    #[tool(
+        description = "Search a persistent, project-local index for this Run. Optional filters: source set, relative path prefix, and extension. Use the returned nextCursor to continue the same query. Search only identifies locations; read full evidence separately."
+    )]
+    async fn genzu_indexed_search(
+        &self,
+        Parameters(args): Parameters<FindIndexed>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run_query(args.run_id, move |repo, project, run| {
+                let request = genzu::search_index::IndexedSearchRequest {
+                    query: args.query,
+                    limit: args.limit,
+                    cursor: args.cursor,
+                    source_set_id: args.source_set_id,
+                    path_prefix: args.path_prefix,
+                    extension: args.extension,
+                };
+                let result = repo.indexed_search(&project, &run.input.snapshot_id, request)?;
                 Ok(json!({"runId":run.run_id,"search":result}))
             })
             .await)

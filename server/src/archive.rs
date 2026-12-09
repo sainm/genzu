@@ -1,4 +1,5 @@
 //! Bounded, memory-only intake of ordinary ZIP exports. Never extracts to a filesystem.
+use crate::document_extract::{self, supports_document};
 use crate::{
     ArchiveOrigin, Error, ExcludedFile, ExclusionReason, Import, InputFile, MAX_FILE_BYTES,
     MAX_FILES, MAX_SOURCE_BYTES, Result, digest, relative, slug,
@@ -156,6 +157,7 @@ pub fn decode_zip(source_set_id: &str, bytes: &[u8], cp932: bool) -> Result<Impo
     let mut names = BTreeSet::new();
     let mut expanded_bytes = 0usize;
     let mut indexed_bytes = 0usize;
+    let mut external_documents = 0usize;
 
     for i in 0..archive.len() {
         let raw = archive.by_index_raw(i).map_err(|_| CORRUPT)?;
@@ -208,7 +210,8 @@ pub fn decode_zip(source_set_id: &str, bytes: &[u8], cp932: bool) -> Result<Impo
             });
             Ok(())
         };
-        if !supports_text(&relative_path)
+        let is_document = supports_document(&relative_path);
+        if (!supports_text(&relative_path) && !is_document)
             || !matches!(
                 raw.compression(),
                 CompressionMethod::Stored | CompressionMethod::Deflated
@@ -240,6 +243,29 @@ pub fn decode_zip(source_set_id: &str, bytes: &[u8], cp932: bool) -> Result<Impo
             return Err(CORRUPT);
         }
         expanded_bytes += original.len();
+        if is_document {
+            let suffix = relative_path.rsplit_once('.').map_or("", |(_, ext)| ext);
+            if suffix.eq_ignore_ascii_case("pdf")
+                || suffix.eq_ignore_ascii_case("doc") && original.starts_with(b"\xd0\xcf")
+            {
+                external_documents += 1;
+                if external_documents > 16 {
+                    skip(ExclusionReason::TooLarge)?;
+                    continue;
+                }
+            }
+            match document_extract::extract_for_import(source_set_id, &relative_path, &original) {
+                Ok(file) => {
+                    indexed_bytes += file.text.len();
+                    if indexed_bytes > MAX_SOURCE_BYTES || files.len() >= MAX_FILES {
+                        return Err(TOO_MUCH);
+                    }
+                    files.push(file);
+                }
+                Err(error) => skip(document_extract::exclusion_reason(error))?,
+            }
+            continue;
+        }
         if original.contains(&0) {
             skip(ExclusionReason::Binary)?;
             continue;
@@ -279,7 +305,7 @@ pub fn decode_zip(source_set_id: &str, bytes: &[u8], cp932: bool) -> Result<Impo
         });
     }
     if files.is_empty() {
-        return Err(Error::Invalid("索引できるテキストが ZIP 内にありません"));
+        return Err(Error::Invalid("索引できる資料が ZIP 内にありません"));
     }
     Ok(Import {
         files,

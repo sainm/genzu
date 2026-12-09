@@ -23,3 +23,18 @@ python3 tests/handoff_check.py /tmp/genzu-handoff.zip --fixture
 ```
 
 独立した Python 検査には `openpyxl` が必要。通常の出力を検査する場合は `--fixture` を省略する。ZIP の CRC とハッシュ、文字列セル（数式なし）、日本語セルの編集と再保存を確認する。
+
+## 文書プロファイル v2
+
+- **画面詳細設計**（`screen_spec`）の記述があれば、表紙／改訂履歴／画面イメージ／IO関連／画面項目／イベント処理／DB処理の 7 シートを出力します。各行は `image`, `io`, `items`, `events`, `db` の入力区分で振り分けます。個別フォーマットを決めていない旧記述を無理に振り分けません。改訂履歴は出力した版の事実を記載し、過去の履歴は補作しません。
+- **API 仕様**（`api_spec`）と **DB 定義**（`database`）は別様式です。前者は HTTP メソッド・パス・入出力・エラー仕様、後者はテーブル・列・データ型・キー／制約を持ちます。画面の DB 処理は画面詳細の別シートです。
+- 画面遷移、ER 関係、バッチ・ジョブ、帳票、外部 IF も各専用列で出力できます。実際のレイアウト図、式、画像、元の書式を再現する機能ではありません。画面・帳票の実物は参照先として記入できます。
+- 既知の値だけ構造化して記入します。未記載は空欄で、必須未入力列に項目名を明示します。根拠・事実区分・留保・照合判断を各行に残します。項目を部分的に入力した「確認済み」の行に必須漏れがあれば交付不可です。既存の汎用文章のみの行は互換性のためそのまま可とし、構造化項目を推定しません。
+- 原本のセル／段落／ページ位置が得られる書類の引用は、従来の索引本文行範囲と並べて根拠票に出力します。既定の ZIP に Graph は含めず、利用者が版番号を指定した場合のみ `graph.json` を含めます。固定版と実ファイルのハッシュはマニフェストで確認できます。
+
+```sh
+GENZU_HANDOFF_TEMPLATE_FIXTURE_OUT=/tmp/genzu-handoff-templates.zip cargo test --locked --manifest-path server/Cargo.toml handoff::tests
+python3 tests/handoff_check.py /tmp/genzu-handoff-templates.zip --template-fixture
+```
+
+`python3 tests/template_delivery_smoke.py` は、実 HTTP でテンプレート取得、構造化草案の保存、必須項目不足の確認拒否、留保としての交付、サーバー停止後のワークブック検査まで実行します。事前にサーバーをビルドし、Python の `openpyxl` を用意してください。
