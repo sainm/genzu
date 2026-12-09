@@ -66,11 +66,12 @@ pub struct Submit {
     pub idempotency_key: String,
     pub statements: Vec<Statement>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
     Human,
     Agent,
+    Generated,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -288,6 +289,9 @@ impl Repository {
     }
 
     pub fn claim(&self, project: &str, id: &str, input: Change) -> Result<Claim> {
+        if self.generation(project, id).is_ok() {
+            return Err(Error::Conflict);
+        }
         let request_hash = hash_input("claim", &input)?;
         let t = now()?;
         let event = self.append_workflow(
@@ -335,8 +339,24 @@ impl Repository {
         Ok(evidence)
     }
 
-    fn validate_statements(&self, project: &str, snapshot: &str, rows: &[Statement]) -> Result<()> {
-        if rows.is_empty() || rows.len() > 250 {
+    pub(crate) fn validate_statements(
+        &self,
+        project: &str,
+        snapshot: &str,
+        rows: &[Statement],
+    ) -> Result<()> {
+        self.validate_statements_with_limits(project, snapshot, rows, 250, 500)
+    }
+
+    pub(crate) fn validate_statements_with_limits(
+        &self,
+        project: &str,
+        snapshot: &str,
+        rows: &[Statement],
+        max_rows: usize,
+        max_quotes: usize,
+    ) -> Result<()> {
+        if rows.is_empty() || rows.len() > max_rows {
             return Err(Error::Invalid("記述の件数が範囲外です"));
         }
         let mut ids = BTreeSet::new();
@@ -352,7 +372,7 @@ impl Repository {
                 crate::handoff::validate_template_fields(&s.profile_id, &s.section_id, fields)?;
             }
             total_quotes += s.source_refs.len();
-            if !ids.insert(&s.id) || s.source_refs.len() > 12 || total_quotes > 500 {
+            if !ids.insert(&s.id) || s.source_refs.len() > 12 || total_quotes > max_quotes {
                 return Err(Error::Invalid("記述 ID の重複または根拠件数の上限超過です"));
             }
             let mut sides = BTreeSet::new();
@@ -393,6 +413,12 @@ impl Repository {
         input: Submit,
         attempt: Option<&str>,
     ) -> Result<Workflow> {
+        if self
+            .generation(project, id)
+            .is_ok_and(|g| g.workflow_revision.is_none())
+        {
+            return Err(Error::Conflict);
+        }
         if let Some(a) = attempt {
             slug(a)?;
         }
@@ -413,17 +439,79 @@ impl Repository {
                         None if view.state == State::ScopeFrozen
                             || (view.state == State::Investigating && !active) =>
                         {
-                            Origin::Human
+                            if view
+                                .draft
+                                .as_ref()
+                                .is_some_and(|draft| draft.origin == Origin::Generated)
+                            {
+                                Origin::Generated
+                            } else {
+                                Origin::Human
+                            }
                         }
                         _ => return Err(Error::Conflict),
                     };
-                    self.validate_statements(project, &view.snapshot_id, &input.statements)?;
+                    if origin == Origin::Generated {
+                        self.check_book_revision_scope(
+                            project,
+                            id,
+                            &view.snapshot_id,
+                            &input.statements,
+                        )?;
+                        self.validate_statements_with_limits(
+                            project,
+                            &view.snapshot_id,
+                            &input.statements,
+                            crate::generation::MAX_BOOK_ROWS,
+                            crate::generation::MAX_BOOK_QUOTES,
+                        )?;
+                    } else {
+                        self.validate_statements(project, &view.snapshot_id, &input.statements)?;
+                    }
                     view.draft = Some(Draft {
                         draft_id: digest(format!(
                             "genzu.draft.v1\0{project}\0{id}\0{}\0{request_hash}",
                             view.revision
                         )),
                         origin,
+                        statements: input.statements.clone(),
+                    });
+                    view.state = State::ReviewReady;
+                    view.lease_until = None;
+                    Ok(None)
+                },
+            )?
+            .view)
+    }
+
+    pub(crate) fn submit_generated(
+        &self,
+        project: &str,
+        id: &str,
+        input: Submit,
+    ) -> Result<Workflow> {
+        let request_hash = hash_input("generation-assembly", &input)?;
+        Ok(self
+            .append_workflow(
+                project,
+                id,
+                input.expected_revision,
+                &input.idempotency_key,
+                request_hash.clone(),
+                |view, _| {
+                    if view.state != State::ScopeFrozen {
+                        return Err(Error::Conflict);
+                    }
+                    self.validate_statements_with_limits(
+                        project,
+                        &view.snapshot_id,
+                        &input.statements,
+                        crate::generation::MAX_BOOK_ROWS,
+                        crate::generation::MAX_BOOK_QUOTES,
+                    )?;
+                    view.draft = Some(Draft {
+                        draft_id: digest(format!("genzu.book.v1\0{project}\0{id}\0{request_hash}")),
+                        origin: Origin::Generated,
                         statements: input.statements.clone(),
                     });
                     view.state = State::ReviewReady;
@@ -449,8 +537,16 @@ impl Repository {
                     }
                     check_text(&input.reviewer, 200)?;
                     let draft = view.draft.as_ref().ok_or(Error::Unavailable)?;
+                    let (max_rows, max_quotes) = if matches!(draft.origin, Origin::Generated) {
+                        (
+                            crate::generation::MAX_BOOK_ROWS,
+                            crate::generation::MAX_BOOK_QUOTES,
+                        )
+                    } else {
+                        (250, 500)
+                    };
                     if input.decisions.len() != draft.statements.len()
-                        || input.decisions.len() > 250
+                        || input.decisions.len() > max_rows
                     {
                         return Err(Error::Invalid("すべての記述に処置を指定してください"));
                     }
@@ -500,7 +596,13 @@ impl Repository {
                             _ => {}
                         }
                     }
-                    self.validate_statements(project, &view.snapshot_id, &draft.statements)?;
+                    self.validate_statements_with_limits(
+                        project,
+                        &view.snapshot_id,
+                        &draft.statements,
+                        max_rows,
+                        max_quotes,
+                    )?;
                     view.review = Some(Review {
                         reviewer: input.reviewer.clone(),
                         decisions: input.decisions.clone(),
@@ -536,7 +638,13 @@ impl Repository {
                             return Err(Error::Conflict);
                         }
                         view.state = State::ScopeFrozen;
-                        view.draft = None;
+                        if !view
+                            .draft
+                            .as_ref()
+                            .is_some_and(|draft| draft.origin == Origin::Generated)
+                        {
+                            view.draft = None;
+                        }
                         view.review = None;
                     } else {
                         if !matches!(view.state, State::ScopeFrozen | State::Investigating) {

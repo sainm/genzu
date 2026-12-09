@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import './run-review.css';
+import type {GenerationPhase} from './ProjectBook';
 
 type Evidence = { evidenceId: string; file: { sourceId: string }; startLine: number; endLine: number };
 type Side = 'business' | 'implementation';
@@ -17,11 +18,13 @@ type Workflow = {
   revision: number;
   state: 'scope_frozen' | 'investigating' | 'review_ready' | 'reviewed' | 'cancelled';
   leaseUntil?: number | null;
-  draft?: { origin: 'human' | 'agent'; statements: Statement[] } | null;
+  draft?: { origin: 'human' | 'agent' | 'generated'; statements: Statement[] } | null;
   review?: { reviewer: string; decisions: Decision[] } | null;
 };
 type Props = {
   runId: string;
+  generationPhase?: GenerationPhase;
+  generationStarting?: boolean;
   evidence?: Evidence | null;
   onEvidence?: (sourceId: string, startLine: number, endLine: number) => void;
 };
@@ -31,6 +34,7 @@ const sideLabels: Record<Side, string> = { business: '業務資料', implementat
 const decisionLabels: Record<Disposition, string> = { confirmed: '確認済み', deferred: '留保付きで引継ぎ', rejected: '差し戻し' };
 const workflowLabels: Record<Workflow['state'], string> = { scope_frozen: '草案作成前', investigating: 'Agent 調査中', review_ready: '照合待ち', reviewed: '照合済み', cancelled: '中断済み' };
 const profiles = [
+  ['book_overview', '業務の全体像'],
   ['business_rule', '業務ルール'],
   ['implementation_map', '実装対応'],
   ['screen_spec', '画面詳細設計'],
@@ -72,9 +76,10 @@ async function responseError(res: Response) {
   return new RequestFailure(res.status, data?.message ?? `リクエストに失敗しました（HTTP ${res.status}）`);
 }
 
-function validateDraft(rows: Statement[]): string | undefined {
-  if (!rows.length || rows.length > 250) return '記述は 1〜250 件にしてください。';
-  if (rows.reduce((n, row) => n + row.sourceRefs.length, 0) > 500) return '草案全体の根拠は 500 件までです。';
+function validateDraft(rows: Statement[], generated: boolean): string | undefined {
+  const rowLimit = generated ? 750 : 250, quoteLimit = generated ? 2500 : 500;
+  if (!rows.length || rows.length > rowLimit) return `記述は 1〜${rowLimit} 件にしてください。`;
+  if (rows.reduce((n, row) => n + row.sourceRefs.length, 0) > quoteLimit) return `草案全体の根拠は ${quoteLimit} 件までです。`;
   for (const [i, row] of rows.entries()) {
     const field = `記述 ${i + 1}`;
     if (!row.text.trim()) return `${field}の本文を入力してください。`;
@@ -104,7 +109,7 @@ function DecisionsView({ decisions }: { decisions: Decision[] }) {
   </ul>;
 }
 
-export default function RunReview({ runId, evidence, onEvidence }: Props) {
+export default function RunReview({ runId, evidence, onEvidence, generationPhase, generationStarting }: Props) {
   const root = `/api/v1/projects/workspace/runs/${encodeURIComponent(runId)}`;
   const [templates, setTemplates] = useState<TemplateProfile[]>([]);
   const [graphRevision, setGraphRevision] = useState('');
@@ -233,8 +238,8 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
   }
   function saveDraft(event: FormEvent) {
     event.preventDefault();
-    if (draftBase === null || draftBase !== workflow?.revision || !canAuthor(workflow)) return;
-    const issue = validateDraft(rows);
+    if (draftBase === null || draftBase !== workflow?.revision || !canAuthor(workflow) || generationActive) return;
+    const issue = validateDraft(rows,workflow.draft?.origin === 'generated');
     if (issue) { setError(issue); return; }
     const statements = rows.map(row => ({
       ...row, text: row.text.trim(), sectionId: row.sectionId.trim(), reason: row.reason?.trim() || undefined,
@@ -299,7 +304,7 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
       setOverwrite(false);
       if (path === '/reopen' && updated.state === 'scope_frozen') {
         setReviewBase(null); setDecisions({}); setAck(false);
-        openAuthor(updated.revision, was.draft?.statements);
+        openAuthor(updated.revision, updated.draft?.statements ?? was.draft?.statements);
         setNotice('改訂を開始しました。以前の判断は履歴に残り、新しい草案を照合し直します。');
       } else if (path === '/cancel' && updated.state === 'cancelled') {
         setReviewBase(null); setDraftBase(null); setDecisions({}); setRows([]);
@@ -328,7 +333,7 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
   }
 
   function download(kind: 'draft' | 'handoff', record = workflow) {
-    if (!record?.draft || (kind === 'handoff' && !deliverable(record))) return;
+    if (!record?.draft || record.state === 'scope_frozen' || (kind === 'handoff' && !deliverable(record))) return;
     const revision = record.revision;
     if (graphRevision.trim() && (!/^[1-9]\d{0,3}$/.test(graphRevision.trim()) || Number(graphRevision)>1000)) {setError('Graph 版番号を確認してください。');return;}
     const graph = graphRevision.trim() ? `&graphRevision=${encodeURIComponent(graphRevision.trim())}` : '';
@@ -359,28 +364,35 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
   }
 
   const statements = workflow?.draft?.statements ?? [];
-  const staleDraft = draftBase !== null && (draftBase !== workflow?.revision || !canAuthor(workflow));
+  const generationActive = Boolean(generationStarting || (generationPhase && generationPhase !== 'assembled'));
+  const wholeBook = Boolean(workflow?.draft && (workflow.draft.origin === 'generated' || generationPhase === 'assembled'));
+  const overview = wholeBook ? statements.find(row => row.profileId === 'book_overview' && row.sectionId === 'main') : undefined;
+  const overviewFields = [['purpose','何のための業務か'],['actors','誰が何をするか'],['workflow','業務の流れ'],['rules','主な判断・条件'],['exceptions','例外・確認が必要な点']];
+  const outline = wholeBook ? [...new Set(statements.map(row=>row.profileId))].map(id=>({id, index: statements.findIndex(row=>row.profileId===id)})) : [];
+  const chapterStart = new Set(outline.map(chapter=>chapter.index));
+  const staleDraft = draftBase !== null && (draftBase !== workflow?.revision || !canAuthor(workflow) || generationActive);
   const staleReview = reviewBase !== null && (reviewBase !== workflow?.revision || workflow.state !== 'review_ready');
   const hasReturned = workflow?.review?.decisions.some(x => x.decision === 'rejected') ?? false;
   const canDeliver = deliverable(workflow);
   const allowReopen = workflow?.state === 'review_ready' || workflow?.state === 'reviewed' || workflow?.state === 'cancelled';
-  const allowCancel = workflow?.state === 'scope_frozen' || workflow?.state === 'investigating';
+  const allowCancel = !generationActive && (workflow?.state === 'scope_frozen' || workflow?.state === 'investigating');
   const completeCount = statements.filter(row => decisions[row.id]?.decision).length;
   const problem = error || pollError;
 
   return <section className="panel rr-panel" id="review" aria-labelledby="review-heading">
     <div className="rr-head">
       <div><div className="tag">04 / DOCUMENT REVIEW</div><h2 id="review-heading">設計書の草案・照合・交付</h2><p>固定された原文を見ながら記述を整え、人の判断を残して引き継ぎます。</p></div>
-      {workflow && <div className="rr-meta"><span className="rr-pill">{workflowLabels[workflow.state]}</span><span>改訂 {workflow.revision} · Snapshot <code>{short(workflow.snapshotId)}</code></span></div>}
+      {workflow && <div className="rr-meta"><span className="rr-pill">{workflowLabels[workflow.state]}</span><details><summary>改訂 {workflow.revision}</summary><p>固定版 <code>{short(workflow.snapshotId)}</code></p></details></div>}
     </div>
     {(problem || notice) && <div className={`status${problem ? ' error' : ''}`} role={problem ? 'alert' : 'status'}>{problem || notice}</div>}
     {!workflow && <p className="muted">{pollError ? 'Run を取得できません。自動で再試行します。' : 'Run の状態を取得しています…'}</p>}
     {workflow && <div className="rr-body">
-      {canAuthor(workflow) && draftBase === null && <div className="rr-actions">
-        <button type="button" disabled={busy} onClick={() => openAuthor(workflow.revision)}>手入力で草案を作成</button>
+      {generationActive && !workflow.draft && <p className="rr-band">集約済みの草案ができると、ここに全章を表示します。<a href="#book">一式作成の状況を確認</a></p>}
+      {!generationActive && canAuthor(workflow) && draftBase === null && <div className="rr-actions">
+        <button type="button" disabled={busy} onClick={() => openAuthor(workflow.revision, workflow.draft?.origin==='generated' ? workflow.draft.statements : undefined)}>{workflow.draft?.origin==='generated' ? '一式の草案の改訂を再開' : '手入力で草案を作成'}</button>
         <p>ローカル Agent に渡した場合、提出されると自動で表示します。</p>
       </div>}
-      {workflow.state === 'investigating' && <p className="rr-band">{canAuthor(workflow) ? 'Agent の調査期限が切れました。手動で草案を作成するか、Agent で調査を取得し直せます。' : 'ローカル Agent が調査しています。草案の提出を待つか、下から中断できます。'}</p>}
+      {!generationActive && workflow.state === 'investigating' && <p className="rr-band">{canAuthor(workflow) ? 'Agent の調査期限が切れました。手動で草案を作成するか、Agent で調査を取得し直せます。' : 'ローカル Agent が調査しています。草案の提出を待つか、下から中断できます。'}</p>}
       {workflow.state === 'cancelled' && <p className="rr-band">この Run は中断済みです。続ける場合は改訂を開始してください。</p>}
 
       {draftBase !== null && <form className="rr-editor" onSubmit={saveDraft}>
@@ -420,7 +432,7 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
           </div>
         </fieldset>)}
         <div className="rr-actions">
-          <button type="button" className="secondary" disabled={busy || staleDraft || rows.length >= 250} onClick={() => setRows(old => [...old, newStatement()])}>記述を追加</button>
+          <button type="button" className="secondary" disabled={busy || staleDraft || rows.length >= (workflow.draft?.origin === 'generated' ? 750 : 250)} onClick={() => setRows(old => [...old, newStatement()])}>記述を追加</button>
           <button type="submit" disabled={busy || staleDraft || !rows.length}>草案を保存</button>
           <button type="button" className="secondary" disabled={busy} onClick={() => {
             if (rows.some(row => row.text.trim() || row.reason?.trim() || row.sourceRefs.length) &&
@@ -431,7 +443,16 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
       </form>}
 
       {statements.length > 0 && <div className="rr-current">
-        <div className="rr-title-line"><h3>保存済みの草案</h3><span className="rr-pill">{workflow.draft?.origin === 'agent' ? 'ローカル Agent 提出' : '人の入力'}</span></div>
+        <div className="rr-title-line"><h3>{wholeBook ? '設計書一式の草案' : '保存済みの草案'}</h3><span className="rr-pill">{wholeBook ? '固定版から統合' : workflow.draft?.origin === 'agent' ? 'ローカル Agent 提出' : '人の入力'}</span></div>
+        {wholeBook && <div className="rr-book-intro">
+          <p>まず業務の全体像を読み、必要な章と判断を確認します。根拠は各記述から開けます。</p>
+          {overview && <section aria-labelledby="rr-overview-title">
+            <h4 id="rr-overview-title">業務の全体像</h4>
+            <p className="rr-statement">{overview.text}</p>
+            <dl>{overviewFields.map(([id,label]) => overview.fields?.[id] && <div key={id}><dt>{label}</dt><dd>{overview.fields[id]}</dd></div>)}</dl>
+          </section>}
+          <nav aria-label="設計書一式の目次"><strong>章の目次</strong><ul>{outline.map(chapter=><li key={chapter.id}><a href={`#rr-chapter-${chapter.index}`}>{profileName(chapter.id)}</a></li>)}</ul></nav>
+        </div>}
         {workflow.state === 'review_ready' && reviewBase === null && <button type="button" disabled={busy} onClick={() => {
           setReviewBase(workflow.revision); setDecisions({}); setAck(false);
         }}>照合を開始</button>}
@@ -440,12 +461,14 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
           {statements.map((row, i) => {
             const existing = workflow.review?.decisions.find(x => x.statementId === row.id);
             const local = decisions[row.id];
-            return <article className="rr-card" key={row.id}>
-              <div className="rr-title-line"><strong>記述 {i + 1} · {profileName(row.profileId)} / {row.sectionId}</strong><span className={`rr-pill rr-${row.status}`}>{statusLabels[row.status]}</span></div>
-              <p className="rr-statement">{row.text}</p>
-              {displayedFields(row)}
-              {row.reason && <p>判定理由：{row.reason}</p>}
-              {refs(row)}
+            return <article className="rr-card" key={row.id} id={wholeBook && chapterStart.has(i) ? `rr-chapter-${i}` : undefined}>
+              <div className="rr-title-line"><strong>{wholeBook ? (templateSection(row)?.sheet ?? profileName(row.profileId)) : `記述 ${i + 1} · ${profileName(row.profileId)} / ${row.sectionId}`}</strong><span className={`rr-pill rr-${row.status}`}>{statusLabels[row.status]}</span></div>
+              {row.id === overview?.id ? <p><a href="#rr-overview-title">上段の全体像を読み直す</a></p> : <>
+                <p className="rr-statement">{row.text}</p>
+                {displayedFields(row)}
+              </>}
+              {row.reason && <p>{wholeBook ? '判断・未確認の理由：' : '判定理由：'}{row.reason}</p>}
+              {wholeBook ? <details className="rr-book-evidence"><summary>根拠と原文位置（{row.sourceRefs.length} 件）</summary>{refs(row)}</details> : refs(row)}
               {existing && <DecisionsView decisions={[existing]}/>}
               {reviewBase !== null && <fieldset disabled={busy || staleReview} className="rr-disposition">
                 <legend>記述 {i + 1} の人による処置</legend>
@@ -479,14 +502,14 @@ export default function RunReview({ runId, evidence, onEvidence }: Props) {
           </>}
         </form>
         {workflow.review && <p className="muted">保存済みの確認者：{workflow.review.reviewer}</p>}
-        <div className="rr-delivery">
+        {workflow.state !== 'scope_frozen' && <div className="rr-delivery">
           <div><strong>オフライン引継ぎ</strong><p>{canDeliver ? '確認済みの記述と留保を、編集可能な Excel と台帳にまとめます。' : hasReturned ? '差し戻しがあるため、交付版は出力できません。改訂してください。' : '照合済みになるまでは草案版のみ出力できます。'}</p></div>
           <div className="rr-actions">
-            <label>ZIP に追加する Graph 版（任意）<input inputMode="numeric" value={graphRevision} size={6} onChange={e=>setGraphRevision(e.target.value)} placeholder="なし"/></label>
+            <details className="rr-book-evidence"><summary>根拠の付録オプション</summary><label>ZIP に追加する Graph 版（任意）<input inputMode="numeric" value={graphRevision} size={6} onChange={e=>setGraphRevision(e.target.value)} placeholder="なし"/></label></details>
             <button type="button" className="secondary" onClick={() => download('draft')} disabled={busy}>草案 ZIP</button>
             <button type="button" onClick={() => download('handoff')} disabled={busy || !canDeliver}>交付 ZIP</button>
           </div>
-        </div>
+        </div>}
       </div>}
 
       {workflow.revision > 1 && <details className="rr-admin rr-history">

@@ -35,3 +35,9 @@
 @media(max-width:580px){.rr-fields{grid-template-columns:1fr}.rr-panel .rr-delivery{flex-direction:column}.rr-evidence label{width:100%}}
 .rr-history-record{background:#f3f8f7;border:1px solid var(--line);border-radius:9px;padding:10px 13px}
 .rr-history form.rr-actions{align-items:end}
+.rr-book-intro{padding:.9rem 1rem;margin:.8rem 0 1rem;border:1px solid #d7e4d9;border-radius:12px;background:#edf6f0}
+.rr-book-intro h4{margin:.5rem 0}.rr-book-intro dl div{padding:.35rem .1rem}
+.rr-book-intro dd{white-space:pre-wrap;overflow-wrap:anywhere}
+.rr-book-intro ul{display:flex;gap:.3rem .8rem;flex-wrap:wrap;margin:.4rem 0;padding:0;list-style:none}
+.rr-book-intro nav a{display:inline-block;padding:.2rem .55rem;border-radius:6px;background:white}
+.rr-book-evidence{margin:.45rem 0;font-size:.91rem}.rr-card[id^="rr-chapter-"]{scroll-margin-top:1rem}

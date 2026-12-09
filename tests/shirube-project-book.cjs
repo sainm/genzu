@@ -1,0 +1,231 @@
+/* Actual Shirube archive, real Chromium/Web + stdio MCP + human-review gate.
+ * GENZU_SHIRUBE_DIR: sibling genzu-samples checkout; pin is intentional.
+ * The scripted Agent here supplies fixture prose, not real model generation.
+ */
+const assert=require('node:assert/strict');
+const {spawn,execFileSync}=require('node:child_process');
+const {createInterface}=require('node:readline');
+const {once}=require('node:events');
+const {mkdtemp,writeFile,rm}=require('node:fs/promises');
+const {tmpdir}=require('node:os');
+const path=require('node:path');
+const {chromium}=require('playwright');
+const root=path.resolve(__dirname,'..');
+const source=process.env.GENZU_SHIRUBE_DIR||path.resolve(root,'../genzu-samples');
+const pin='d38a623de7ee6dfa9e052cd9c8de5a34613c77fd';
+const project='/api/v1/projects/workspace';
+const exe=path.join(root,'server/target/debug',process.platform==='win32'?'genzu.exe':'genzu');
+const sourceCache=new Map();
+const getText=(file)=>{
+ if(!sourceCache.has(file.relativePath))sourceCache.set(file.relativePath,
+  execFileSync('git',['show',pin+':'+file.relativePath],{cwd:source,encoding:'utf8'}).split(/\r?\n/));
+ return sourceCache.get(file.relativePath);
+};
+const waitExit=async(proc)=>{
+ if(proc?.exitCode===null && proc.signalCode===null){const exited=once(proc,'exit');proc.kill();await exited;}
+};
+async function main(){
+ const tmp=await mkdtemp(path.join(tmpdir(),'genzu-shirube-book-'));
+ const data=path.join(tmp,'data');
+ const env={...process.env,GENZU_DATA_DIR:data,GENZU_PORT:'0'};
+ const archive=path.join(tmp,'shirube.zip');
+ execFileSync('git',['archive','--format=zip','-o',archive,pin,'samples/shirube'],{cwd:source});
+ let server,agent,browser;
+ try{
+  server=spawn(exe,[],{cwd:root,env,stdio:['ignore','pipe','inherit']});
+  const [line]=await once(createInterface({input:server.stdout}),'line');
+  const base=line.replace('Genzu: ','');
+  const headers={'X-Genzu-Local':'1'};
+  async function call(p,body,expected=200){
+   const res=await fetch(base+project+p,{headers:{...headers,...(body===undefined?{}:{'Content-Type':'application/json'})},
+    ...(body===undefined?{}:{method:'POST',body:JSON.stringify(body)})});
+   assert.equal(res.status,expected,p+' '+(res.ok?'':await res.text()));
+   return res.ok && res.headers.get('content-type').includes('application/zip')?Buffer.from(await res.arrayBuffer()):res.ok?await res.json():null;
+  }
+  browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN||undefined,args:['--no-sandbox']});
+  const page=await browser.newPage();
+  await page.goto(base);
+  await page.getByText('ZIP から固定版を作る',{exact:true}).click();
+  await page.getByLabel('ZIP ファイル',{exact:true}).setInputFiles(archive);
+  await page.getByRole('button',{name:'ZIP を取り込む'}).click();
+  await page.getByText(/ZIP を固定版として保存しました/).waitFor();
+  const [snapshotId]=await call('/snapshots');
+  const snapshot=await call('/snapshots/'+snapshotId);
+  assert.equal(snapshot.files.length,115);
+  await page.getByLabel('調査対象').fill('Shirube 設計変更の品質審査');
+  const planned=page.waitForResponse(r=>r.url().endsWith('/generation')&&r.request().method()==='POST'&&r.ok());
+  await page.getByRole('button',{name:'設計書一式の作成を始める'}).click();
+  const planUrl=new URL((await planned).url()).pathname;
+  const runId=planUrl.split('/').slice(-2)[0];
+  const runPath='/runs/'+runId;
+  const plan=await call(runPath+'/generation');
+  assert.equal(plan.snapshotId,snapshotId);
+  assert.equal(plan.scope.indexedCount,115);
+  assert(plan.plannedProfiles.includes('screen_spec')&&plan.plannedProfiles.includes('database'));
+  await call(runPath+'/generation/assemble',{},409);
+
+  agent=spawn(exe,['mcp'],{cwd:tmp,env,stdio:['pipe','pipe','inherit']});
+  const wire=createInterface({input:agent.stdout})[Symbol.asyncIterator]();
+  let seq=0;
+  async function rpc(method,params={},notification=false){
+   const id=++seq;
+   agent.stdin.write(JSON.stringify({jsonrpc:'2.0',method,params,...(notification?{}:{id})})+'\n');
+   if(notification)return;
+   const msg=JSON.parse((await wire.next()).value);
+   assert.equal(msg.id,id);return msg;
+  }
+  await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'shirube-scripted-agent',version:'1'}});
+  await rpc('notifications/initialized',{},true);
+  async function tool(name,args={}){
+   const r=await rpc('tools/call',{name,arguments:{runId,...args}});
+   assert(r.result&&!r.result.isError,JSON.stringify(r));
+   return r.result.structuredContent;
+  }
+  const structure=await tool('genzu_read_structure');
+  const indexed=Object.fromEntries(structure.anchors.map(x=>[x.anchorId,x]));
+  const links=structure.links.map(l=>({...l,from:indexed[l.fromAnchorId],to:indexed[l.toAnchorId]}));
+  assert(links.some(x=>x.kind==='thymeleaf_form_route'&&x.from.relativePath.endsWith('publication.html')&&x.to.relativePath.endsWith('ChangeReleaseController.java')));
+  assert(links.some(x=>x.kind==='java_typed_call'&&x.from.relativePath.endsWith('ChangeReleaseService.java')&&x.to.relativePath.endsWith('ReleasePolicy.java')));
+  assert(links.some(x=>x.kind==='literal_sql_table'&&x.to.value==='change_release'));
+  let graphRevision=0;
+  for(const edge of [
+   links.find(x=>x.kind==='thymeleaf_form_route'&&x.from.relativePath.endsWith('publication.html')&&x.to.relativePath.endsWith('ChangeReleaseController.java')),
+   links.find(x=>x.kind==='java_typed_call'&&x.from.relativePath.endsWith('ChangeReleaseService.java')&&x.to.relativePath.endsWith('ReleasePolicy.java')),
+   links.find(x=>x.kind==='literal_sql_table'&&x.to.value==='change_release'),
+  ]){
+   const graph=await call(runPath+'/graph/import',{expectedRevision:graphRevision,candidateId:edge.candidateId});
+   graphRevision=graph.revision;
+   assert(graph.edges.some(x=>x.structureCandidateId===edge.candidateId&&x.status==='candidate'));
+  }
+  const find=(suffix)=>{const f=snapshot.files.find(x=>x.relativePath.endsWith(suffix));assert(f,suffix);return f;};
+  async function evidence(f,start,end=start,side='implementation'){
+   const args={sourceId:f.sourceId,startLine:start,endLine:end};
+   const e=(await tool('genzu_read_source',args)).evidence;
+   assert.equal(e.snapshotId,snapshotId);
+   assert.equal(e.excerpt,getText(f).slice(start-1,end).join('\n'));
+   return {...args,evidenceId:e.evidenceId,side};
+  }
+  const lineAt=(f,term)=>{const n=getText(f).findIndex(line=>line.includes(term))+1;assert(n,term);return n;};
+  const matching=async(f,term,side)=>evidence(f,lineAt(f,term),lineAt(f,term),side);
+  const files=Object.fromEntries(snapshot.files.map(x=>[x.sourceId,x]));
+  const release=find('/publication.html'), controller=find('/ChangeReleaseController.java'),
+    service=find('/ChangeReleaseService.java'), rules=find('/ReleasePolicy.java'), ddl=find('/db/h2/ddl.sql'),
+    design=find('/docs/design-change-ja.md'), fix=find('/ChangeRemediationService.java');
+  const rp=await matching(release,'この版を公開'), ct=await matching(controller,'@RequestMapping("/changes/{id}/publication")'),
+    sv=await matching(service,'changes.publish('), rule=await matching(rules,'OPEN_FINDING'),
+    spec=await matching(design,'公開には、確定済み','business'), fs=await matching(fix,'FindingStatus.CLOSED');
+  let partialObserved=false,unitCount=0;
+  for(;;){
+   const claimed=await tool('genzu_claim_generation_unit');
+   const u=claimed.unit;
+   if(!u)break;
+   unitCount++;
+   const rows=[];
+   const make=(text,fields,refs,section=u.sectionId)=>rows.push({id:'row-'+(rows.length+1),profileId:u.profileId,sectionId:section,text,
+     ...(fields?{fields}:{}),status:'observed',sourceRefs:refs});
+   const belongs=f=>u.sourceIds.includes(f.sourceId);
+   const take=u.sourceIds.map(x=>files[x]);
+   if(u.profileId==='book_overview'){
+    assert(claimed.generation.units.every(x=>x.unitId===u.unitId||['completed','blocked'].includes(x.status)));
+    make('設計変更を起案し、根拠のある修訂版だけを公開する。',{
+     purpose:'設計書の修訂と品質判断を、同じ変更番号で追跡できるようにする。',
+     actors:'起案者は章と理由を登録する。確認担当はチェックを実施し、整改担当は指摘を修正する。別の担当が版を承認し、公開担当が交付する。',
+     workflow:'修訂を登録して版を確定する。必須チェックを実施し、不合格は担当者を割り当てて対応・再試験する。版別レビュー後、公開判定を実行する。',
+     rules:'版が確定しており、必須チェックと同じ版の承認が揃い、未完了の指摘がないときだけ公開する。',
+     exceptions:'必須チェックが不合格、未処理の指摘が残る、基準版が古い場合は公開を止める。外部配付の運用はこの資料から確定できない。',
+    },[spec,rule,fs,sv]);
+   }else if(u.profileId==='screen_spec'){
+    for(const f of take){
+     const ls=getText(f);const h=ls.findIndex(x=>/<h1[ >]/.test(x));if(h<0)continue;
+     const name=ls[h].match(/<h1[^>]*>([^<]+)<\/h1>/)?.[1]?.trim()||f.relativePath.split('/').slice(-2).join('/');
+     make('入口と表題を原文の画面定義に照合：'+name,{screenId:f.relativePath.split('/').slice(-3).join('/'),screenName:name},[await evidence(f,h+1)],'image');
+    }
+    if(belongs(release)) make('公開ボタンの送信でサーバーが公開条件を再検査する。未完了の指摘が残る場合は公開不可。',
+     {screenId:'changes/publication',eventId:'publish',trigger:'この版を公開',condition:'同じ版に承認があり、未完了の指摘がない',errorHandling:'公開できない理由を表示'},[rp,ct,sv,rule],'events');
+   }else if(u.profileId==='screen_transition'){
+    for(const f of take){
+     const i=getText(f).findIndex(x=>x.includes('th:href="@{')); if(i<0)continue;
+     const anchor=getText(f)[i].match(/@\{([^}]+)/)?.[1]; if(!anchor)continue;
+     make('画面のリンク定義を照合した。URL パラメータはテンプレートの式を参照。',
+      {fromScreen:f.relativePath.split('/').slice(-3).join('/'),toScreen:anchor,trigger:'画面リンク'},[await evidence(f,i+1)]);
+    }
+   }else if(u.profileId==='api_spec'){
+    for(const f of take){
+     const lines=getText(f);const klass=lines.findIndex(x=>x.includes('@RequestMapping("'));
+     if(klass<0)continue;
+     const prefix=lines[klass].match(/@RequestMapping\("([^"]+)"/)?.[1];
+     if(!prefix)continue;
+     let n=0;
+     for(let i=klass+1;i<lines.length&&n<6;i++){
+      const m=lines[i].match(/@(Get|Post|Put|Delete|Patch)Mapping(?:\("([^"]*)"\))?/);
+      if(!m)continue;n++;
+      const route=prefix+(m[2]||'');
+      make(m[1].toUpperCase()+' '+route+' を Controller に照合した。',{method:m[1].toUpperCase(),route},[await evidence(f,klass+1),await evidence(f,i+1)]);
+     }
+    }
+   }else if(u.profileId==='database'){
+    for(const f of take){
+     let table;
+     const lines=getText(f);
+     for(let i=0;i<lines.length;i++){
+      const open=lines[i].match(/^CREATE TABLE (\w+) /);
+      if(open){table=open[1];continue;}
+      if(/^\);/.test(lines[i]))table=null;
+      const c=table&&lines[i].match(/^    ([a-z_]+) ([A-Z]+(?:\(\d+\))?)\b/);
+      if(!c)continue;
+      make(table+' の '+c[1]+' を定義する。',{tableName:table,columnName:c[1],dataType:c[2],nullability:lines[i].includes('NOT NULL')?'NOT NULL':'DDL 参照'},[await evidence(f,i+1)]);
+     }
+    }
+   }else if(u.profileId==='er'&&belongs(ddl)){
+    make('公開記録は変更の修訂版を参照する。',{fromEntity:'change_release',toEntity:'change_revision',cardinality:'複数対 1',joinKey:'change_id, rev'},
+     [await evidence(ddl,lineAt(ddl,'CREATE TABLE change_release'),lineAt(ddl,'CREATE TABLE change_release')+11)]);
+   }else if(u.profileId==='business_rule'&&belongs(design)){
+    make('承認済みでも未完了の指摘があれば公開できない。',null,[spec,rule]);
+    make('不合格の指摘は実際の再試験に合格するまで完了にしない。',null,[spec,fs]);
+   }else if(u.profileId==='implementation_map'&&u.sectionId!=='対象範囲'){
+    for(const f of take){
+     const lines=getText(f);
+     const i=lines.findIndex(x=>/\b(?:class|record|enum|interface)\s+[A-Z]/.test(x));
+     if(i>=0)make('実装単位：'+lines[i].trim().replace(/\s*\{.*$/,''),null,[await evidence(f,i+1)]);
+    }
+   }
+   if(!rows.length){
+    await tool('genzu_complete_generation_unit',{result:{unitId:u.unitId,leaseId:claimed.leaseId,
+      blockedReason:'この検証では該当する原文の適用・動的挙動を確認できていない。設計書に未確認として残す。'}});
+   }else{
+    const batches=[];
+    for(let i=0;i<rows.length;i+=36)batches.push(rows.slice(i,i+36));
+    for(let i=0;i<batches.length;i++){
+     const partial=i<batches.length-1;
+     partialObserved ||= partial;
+     await tool('genzu_complete_generation_unit',{result:{unitId:u.unitId,leaseId:claimed.leaseId,statements:batches[i],partial}});
+    }
+   }
+  }
+  assert.equal(unitCount,plan.units.length);
+  assert(partialObserved,'real DDL should span a partial submission');
+  const merged=await tool('genzu_assemble_generation');
+  assert.equal(merged.workflow.draft.origin,'generated');
+  const draft=merged.workflow.draft;
+  assert(draft.statements.length>=75);
+  assert.equal(draft.statements[0].profileId,'book_overview');
+  assert(draft.statements.some(x=>x.profileId==='book_coverage'&&x.status==='unresolved'));
+  await call(runPath+'/export?kind=handoff&revision='+merged.workflow.revision,undefined,409);
+  await page.goto(base+merged.reviewPath);
+  await page.getByRole('heading',{name:'業務の全体像'}).waitFor();
+  await page.getByText('設計変更を起案し、根拠のある修訂版だけを公開する。',{exact:true}).waitFor();
+  const decisions=draft.statements.map(row=>row.status==='observed'?
+   {statementId:row.id,decision:'confirmed'}:{statementId:row.id,decision:'deferred',reason:'未確認の資料または記述',nextOwner:'設計担当',nextAction:'根拠を再確認'});
+  const reviewed=await call(runPath+'/review',{expectedRevision:merged.workflow.revision,idempotencyKey:'shirube-project-review',reviewer:'検証レビュー担当',decisions});
+  assert.equal(reviewed.state,'reviewed');
+  const output=await call(runPath+'/export?kind=handoff&revision='+reviewed.revision+'&graphRevision='+graphRevision);
+  assert.equal(output.subarray(0,4).toString('hex'),'504b0304');
+  if(process.env.GENZU_BOOK_OUTPUT)await writeFile(process.env.GENZU_BOOK_OUTPUT,output);
+  console.log(JSON.stringify({sources:snapshot.files.length,units:unitCount,statements:draft.statements.length,
+    confirmed:decisions.filter(x=>x.decision==='confirmed').length,retained:decisions.filter(x=>x.decision==='deferred').length,
+    structureLinks:links.length,partialObserved,role:'scripted Agent + test reviewer; no AI configured'}));
+ }finally{
+  await browser?.close();await waitExit(agent);await waitExit(server);await rm(tmp,{recursive:true,force:true});
+ }
+}
+main().catch(error=>{console.error(error);process.exitCode=1;});

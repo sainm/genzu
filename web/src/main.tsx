@@ -6,6 +6,7 @@ import BusinessGraph from './BusinessGraph';
 import SourceStructure from './SourceStructure';
 import IndexedSearch from './IndexedSearch';
 import { ArchiveImport } from './ArchiveImport';
+import ProjectBook, {getGeneration, type Generation, type GenerationPhase} from './ProjectBook';
 
 type Source = { sourceId: string; sourceSetId: string; relativePath: string; bytes: number; lines: number; contentHash: string };
 type Snapshot = { snapshotId: string; files: Source[]; excluded?: Excluded[] };
@@ -48,6 +49,10 @@ function App() {
   const [start, setStart] = useState(1), [end, setEnd] = useState(1);
   const [target, setTarget] = useState('');
   const [run, setRun] = useState<Run | null>(null);
+  const [bookGroups, setBookGroups] = useState<string[]>([]);
+  const [bookRetryRun, setBookRetryRun] = useState<Run | null>(null);
+  const [bookInitial, setBookInitial] = useState<Generation | null>(null);
+  const [bookPhase, setBookPhase] = useState<GenerationPhase | undefined>();
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -66,6 +71,7 @@ function App() {
   }
   function showSnapshot(s: Snapshot) {
     setSnap(s); setExtendDocument(false); setEvidence(null); setRun(null); setSelection(null); setStart(1); setEnd(1);
+    setBookRetryRun(null); setBookInitial(null); setBookPhase(undefined); setBookGroups([]);
   }
   function selectFile(f: Source, line = 1) {
     setSelection(f); setEvidence(null); setStart(line); setEnd(line);
@@ -145,10 +151,29 @@ function App() {
     if (!snap) return;
     await handling(async () => {
       const next = await api<Run>('/runs', { snapshotId: snap.snapshotId, target, idempotencyKey: crypto.randomUUID() });
-      setRun(next); setLookupId(next.runId);
+      setRun(next); setLookupId(next.runId); setBookRetryRun(null); setBookInitial(null); setBookPhase(undefined);
       setMessage('調査範囲を固定しました。Run ID をローカル Agent に渡せます。');
     });
   }
+
+  async function startBook() {
+    if (!snap || busy) return;
+    const fixed = snap;
+    await handling(async () => {
+      const next = bookRetryRun?.input.snapshotId === fixed.snapshotId ? bookRetryRun : await api<Run>('/runs', {
+        snapshotId:fixed.snapshotId, target:target.trim() || '固定資料の全範囲', idempotencyKey:crypto.randomUUID(),
+      });
+      setRun(next); setLookupId(next.runId); setBookRetryRun(next); setBookInitial(null); setBookPhase(undefined);
+      history.replaceState(history.state,'',`/?run=${encodeURIComponent(next.runId)}#book`);
+      const plan = await getGeneration(next.runId, {start:true,sourceSetIds:bookGroups});
+      if (!plan || plan.snapshotId !== fixed.snapshotId) throw Error('固定版の一式作成計画を確認できません。');
+      setBookInitial(plan); setBookPhase(plan.phase); setBookRetryRun(null);
+      setMessage('一式作成の計画を固定しました。次は同じ Run を Agent へ渡します。');
+    });
+  }
+  useEffect(() => {
+    if (bookInitial) document.getElementById('book')?.scrollIntoView({behavior:'smooth'});
+  }, [bookInitial]);
 
   async function openRun(id: string) {
     if (!/^[a-f0-9]{64}$/.test(id)) throw Error('Run ID を確認してください。');
@@ -160,15 +185,22 @@ function App() {
     const id = new URLSearchParams(location.search).get('run');
     if (id) void handling(() => openRun(id));
   }, []);
+  useEffect(() => {
+    if (run && (location.hash === '#book' || location.hash === '#review')) {
+      document.getElementById(location.hash.slice(1))?.scrollIntoView();
+    }
+  }, [run?.runId]);
+
+  const sourceGroups = [...new Set(snap?.files.map(file=>file.sourceSetId) ?? [])].sort();
 
   return <div className="shell">
     <aside className="rail">
       <div className="logo"><span>源</span><div><strong>Genzu</strong><small>復元・引継ぎ</small></div></div>
-      <nav aria-label="ワークフロー"><a href="#intake">01　ソース取込</a><a href="#evidence">02　原文と根拠</a><a href="#run">03　調査範囲</a><a href="#review">04　草案・レビュー</a><a href="#graph">05　業務関係図</a><a href="#source-structure">06　実装構造</a></nav>
-      <footer>ローカル開発版<br/>非 AI ワークベンチ · ローカル</footer>
+      <nav aria-label="ワークフロー"><a href="#intake">01　ソース取込</a><a href="#run">02　一式作成を開始</a>{run && <a href="#book">03　作成の進み具合</a>}{run && <a href="#review">04　草案・レビュー</a>}<a href="#evidence">原文と根拠</a>{run && <a href="#graph">業務関係図</a>}{run && <a href="#source-structure">実装構造</a>}</nav>
+      <footer>ローカル開発版<br/>ローカル Agent 対応</footer>
     </aside>
     <main>
-      <header className="hero"><div className="eyebrow">GENZU / SOURCE WORKSPACE</div><h1>復元の根拠を固定する</h1><p>Git なしのソースから、異なる版を混ぜずに資料と引用を準備します。</p></header>
+      <header className="hero"><div className="eyebrow">GENZU / SOURCE WORKSPACE</div><h1>設計書を一式に復元する</h1><p>固定した資料から業務と実装を整理し、読み合わせて引き継ぎます。</p></header>
       {(error || message) && <div className={error ? 'status error' : 'status'} role={error ? 'alert' : 'status'}>{error || message}</div>}
       <div className="grid">
         <section className="panel" id="intake" aria-labelledby="intake-title">
@@ -208,8 +240,32 @@ function App() {
         </section>
       </div>
 
+      <section className="panel" id="run">
+        <div className="tag">02 / RUN</div><h2>調査範囲を固定する</h2>
+        <div className="pb-entry"><strong>設計書一式の作成</strong>
+          <p>選んだ固定版の資料を対象に、一つの作業として計画します。AI による調査・執筆は接続したローカル Agent が行います。</p>
+          {sourceGroups.length > 1 && (!run || bookRetryRun) && <details className="pb-groups">
+            <summary>資料群を絞る（指定なしは全体）</summary>
+            <fieldset disabled={busy || Boolean(bookRetryRun)}><legend>対象の資料群</legend>
+              {sourceGroups.map(group=><label key={group}><input type="checkbox" checked={bookGroups.includes(group)}
+                onChange={e=>{const selected=e.target.checked;setBookGroups(old=>selected?[...old,group]:old.filter(x=>x!==group));}}/>{group}</label>)}
+            </fieldset>
+          </details>}
+          {run && !bookRetryRun ? <a className="pb-review-link" href="#book">現在の作成状況を開く</a> :
+            <button type="button" disabled={!snap || busy} onClick={()=>void startBook()}>{bookRetryRun ? '同じ Run で一式作成を再試行' : '設計書一式の作成を始める'}</button>}
+        </div>
+        <form onSubmit={freeze} className="filter"><label>調査対象<input value={target} onChange={e=>setTarget(e.target.value)} maxLength={160} required/></label><button disabled={!snap || busy}>Run を作成</button></form>
+        <form className="filter" onSubmit={e => { e.preventDefault(); void handling(() => openRun(lookupId.trim())); }}><label>Run ID で開く<input value={lookupId} onChange={e=>setLookupId(e.target.value)} required/></label><button className="secondary" disabled={busy}>開く</button></form>
+        {run && <div className="muted"><p>Run <code>{run.runId}</code> · {run.state}</p><p>{run.input.target}</p><a href={`/?run=${run.runId}#run`}>この Run のリンク</a></div>}
+      </section>
+      {run && <>
+        {snap && <ProjectBook key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
+          scope={{snapshotId:snap.snapshotId,target:run.input.target,files:snap.files,excludedCount:snap.excluded?.length}}
+          onPlan={plan=>setBookPhase(plan?.phase)}/>}
+        <RunReview key={run.runId + "-review"} runId={run.runId} evidence={evidence} onEvidence={openEvidence} generationPhase={bookPhase} generationStarting={Boolean(busy && bookRetryRun)}/>
+      </>}
       <section className="panel" id="evidence">
-        <div className="tag">02 / EVIDENCE</div><h2>固定版の検索と引用</h2>
+        <div className="tag">付録 / EVIDENCE</div><h2>固定版の検索と引用</h2>
         {!snap ? <p>上の画面から固定版を保存または選択してください。</p> : <>
           <IndexedSearch key={snap.snapshotId} snapshotId={snap.snapshotId} busy={busy}
             onHit={(sourceId,line)=>{const f=snap.files.find(x=>x.sourceId===sourceId);if(f) selectFile(f,line);}}/>
@@ -226,14 +282,7 @@ function App() {
           </div>}
         </>}
       </section>
-      <section className="panel" id="run">
-        <div className="tag">03 / RUN</div><h2>調査範囲を固定する</h2><p>選んだ固定版で調査記録を作り、同じ Run をローカル Agent の MCP から調査・草案提出できます。AI 生成は内蔵していません。</p>
-        <form onSubmit={freeze} className="filter"><label>調査対象<input value={target} onChange={e=>setTarget(e.target.value)} maxLength={160} required/></label><button disabled={!snap || busy}>Run を作成</button></form>
-        <form className="filter" onSubmit={e => { e.preventDefault(); void handling(() => openRun(lookupId.trim())); }}><label>Run ID で開く<input value={lookupId} onChange={e=>setLookupId(e.target.value)} required/></label><button className="secondary" disabled={busy}>開く</button></form>
-        {run && <div className="muted"><p>Run <code>{run.runId}</code> · {run.state}</p><p>{run.input.target}</p><a href={`/?run=${run.runId}#run`}>この Run のリンク</a></div>}
-      </section>
       {run && <>
-        <RunReview key={run.runId + "-review"} runId={run.runId} evidence={evidence} onEvidence={openEvidence}/>
         <SourceStructure key={run.runId + "-structure"} runId={run.runId} onEvidence={openEvidence}/>
         <BusinessGraph key={run.runId + "-graph"} runId={run.runId} selectedEvidence={evidence} onEvidence={openEvidence}/>
       </>}

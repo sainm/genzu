@@ -3,8 +3,10 @@ use super::{Error, FileMeta, MAX_LINES, Repository, Result, digest};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-const MAX_ANCHORS: usize = 400;
-const MAX_LINKS: usize = 200;
+mod spring_trace;
+
+const MAX_ANCHORS: usize = 600;
+const MAX_LINKS: usize = 350;
 const MAX_UNAVAILABLE: usize = 50;
 const MAX_TOKEN: usize = 240;
 
@@ -88,7 +90,7 @@ impl Repository {
         let mut inventory = Structure {
             run_id: run.run_id,
             snapshot_id: s.snapshot_id,
-            inventory_version: "literal-declarations-v2",
+            inventory_version: "literal-declarations-v3",
             indexed_count: s.files.len(),
             excluded_count: s.excluded.as_ref().map(Vec::len),
             scanned_count: 0,
@@ -103,6 +105,11 @@ impl Repository {
             truncated: false,
             link_candidates_partial: false,
         };
+        let mut trace = s
+            .files
+            .iter()
+            .any(|f| profile(&f.relative_path) == Some("thymeleaf"))
+            .then(spring_trace::Trace::default);
         for file in s.files {
             let Some(profile) = profile(&file.relative_path) else {
                 inventory.unsupported_count += 1;
@@ -126,6 +133,9 @@ impl Repository {
             inventory.scanned_count += 1;
             *inventory.profiles.entry(profile).or_default() += 1;
             scan(profile, &contents, |m| inventory.push(profile, &file, m));
+            if let Some(trace) = &mut trace {
+                trace.add(profile, &file, &contents);
+            }
             if profile == "spring" {
                 java_context(&file.relative_path, &contents, &mut |m| {
                     inventory.push(profile, &file, m)
@@ -133,6 +143,9 @@ impl Repository {
             }
         }
         inventory.finish();
+        if let Some(trace) = trace {
+            trace.finish(&mut inventory);
+        }
         Ok(inventory)
     }
 }
@@ -303,6 +316,9 @@ fn profile(path: &str) -> Option<&'static str> {
         "xml" if name == "struts.xml" || name.starts_with("struts-config") => Some("struts"),
         "xml" if name == "web.xml" => Some("webxml"),
         "java" => Some("spring"),
+        "html" if path.contains("/templates/") || path.starts_with("templates/") => {
+            Some("thymeleaf")
+        }
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => Some("js_http"),
         "py" => Some("python_web"),
         "sql" => Some("sql"),

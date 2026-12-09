@@ -2,7 +2,7 @@
 
 日本の複雑な既存システムから、**一度復元して、人に引き継げる日本語の設計書**を AI で作るプロジェクトです。論点の根拠を仕様やソースの固定版に戻せるようにし、交付後は受領チームが Excel を手動で維持できます。
 
-> Rust と React/TypeScript によるローカル開発版が起動できます。モデル接続なしで取込・根拠照合・草案・レビュー・日本語 XLSX/ZIP 交付まで操作できます。
+> 一回の依頼で設計書一式を作るための固定 Run、Agent 作業の分割・再開・統合、人が読める日本語の草案と交付を実装しています。ローカル Agent が MCP 経由で執筆し、Genzu 自体はモデルを呼び出しません。
 
 ## ローカル開発版を起動
 
@@ -17,9 +17,9 @@ cargo run --locked --manifest-path server/Cargo.toml
 ブラウザーで `http://127.0.0.1:4318` を開き、次の順に操作します。
 
 1. Git のないフォルダー、ファイル、または ZIP を取り込みます。Excel・Word/RTF・テキスト PDF は対応範囲で原文位置付きで取り込めます。索引外の資料と理由は固定版に残ります。
-2. 固定 Run を作り、永続索引・構造アンカー・業務関係図から根拠を確認します。構造の関係候補は人が Graph に取り込み、草案の記述と関連付けられます。
-3. Web で設計書草案を入力するか、外部クライアントから MCP で同じ Run に提出します。
-4. 人が確認または理由付きで留保し、種類別の日本語 XLSX・台帳・残課題・ハッシュ一覧、選択した Graph 版（任意）の ZIP をダウンロードします。
+2. 「設計書一式の作成を始める」を選ぶと、一つの Run に固定範囲、文書種別と作業単位の候補を保存します。
+3. 接続した Agent に画面の指示を一回渡します。Agent が同じ Run の作業を順に取り、根拠付き記述を提出して一冊に統合します。単独の手入力草案は別モードです。
+4. 業務概要と章ごとの草案を人が照合します。未確認は理由を残します。正式交付は、読み物の日本語 Markdown・編集用 XLSX・根拠・残課題・照合情報を持つ一つの ZIP です。
 
 テキストは UTF-8、ZIP は利用者が明示した場合に Windows-31J にも対応します。固定版は 8,000 ファイル・索引本文合計 64 MiB・1 ファイルの索引本文 1 MiB まで。ZIP 送信は 16 MiB、直接送信する設計資料は 1 MiB まで。PDF と旧バイナリ Word の本文抽出は任意のローカル変換器に依存し、読み取れない資料は確認済みとして扱いません。実企業ソースでの性能、VS Code Copilot 実機、各社テンプレートの忠実出力は未検証または範囲外です。保存先は既定で `.genzu/`。ローカル単一利用者用でネットワークに公開しないでください。
 
@@ -27,6 +27,8 @@ cargo run --locked --manifest-path server/Cargo.toml
 cargo test --locked --manifest-path server/Cargo.toml
 cargo build --locked --manifest-path server/Cargo.toml
 python3 tests/smoke.py
+# 実サンプル（genzu-samples を隣に clone、Playwright/Chromium が必要）
+node tests/shirube-project-book.cjs
 ```
 
 ## ローカル Agent と同じ Run を参照・提出
@@ -37,6 +39,8 @@ Web で Run を作り、表示された ID をローカル Agent に渡します
 - [Agent 用共通 Skill](skills/genzu-source-investigation/SKILL.md)
 
 ## 現行設計
+
+- [設計書一式の計画・Agent 実行・人の照合](docs/design/project-design-book-ja.md)
 
 - [非 AI ワークベンチの実装と運用](docs/design/implementation-non-ai-workbench-ja.md)
 - [設計資料とセル・段落・ページの根拠](docs/design/implementation-document-archive-ja.md)

@@ -1,6 +1,7 @@
 use genzu::{
     Error, NewRun, ReadRequest, Repository, SearchRequest,
     business_graph::GraphQuery,
+    generation::{CompleteUnit, StartGeneration},
     workflow::{Change, Submit},
 };
 use rmcp::{
@@ -107,6 +108,33 @@ struct FindGraph {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GenerateStart {
+    run_id: String,
+    #[serde(default)]
+    selection: StartGeneration,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GenerateUnit {
+    run_id: String,
+    unit_id: String,
+    offset: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GenerateSubmit {
+    run_id: String,
+    result: CompleteUnit,
+}
+
+fn value(v: impl serde::Serialize) -> genzu::Result<Value> {
+    serde_json::to_value(v).map_err(|_| Error::Unavailable)
+}
+
 fn outcome(result: genzu::Result<Value>) -> CallToolResult {
     match result {
         Ok(value) => CallToolResult::structured(value),
@@ -155,6 +183,124 @@ impl LocalAgent {
                 .await
                 .unwrap_or(Err(Error::Unavailable)),
         )
+    }
+
+    #[tool(
+        description = "Start the whole design-book plan for one fixed Run. By default covers every source set; an explicit set list can narrow the scope. This does not call a model."
+    )]
+    async fn genzu_start_generation(
+        &self,
+        Parameters(args): Parameters<GenerateStart>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run_query(args.run_id, move |repo, project, run| {
+                value(repo.start_generation(&project, &run.run_id, args.selection)?)
+            })
+            .await)
+    }
+
+    #[tool(
+        description = "Read progress, selected source sets, plan and uncovered work of this whole-book Run. No lease keys are returned."
+    )]
+    async fn genzu_get_generation(
+        &self,
+        Parameters(args): Parameters<RunKey>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run_query(args.run_id, move |repo, project, run| {
+                value(repo.generation(&project, &run.run_id)?)
+            })
+            .await)
+    }
+
+    #[tool(
+        description = "Lease the next unfinished unit for 20 minutes. Keep leaseId private and submit it with genzu_complete_generation_unit. The final book overview is leased after other units are completed or explicitly blocked."
+    )]
+    async fn genzu_claim_generation_unit(
+        &self,
+        Parameters(args): Parameters<RunKey>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run_query(args.run_id, move |repo, project, run| {
+                value(repo.claim_generation_unit(&project, &run.run_id)?)
+            })
+            .await)
+    }
+
+    #[tool(
+        description = "Read one completed unit's draft statements for cross-checking and whole-book synthesis, eight rows at a time using the returned nextOffset."
+    )]
+    async fn genzu_read_generation_unit(
+        &self,
+        Parameters(args): Parameters<GenerateUnit>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run_query(args.run_id, move |repo, project, run| {
+                value(repo.generation_unit_rows(
+                    &project,
+                    &run.run_id,
+                    &args.unit_id,
+                    args.offset.unwrap_or(0),
+                )?)
+            })
+            .await)
+    }
+
+    #[tool(
+        description = "Return evidence-backed structured statements for one leased unit, or explicitly report why it is blocked. Only matching, fixed-source evidence may be used. Does not confirm or publish design claims."
+    )]
+    async fn genzu_complete_generation_unit(
+        &self,
+        Parameters(args): Parameters<GenerateSubmit>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run_query(args.run_id, move |repo, project, run| {
+                value(repo.complete_generation_unit(&project, &run.run_id, args.result)?)
+            })
+            .await)
+    }
+
+    #[tool(
+        description = "Retry one explicitly blocked unit in the same Run without discarding completed units."
+    )]
+    async fn genzu_retry_generation_unit(
+        &self,
+        Parameters(args): Parameters<GenerateUnit>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run_query(args.run_id, move |repo, project, run| {
+                value(repo.retry_generation_unit(&project, &run.run_id, &args.unit_id)?)
+            })
+            .await)
+    }
+
+    #[tool(
+        description = "Merge terminal units into one Japanese design-book draft. Incomplete work prevents assembly; blocked units remain open. Returns a Web review link and never performs human approval."
+    )]
+    async fn genzu_assemble_generation(
+        &self,
+        Parameters(args): Parameters<RunKey>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run_query(args.run_id, move |repo, project, run| {
+                let workflow = repo.assemble_generation(&project, &run.run_id)?;
+                Ok(json!({"workflow":workflow,"reviewPath":format!("/?run={}#review",run.run_id)}))
+            })
+            .await)
+    }
+
+    #[tool(
+        description = "Read deterministic structure anchors, candidate links and gaps on this Run's fixed sources. Candidate is not a verified business conclusion; read exact evidence before making any observation."
+    )]
+    async fn genzu_read_structure(
+        &self,
+        Parameters(args): Parameters<RunKey>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run_query(args.run_id, move |repo, project, run| {
+                value(repo.structure(&project, &run.run_id)?)
+            })
+            .await)
     }
 
     #[tool(

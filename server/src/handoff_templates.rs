@@ -90,6 +90,15 @@ macro_rules! profile {
 }
 
 pub const PROFILES: &[TemplateProfile] = &[
+    profile!(
+        "book_overview",
+        "設計書の業務概要",
+        "業務概要",
+        fields![
+            purpose:"目的・対象範囲" true, actors:"担当と役割" true,
+            workflow:"業務の流れ" true, rules:"判断条件" true, exceptions:"例外時の対応" true
+        ]
+    ),
     TemplateProfile {
         profile_id: "screen_spec",
         label: "画面詳細設計",

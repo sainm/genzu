@@ -1,0 +1,1108 @@
+//! Durable orchestration for one project design-book request. It never runs a model.
+use crate::workflow::{State, Statement, Status, Submit, Workflow};
+use crate::{Error, FileMeta, Repository, Result, digest, slug};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+const FILES_PER_UNIT: usize = 24;
+const MAX_UNITS: usize = 160;
+const MAX_UNIT_ROWS: usize = 48;
+const MAX_ATTEMPTS: u32 = 8;
+const LEASE: u64 = 20 * 60;
+pub(crate) const MAX_BOOK_ROWS: usize = 750;
+pub(crate) const MAX_BOOK_QUOTES: usize = 2500;
+
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartGeneration {
+    #[serde(default)]
+    pub source_set_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompleteUnit {
+    pub unit_id: String,
+    pub lease_id: String,
+    /// Supply either evidence-backed statements or a reason why work is blocked, never both.
+    #[serde(default)]
+    pub statements: Vec<Statement>,
+    pub blocked_reason: Option<String>,
+    /// Persist these rows without finishing the unit; the same lease can submit the next page.
+    #[serde(default)]
+    pub partial: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitStatus {
+    Pending,
+    Leased,
+    Completed,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Planned,
+    InProgress,
+    ReadyToAssemble,
+    Assembled,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scope {
+    pub source_set_ids: Vec<String>,
+    pub indexed_count: usize,
+    pub excluded_count: Option<usize>,
+    pub unclassified_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerationUnit {
+    pub unit_id: String,
+    pub title: String,
+    pub profile_id: String,
+    /// '*' means all applicable sections of the profile, not one row per template field.
+    pub section_id: String,
+    pub status: UnitStatus,
+    pub source_ids: Vec<String>,
+    pub source_paths: Vec<String>,
+    pub attempts: u32,
+    pub statement_count: usize,
+    pub reason: Option<String>,
+    pub lease_until: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerationView {
+    pub run_id: String,
+    pub snapshot_id: String,
+    pub phase: Phase,
+    pub units: Vec<GenerationUnit>,
+    pub scope: Scope,
+    pub planned_profiles: Vec<String>,
+    pub workflow_revision: Option<u64>,
+    pub uncovered_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnitClaim {
+    pub unit: Option<GenerationUnit>,
+    pub lease_id: Option<String>,
+    pub generation: GenerationView,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnitRows {
+    pub unit: GenerationUnit,
+    pub rows: Vec<Statement>,
+    pub next_offset: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UnitRecord {
+    view: GenerationUnit,
+    rows: Vec<Statement>,
+    secret: Option<String>,
+    accepted_digest: Option<String>,
+    #[serde(default)]
+    partial_receipts: Vec<String>,
+}
+#[derive(Serialize, Deserialize)]
+struct Book {
+    run_id: String,
+    snapshot_id: String,
+    scope: Scope,
+    units: Vec<UnitRecord>,
+    start_revision: u64,
+    workflow_revision: Option<u64>,
+}
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Unavailable)?
+        .as_secs())
+}
+fn encode(v: &impl Serialize) -> Result<String> {
+    serde_json::to_string(v).map_err(|_| Error::Unavailable)
+}
+fn db_error(err: rusqlite::Error) -> Error {
+    match &err {
+        rusqlite::Error::SqliteFailure(c, _)
+            if matches!(
+                c.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            Error::Conflict
+        }
+        _ => Error::Unavailable,
+    }
+}
+
+impl Book {
+    fn ready(&self) -> bool {
+        self.units.iter().all(|u| match u.view.status {
+            UnitStatus::Completed => true,
+            UnitStatus::Blocked => u.view.profile_id != "book_overview",
+            UnitStatus::Pending | UnitStatus::Leased => false,
+        })
+    }
+
+    fn normalized_unit(u: &UnitRecord, t: u64) -> GenerationUnit {
+        let mut view = u.view.clone();
+        if view.status == UnitStatus::Leased && view.lease_until.is_some_and(|v| v <= t) {
+            view.lease_until = None;
+            if view.attempts >= MAX_ATTEMPTS {
+                view.status = UnitStatus::Blocked;
+                view.reason =
+                    Some("処理が繰り返し中断されました。担当者による確認が必要です。".into());
+            } else {
+                view.status = UnitStatus::Pending;
+                view.reason = Some("接続が中断しました。続行するとこの範囲を再処理します。".into());
+            }
+        }
+        view
+    }
+
+    fn view(&self, t: u64) -> GenerationView {
+        let units: Vec<_> = self
+            .units
+            .iter()
+            .map(|u| Self::normalized_unit(u, t))
+            .collect();
+        let phase = if self.workflow_revision.is_some() {
+            Phase::Assembled
+        } else if units.iter().all(|u| {
+            u.status == UnitStatus::Completed
+                || (u.status == UnitStatus::Blocked && u.profile_id != "book_overview")
+        }) {
+            Phase::ReadyToAssemble
+        } else if units.iter().any(|u| u.attempts != 0) {
+            Phase::InProgress
+        } else {
+            Phase::Planned
+        };
+        let planned_profiles = units
+            .iter()
+            .map(|u| u.profile_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let uncovered_count = units
+            .iter()
+            .filter(|u| u.status == UnitStatus::Blocked)
+            .count();
+        GenerationView {
+            run_id: self.run_id.clone(),
+            snapshot_id: self.snapshot_id.clone(),
+            phase,
+            units,
+            scope: self.scope.clone(),
+            planned_profiles,
+            workflow_revision: self.workflow_revision,
+            uncovered_count,
+        }
+    }
+
+    fn expire(&mut self, t: u64) {
+        for record in &mut self.units {
+            let view = Self::normalized_unit(record, t);
+            if view.status != record.view.status {
+                record.view = view;
+                record.secret = None;
+                record.accepted_digest = None;
+            }
+        }
+    }
+}
+
+struct Profile {
+    id: &'static str,
+    title: &'static str,
+    section: &'static str,
+}
+const PROFILES: &[Profile] = &[
+    Profile {
+        id: "screen_spec",
+        title: "画面・入力・イベント",
+        section: "*",
+    },
+    Profile {
+        id: "screen_transition",
+        title: "画面遷移",
+        section: "main",
+    },
+    Profile {
+        id: "api_spec",
+        title: "API・処理入口",
+        section: "main",
+    },
+    Profile {
+        id: "database",
+        title: "テーブル・列・制約",
+        section: "main",
+    },
+    Profile {
+        id: "er",
+        title: "データの関係",
+        section: "main",
+    },
+    Profile {
+        id: "batch",
+        title: "バッチ・ジョブ",
+        section: "main",
+    },
+    Profile {
+        id: "report",
+        title: "帳票",
+        section: "main",
+    },
+    Profile {
+        id: "interface",
+        title: "外部インターフェース",
+        section: "main",
+    },
+    Profile {
+        id: "business_rule",
+        title: "業務規則と例外",
+        section: "主処理",
+    },
+    Profile {
+        id: "implementation_map",
+        title: "実装・障害・運用境界",
+        section: "構成",
+    },
+];
+
+fn classify(file: &FileMeta, source: &str) -> Vec<&'static str> {
+    let path = file.relative_path.to_lowercase();
+    let ext = path.rsplit('.').next().unwrap_or("");
+    let upper = source.to_ascii_uppercase();
+    let mut out = Vec::new();
+    let test = path
+        .split('/')
+        .any(|v| matches!(v, "test" | "tests" | "fixtures"));
+    if !test {
+        let web_view = matches!(
+            ext,
+            "htm" | "html" | "jsp" | "jspx" | "vue" | "svelte" | "tsx"
+        ) && (path.contains("/templates/")
+            || path.starts_with("templates/")
+            || path.contains("/pages/")
+            || path.starts_with("pages/")
+            || matches!(ext, "jsp" | "jspx" | "vue" | "svelte" | "tsx")
+            || source.contains("th:")
+            || source.contains("<form"));
+        if web_view {
+            out.extend(["screen_spec", "screen_transition"]);
+        }
+        if matches!(
+            ext,
+            "java" | "kt" | "js" | "ts" | "tsx" | "py" | "go" | "rs"
+        ) && (source.contains("Mapping(")
+            || source.contains("@GetMapping")
+            || source.contains("@PostMapping")
+            || source.contains("router.get(")
+            || source.contains("app.get(")
+            || source.contains("@app.")
+            || source.contains("axum::") && source.contains(".route("))
+        {
+            out.push("api_spec");
+        }
+        if ext == "sql" && upper.contains("CREATE TABLE") {
+            out.push("database");
+            if upper.contains("REFERENCES") || upper.contains("FOREIGN KEY") {
+                out.push("er");
+            }
+        }
+        if source.contains("@Scheduled")
+            || source.contains("JobBuilder(")
+            || path.contains("/batch/") && !matches!(ext, "md" | "txt")
+        {
+            out.push("batch");
+        }
+        if matches!(ext, "jrxml" | "rpt") || source.contains("JasperFillManager") {
+            out.push("report");
+        }
+        if (path.contains("/external/") || path.contains("/integrations/"))
+            && matches!(
+                ext,
+                "java" | "kt" | "js" | "ts" | "py" | "go" | "rs" | "yaml" | "yml"
+            )
+        {
+            out.push("interface");
+        }
+    }
+    if matches!(
+        ext,
+        "md" | "txt" | "xls" | "xlsx" | "doc" | "docx" | "pdf" | "rtf"
+    ) && !test
+    {
+        out.push("business_rule");
+    }
+    if matches!(
+        ext,
+        "java"
+            | "kt"
+            | "go"
+            | "py"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "properties"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "toml"
+    ) && !test
+    {
+        out.push("implementation_map");
+    }
+    out
+}
+
+fn make_unit(index: usize, profile: &Profile, files: &[&FileMeta], title: String) -> UnitRecord {
+    UnitRecord {
+        view: GenerationUnit {
+            unit_id: format!("piece-{index:04}"),
+            title,
+            profile_id: profile.id.into(),
+            section_id: profile.section.into(),
+            status: UnitStatus::Pending,
+            source_ids: files.iter().map(|f| f.source_id.clone()).collect(),
+            source_paths: files
+                .iter()
+                .map(|f| format!("{}/{}", f.source_set_id, f.relative_path))
+                .collect(),
+            attempts: 0,
+            statement_count: 0,
+            reason: None,
+            lease_until: None,
+        },
+        rows: Vec::new(),
+        secret: None,
+        accepted_digest: None,
+        partial_receipts: Vec::new(),
+    }
+}
+
+impl Repository {
+    fn generation_db(&self, project: &str, id: &str, create: bool) -> Result<Connection> {
+        self.run(project, id)?;
+        let dir = self.project(project)?.join("generation");
+        let path = dir.join(format!("{id}.sqlite3"));
+        if !create && !path.is_file() {
+            return Err(Error::Missing);
+        }
+        if create {
+            fs::create_dir_all(&dir).map_err(|_| Error::Unavailable)?;
+        }
+        let conn = Connection::open(&path).map_err(db_error)?;
+        conn.busy_timeout(Duration::from_secs(3))
+            .map_err(db_error)?;
+        if create {
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS book_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload TEXT NOT NULL);").map_err(db_error)?;
+        }
+        Ok(conn)
+    }
+
+    fn read_book(&self, conn: &Connection, project: &str, id: &str) -> Result<Book> {
+        let json: String = conn
+            .query_row(
+                "SELECT payload FROM book_state WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or(Error::Missing)?;
+        let b: Book = serde_json::from_str(&json).map_err(|_| Error::Unavailable)?;
+        let run = self.run(project, id)?;
+        if b.run_id != id || b.snapshot_id != run.input.snapshot_id {
+            return Err(Error::Unavailable);
+        }
+        Ok(b)
+    }
+
+    fn write_book(conn: &Connection, book: &Book) -> Result<()> {
+        conn.execute(
+            "UPDATE book_state SET payload=?1 WHERE singleton=1",
+            [encode(book)?],
+        )
+        .map(|_| ())
+        .map_err(db_error)
+    }
+
+    pub fn generation(&self, project: &str, id: &str) -> Result<GenerationView> {
+        let conn = self.generation_db(project, id, false)?;
+        Ok(self.read_book(&conn, project, id)?.view(now()?))
+    }
+
+    pub fn start_generation(
+        &self,
+        project: &str,
+        id: &str,
+        input: StartGeneration,
+    ) -> Result<GenerationView> {
+        let base = self.workflow(project, id)?;
+        let snap = self.snapshot(project, &base.snapshot_id)?;
+        let available: BTreeSet<_> = snap
+            .files
+            .iter()
+            .map(|f| f.source_set_id.clone())
+            .chain(
+                snap.excluded
+                    .iter()
+                    .flatten()
+                    .map(|f| f.source_set_id.clone()),
+            )
+            .collect();
+        let requested: BTreeSet<_> = if input.source_set_ids.is_empty() {
+            available.clone()
+        } else {
+            input.source_set_ids.into_iter().collect()
+        };
+        if !requested.is_subset(&available) || requested.is_empty() {
+            return Err(Error::Invalid("固定版に存在するソース群を指定してください"));
+        }
+        if let Ok(current) = self.generation(project, id) {
+            return if current.scope.source_set_ids.iter().eq(requested.iter()) {
+                Ok(current)
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        if base.state != State::ScopeFrozen {
+            return Err(Error::Conflict);
+        }
+        let selected: Vec<_> = snap
+            .files
+            .iter()
+            .filter(|f| requested.contains(&f.source_set_id))
+            .collect();
+        if selected.is_empty() {
+            return Err(Error::Invalid("索引済みのソースがない範囲は開始できません"));
+        }
+        let mut groups: BTreeMap<_, Vec<&FileMeta>> = BTreeMap::new();
+        let mut unclassified = Vec::new();
+        for f in &selected {
+            let text = self.content(project, f)?;
+            let profiles = classify(f, &text);
+            if profiles.is_empty() {
+                unclassified.push(*f);
+            } else {
+                for profile in profiles {
+                    groups.entry(profile).or_default().push(*f);
+                }
+            }
+        }
+        // An unrecognized file is visible and gets its own triage unit, never dropped.
+        let unclassified_count = unclassified.len();
+        groups
+            .entry("triage")
+            .or_default()
+            .append(&mut unclassified);
+        let triage = Profile {
+            id: "implementation_map",
+            title: "未分類資料の適用確認",
+            section: "対象範囲",
+        };
+        let overview = Profile {
+            id: "book_overview",
+            title: "業務全体の読み物",
+            section: "main",
+        };
+        let mut units = Vec::new();
+        for profile in PROFILES {
+            if let Some(files) = groups.get(profile.id) {
+                for (i, part) in files.chunks(FILES_PER_UNIT).enumerate() {
+                    units.push(make_unit(
+                        units.len() + 1,
+                        profile,
+                        part,
+                        format!("{} · {}", profile.title, i + 1),
+                    ));
+                }
+            }
+        }
+        for (i, part) in groups["triage"].chunks(FILES_PER_UNIT).enumerate() {
+            units.push(make_unit(
+                units.len() + 1,
+                &triage,
+                part,
+                format!("{} · {}", triage.title, i + 1),
+            ));
+        }
+        units.push(make_unit(
+            units.len() + 1,
+            &overview,
+            &[],
+            overview.title.into(),
+        ));
+        if units.len() > MAX_UNITS {
+            return Err(Error::Invalid(
+                "作業範囲が上限を超えています。ソース群で範囲を指定してください",
+            ));
+        }
+        let next = Book {
+            run_id: id.into(),
+            snapshot_id: base.snapshot_id,
+            start_revision: base.revision,
+            workflow_revision: None,
+            scope: Scope {
+                source_set_ids: requested.into_iter().collect(),
+                indexed_count: selected.len(),
+                excluded_count: None,
+                unclassified_count,
+            },
+            units,
+        };
+        // Count the entire selected scope, including groups that have only exclusions.
+        let mut next = next;
+        next.scope.excluded_count = snap.excluded.as_ref().map(|rows| {
+            rows.iter()
+                .filter(|row| next.scope.source_set_ids.contains(&row.source_set_id))
+                .count()
+        });
+        let conn = self.generation_db(project, id, true)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO book_state(singleton,payload) VALUES(1,?1)",
+            [encode(&next)?],
+        )
+        .map_err(db_error)?;
+        let stored = self.read_book(&conn, project, id)?;
+        if stored.scope.source_set_ids != next.scope.source_set_ids {
+            return Err(Error::Conflict);
+        }
+        Ok(stored.view(now()?))
+    }
+
+    fn check_generation_active(&self, project: &str, book: &Book) -> Result<()> {
+        let state = self.workflow(project, &book.run_id)?;
+        if book.workflow_revision.is_some()
+            || state.state != State::ScopeFrozen
+            || state.revision != book.start_revision
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    pub fn claim_generation_unit(&self, project: &str, id: &str) -> Result<UnitClaim> {
+        let time = now()?;
+        let mut conn = self.generation_db(project, id, false)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let mut book = self.read_book(&tx, project, id)?;
+        if book.workflow_revision.is_some() {
+            return Ok(UnitClaim {
+                unit: None,
+                lease_id: None,
+                generation: book.view(time),
+            });
+        }
+        self.check_generation_active(project, &book)?;
+        book.expire(time);
+        let pending_ordinary = book.units.iter().any(|u| {
+            u.view.profile_id != "book_overview"
+                && matches!(u.view.status, UnitStatus::Pending | UnitStatus::Leased)
+        });
+        let mut unit = None;
+        let mut lease_id = None;
+        if let Some(u) = book.units.iter_mut().find(|u| {
+            u.view.status == UnitStatus::Pending
+                && (u.view.profile_id != "book_overview" || !pending_ordinary)
+        }) {
+            let secret = Uuid::new_v4().to_string();
+            u.view.attempts += 1;
+            u.view.status = UnitStatus::Leased;
+            u.view.reason = None;
+            u.view.lease_until = Some(time + LEASE);
+            u.secret = Some(secret.clone());
+            unit = Some(u.view.clone());
+            lease_id = Some(secret);
+        }
+        Self::write_book(&tx, &book)?;
+        tx.commit().map_err(db_error)?;
+        Ok(UnitClaim {
+            unit,
+            lease_id,
+            generation: book.view(time),
+        })
+    }
+
+    pub fn complete_generation_unit(
+        &self,
+        project: &str,
+        id: &str,
+        input: CompleteUnit,
+    ) -> Result<GenerationView> {
+        slug(&input.unit_id)?;
+        slug(&input.lease_id)?;
+        let time = now()?;
+        let signature = digest(encode(&input)?);
+        let mut conn = self.generation_db(project, id, false)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let mut book = self.read_book(&tx, project, id)?;
+        let index = book
+            .units
+            .iter()
+            .position(|u| u.view.unit_id == input.unit_id)
+            .ok_or(Error::Missing)?;
+        let unit = &book.units[index];
+        if unit.accepted_digest.as_deref() == Some(&signature)
+            || unit.partial_receipts.contains(&signature)
+        {
+            return Ok(book.view(time));
+        }
+        self.check_generation_active(project, &book)?;
+        if unit.view.status != UnitStatus::Leased
+            || unit.secret.as_deref() != Some(&input.lease_id)
+            || !unit.view.lease_until.is_some_and(|lease| lease > time)
+        {
+            return Err(Error::Conflict);
+        }
+        if let Some(reason) = &input.blocked_reason {
+            if reason.trim().is_empty()
+                || reason.len() > 1200
+                || reason.contains('\0')
+                || !input.statements.is_empty()
+                || input.partial
+            {
+                return Err(Error::Invalid("作業不可の理由と記述は併記できません"));
+            }
+        } else {
+            if input.statements.len() > MAX_UNIT_ROWS
+                || input.statements.is_empty() && (unit.rows.is_empty() || input.partial)
+            {
+                return Err(Error::Invalid(
+                    "作業単位の記述件数が範囲外です。作業不可なら理由を記録してください",
+                ));
+            }
+            if unit.view.profile_id == "book_overview"
+                && (input.partial
+                    || input.statements.len() != 1
+                    || input.statements[0].status != Status::Observed)
+            {
+                return Err(Error::Invalid("業務概要は根拠のある記述 1 件が必要です"));
+            }
+            let snap = self.snapshot(project, &book.snapshot_id)?;
+            let eligible: BTreeSet<_> = snap
+                .files
+                .iter()
+                .filter(|f| book.scope.source_set_ids.contains(&f.source_set_id))
+                .map(|f| f.source_id.as_str())
+                .collect();
+            for s in &input.statements {
+                if s.profile_id != unit.view.profile_id
+                    || unit.view.section_id != "*" && s.section_id != unit.view.section_id
+                {
+                    return Err(Error::Invalid("記述の文書種別・章が作業単位と一致しません"));
+                }
+                if s.source_refs
+                    .iter()
+                    .any(|r| !eligible.contains(r.source_id.as_str()))
+                {
+                    return Err(Error::Invalid("指定範囲外の根拠は整稿に使用できません"));
+                }
+                if s.profile_id == "screen_spec"
+                    && !matches!(
+                        s.section_id.as_str(),
+                        "image" | "io" | "items" | "events" | "db"
+                    )
+                {
+                    return Err(Error::Invalid(
+                        "画面設計の章が登録済みテンプレートにありません",
+                    ));
+                }
+                if unit.view.profile_id == "book_overview"
+                    || s.status == Status::Observed
+                        && matches!(
+                            s.profile_id.as_str(),
+                            "screen_spec"
+                                | "api_spec"
+                                | "database"
+                                | "er"
+                                | "screen_transition"
+                                | "batch"
+                                | "report"
+                                | "interface"
+                        )
+                {
+                    let fields = s
+                        .fields
+                        .as_ref()
+                        .ok_or(Error::Invalid("設計書の必須項目を入力してください"))?;
+                    if !crate::handoff::missing_template_fields(
+                        &s.profile_id,
+                        &s.section_id,
+                        fields,
+                    )
+                    .is_empty()
+                    {
+                        return Err(Error::Invalid("設計書の必須項目を入力してください"));
+                    }
+                    if s.profile_id == "book_overview"
+                        && ["purpose", "actors", "workflow", "rules", "exceptions"]
+                            .iter()
+                            .any(|field| {
+                                fields
+                                    .get(*field)
+                                    .is_none_or(|value| value.trim().is_empty())
+                            })
+                    {
+                        return Err(Error::Invalid(
+                            "業務概要には目的、担当、手順、判断と例外が必要です",
+                        ));
+                    }
+                }
+                if unit.view.profile_id != "book_overview"
+                    && s.status == Status::Observed
+                    && !s
+                        .source_refs
+                        .iter()
+                        .any(|r| unit.view.source_ids.contains(&r.source_id))
+                {
+                    return Err(Error::Invalid(
+                        "観測した記述には作業対象の原文を少なくとも一つ付けてください",
+                    ));
+                }
+            }
+        }
+        let mut combined = unit.rows.clone();
+        let mut ids: BTreeMap<_, _> = combined
+            .iter()
+            .map(|row| Ok((row.id.clone(), encode(row)?)))
+            .collect::<Result<_>>()?;
+        for row in input.statements {
+            let json = encode(&row)?;
+            if let Some(previous) = ids.get(&row.id) {
+                if previous != &json {
+                    return Err(Error::Invalid(
+                        "提出済みの記述 ID は別内容で上書きできません",
+                    ));
+                }
+            } else {
+                ids.insert(row.id.clone(), json);
+                combined.push(row);
+            }
+        }
+        if input.partial && combined.len() == unit.rows.len() {
+            return Err(Error::Invalid("続きの記述を少なくとも一件指定してください"));
+        }
+        if !combined.is_empty() {
+            self.validate_statements_with_limits(
+                project,
+                &book.snapshot_id,
+                &combined,
+                MAX_BOOK_ROWS,
+                MAX_BOOK_QUOTES,
+            )?;
+        }
+        {
+            let unit = &mut book.units[index];
+            unit.rows = combined;
+            unit.view.statement_count = unit.rows.len();
+            if input.partial {
+                unit.view.lease_until = Some(time + LEASE);
+                unit.partial_receipts.push(signature);
+            } else {
+                unit.view.status = if input.blocked_reason.is_some() {
+                    UnitStatus::Blocked
+                } else {
+                    UnitStatus::Completed
+                };
+                unit.view.reason = input.blocked_reason;
+                unit.view.lease_until = None;
+                unit.secret = None;
+                unit.accepted_digest = Some(signature);
+            }
+        }
+        if book
+            .units
+            .iter()
+            .map(|u| u.rows.len() + usize::from(u.view.status == UnitStatus::Blocked))
+            .sum::<usize>()
+            > MAX_BOOK_ROWS
+            || book
+                .units
+                .iter()
+                .flat_map(|u| &u.rows)
+                .map(|r| r.source_refs.len())
+                .sum::<usize>()
+                > MAX_BOOK_QUOTES
+        {
+            return Err(Error::Invalid(
+                "設計書セットの上限を超えます。範囲を分けるか記述をまとめてください",
+            ));
+        }
+        Self::write_book(&tx, &book)?;
+        tx.commit().map_err(db_error)?;
+        Ok(book.view(time))
+    }
+
+    pub fn retry_generation_unit(
+        &self,
+        project: &str,
+        id: &str,
+        unit_id: &str,
+    ) -> Result<GenerationView> {
+        slug(unit_id)?;
+        let time = now()?;
+        let mut conn = self.generation_db(project, id, false)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let mut book = self.read_book(&tx, project, id)?;
+        self.check_generation_active(project, &book)?;
+        book.expire(time);
+        let unit = book
+            .units
+            .iter_mut()
+            .find(|u| u.view.unit_id == unit_id)
+            .ok_or(Error::Missing)?;
+        if unit.view.status != UnitStatus::Blocked {
+            return Err(Error::Conflict);
+        }
+        unit.view.status = UnitStatus::Pending;
+        unit.view.lease_until = None;
+        unit.secret = None;
+        unit.accepted_digest = None;
+        // A manual retry grants another bounded set of attempts.
+        unit.view.attempts = 0;
+        Self::write_book(&tx, &book)?;
+        tx.commit().map_err(db_error)?;
+        Ok(book.view(time))
+    }
+
+    pub fn generation_unit_rows(
+        &self,
+        project: &str,
+        id: &str,
+        unit_id: &str,
+        offset: usize,
+    ) -> Result<UnitRows> {
+        slug(unit_id)?;
+        let conn = self.generation_db(project, id, false)?;
+        let book = self.read_book(&conn, project, id)?;
+        let u = book
+            .units
+            .iter()
+            .find(|u| u.view.unit_id == unit_id)
+            .ok_or(Error::Missing)?;
+        let rows: Vec<_> = u.rows.iter().skip(offset).take(8).cloned().collect();
+        let count = offset.saturating_add(rows.len());
+        Ok(UnitRows {
+            unit: Book::normalized_unit(u, now()?),
+            rows,
+            next_offset: (count < u.rows.len()).then_some(count),
+        })
+    }
+
+    pub(crate) fn check_book_revision_scope(
+        &self,
+        project: &str,
+        id: &str,
+        snapshot: &str,
+        rows: &[Statement],
+    ) -> Result<()> {
+        let plan = self.generation(project, id)?;
+        let snap = self.snapshot(project, snapshot)?;
+        let sources: BTreeSet<_> = snap
+            .files
+            .iter()
+            .filter(|f| plan.scope.source_set_ids.contains(&f.source_set_id))
+            .map(|f| f.source_id.as_str())
+            .collect();
+        if rows
+            .iter()
+            .flat_map(|row| &row.source_refs)
+            .any(|r| !sources.contains(r.source_id.as_str()))
+        {
+            return Err(Error::Invalid("指定範囲外の根拠は設計書に追加できません"));
+        }
+        for u in plan
+            .units
+            .iter()
+            .filter(|u| u.status == UnitStatus::Blocked)
+        {
+            let missing = format!("{}-missing", u.unit_id);
+            if !rows.iter().any(|r| {
+                r.id == missing && r.profile_id == "book_coverage" && r.status == Status::Unresolved
+            }) {
+                return Err(Error::Invalid(
+                    "未確認の作業範囲は改訂後も残課題として残してください",
+                ));
+            }
+        }
+        let over: Vec<_> = rows
+            .iter()
+            .filter(|r| r.profile_id == "book_overview")
+            .collect();
+        if over.len() != 1
+            || over[0].section_id != "main"
+            || over[0].status != Status::Observed
+            || !over[0].fields.as_ref().is_some_and(|fields| {
+                ["purpose", "actors", "workflow", "rules", "exceptions"]
+                    .iter()
+                    .all(|f| fields.get(*f).is_some_and(|value| !value.trim().is_empty()))
+            })
+        {
+            return Err(Error::Invalid(
+                "修訂でも根拠のある業務概要の必須項目を省略できません",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn assemble_generation(&self, project: &str, id: &str) -> Result<Workflow> {
+        let time = now()?;
+        let mut conn = self.generation_db(project, id, false)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let mut book = self.read_book(&tx, project, id)?;
+        if let Some(revision) = book.workflow_revision {
+            return self.workflow_at(project, id, revision);
+        }
+        book.expire(time);
+        if !book.ready() {
+            return Err(Error::Conflict);
+        }
+        let mut rows = Vec::new();
+        let mut exact = BTreeSet::new();
+        // The overview is researched last but read first by a person.
+        let ordered = book
+            .units
+            .iter()
+            .filter(|u| u.view.profile_id == "book_overview")
+            .chain(
+                book.units
+                    .iter()
+                    .filter(|u| u.view.profile_id != "book_overview"),
+            );
+        for u in ordered {
+            for (i, row) in u.rows.iter().enumerate() {
+                let mut row = row.clone();
+                row.id.clear();
+                if exact.insert(digest(encode(&row)?)) {
+                    row.id = format!("{}-{:02}", u.view.unit_id, i + 1);
+                    rows.push(row);
+                }
+            }
+            if u.view.status == UnitStatus::Blocked {
+                rows.push(Statement {
+                    id: format!("{}-missing", u.view.unit_id),
+                    profile_id: "book_coverage".into(),
+                    section_id: "main".into(),
+                    text: format!(
+                        "{}（{} 資料）を未調査として引き継ぐ",
+                        u.view.title,
+                        u.view.source_paths.len()
+                    ),
+                    status: Status::Unresolved,
+                    reason: u.view.reason.clone(),
+                    source_refs: Vec::new(),
+                    fields: None,
+                });
+            }
+        }
+        mark_possible_disagreement(&mut rows);
+        // The workflow key/content is stable. If the process dies after creating the
+        // immutable draft but before recording the book pointer, a retry links it.
+        let result = self.submit_generated(
+            project,
+            id,
+            Submit {
+                expected_revision: book.start_revision,
+                idempotency_key: format!("book-{}", &digest(id.as_bytes())[..32]),
+                statements: rows,
+            },
+        )?;
+        book.workflow_revision = Some(result.revision);
+        Self::write_book(&tx, &book)?;
+        tx.commit().map_err(db_error)?;
+        Ok(result)
+    }
+}
+
+fn mark_possible_disagreement(rows: &mut [Statement]) {
+    let mut claims: BTreeMap<Vec<String>, Vec<usize>> = BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        if row.status != Status::Observed {
+            continue;
+        }
+        let Some(fields) = &row.fields else {
+            continue;
+        };
+        let keys: &[&str] = match (row.profile_id.as_str(), row.section_id.as_str()) {
+            ("screen_spec", "items") => &["screenId", "itemId"],
+            ("screen_spec", "events") => &["screenId", "eventId"],
+            ("screen_spec", "db") => &["screenId", "operationId"],
+            ("api_spec", _) => &["method", "route"],
+            ("database", _) => &["tableName", "columnName"],
+            _ => continue,
+        };
+        let Some(values) = keys
+            .iter()
+            .map(|k| {
+                fields
+                    .get(*k)
+                    .map(|f| f.trim().to_ascii_lowercase())
+                    .filter(|v| !v.is_empty())
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let id = std::iter::once(row.profile_id.clone())
+            .chain(std::iter::once(row.section_id.clone()))
+            .chain(values)
+            .collect();
+        claims.entry(id).or_default().push(i);
+    }
+    for positions in claims.values() {
+        let different = positions.iter().any(|i| {
+            let a = &rows[positions[0]];
+            let b = &rows[*i];
+            a.fields != b.fields
+                || (a
+                    .source_refs
+                    .iter()
+                    .map(|r| &r.evidence_id)
+                    .collect::<BTreeSet<_>>()
+                    != b.source_refs
+                        .iter()
+                        .map(|r| &r.evidence_id)
+                        .collect::<BTreeSet<_>>()
+                    && a.text != b.text)
+        });
+        if different {
+            for i in positions {
+                rows[*i].status = Status::Candidate;
+                rows[*i].reason=Some("同じ識別子の記述が複数あり、値または根拠が異なります。原文で照合してください。".into());
+            }
+        }
+    }
+}

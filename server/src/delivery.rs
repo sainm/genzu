@@ -1,7 +1,11 @@
 use crate::{
     Error, Repository, Result,
-    handoff::{self, CitationRow, OutputKind, Package, ReviewRow, SourceRow, StatementRow},
-    workflow::{DecisionKind, Side, State, Status},
+    generation::UnitStatus,
+    handoff::{
+        self, CitationRow, GenerationSummary, OutputKind, Package, ReviewRow, SourceRow,
+        StatementRow,
+    },
+    workflow::{DecisionKind, Origin, Side, State, Status},
 };
 
 impl Repository {
@@ -27,9 +31,41 @@ impl Repository {
         {
             return Err(Error::Conflict);
         }
+        // Generated drafts and their manual revisions keep the same frozen
+        // project-generation scope, not the potentially larger snapshot.
+        let generation = if matches!(draft.origin, Origin::Generated) {
+            let g = self.generation(project, run_id)?;
+            if g.snapshot_id != view.snapshot_id || g.workflow_revision.is_none() {
+                return Err(Error::Conflict);
+            }
+            Some(GenerationSummary {
+                source_set_ids: g.scope.source_set_ids,
+                indexed_count: g.scope.indexed_count,
+                excluded_count: g.scope.excluded_count,
+                unclassified_count: g.scope.unclassified_count,
+                planned_profiles: g.planned_profiles,
+                completed_units: g
+                    .units
+                    .iter()
+                    .filter(|u| u.status == UnitStatus::Completed)
+                    .count(),
+                blocked_units: g.uncovered_count,
+            })
+        } else {
+            None
+        };
+        let in_scope = |source_set_id: &str| {
+            generation
+                .as_ref()
+                .is_none_or(|g| g.source_set_ids.iter().any(|id| id == source_set_id))
+        };
         let snapshot = self.snapshot(project, &view.snapshot_id)?;
         let mut sources = Vec::with_capacity(snapshot.files.len());
-        for f in snapshot.files {
+        for f in snapshot
+            .files
+            .into_iter()
+            .filter(|f| in_scope(&f.source_set_id))
+        {
             let origin = f.archive_origin;
             sources.push(SourceRow {
                 source_id: Some(f.source_id),
@@ -42,8 +78,16 @@ impl Repository {
                 original_sha256: origin.map(|x| x.original_sha256),
             });
         }
-        let excluded_count = snapshot.excluded.as_ref().map(Vec::len);
-        for x in snapshot.excluded.into_iter().flatten() {
+        let excluded_count = snapshot
+            .excluded
+            .as_ref()
+            .map(|rows| rows.iter().filter(|x| in_scope(&x.source_set_id)).count());
+        for x in snapshot
+            .excluded
+            .into_iter()
+            .flatten()
+            .filter(|x| in_scope(&x.source_set_id))
+        {
             sources.push(SourceRow {
                 source_id: None,
                 source_set_id: x.source_set_id,
@@ -70,6 +114,9 @@ impl Repository {
         for s in draft.statements {
             for r in &s.source_refs {
                 let e = self.verified_quote(project, &view.snapshot_id, r)?;
+                if !in_scope(&e.file.source_set_id) {
+                    return Err(Error::Invalid("指定範囲外の根拠は交付できません"));
+                }
                 let locator = if e.document_lines.is_empty() {
                     None
                 } else {
@@ -155,7 +202,9 @@ impl Repository {
                             end_line: proof.end_line,
                         },
                     )?;
-                    if evidence.evidence_id != proof.evidence_id {
+                    if evidence.evidence_id != proof.evidence_id
+                        || !in_scope(&evidence.file.source_set_id)
+                    {
                         return Err(Error::Invalid("Graph の根拠が固定版に一致しません"));
                     }
                 }
@@ -175,6 +224,7 @@ impl Repository {
             citations,
             reviews,
             reviewer,
+            generation,
             graph,
         })
     }

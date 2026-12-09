@@ -1,0 +1,329 @@
+use genzu::{
+    Error, Import, InputFile, NewRun, ReadRequest, Repository,
+    generation::{CompleteUnit, Phase, StartGeneration, UnitStatus},
+    handoff::OutputKind,
+    workflow::{
+        Change, Decision, DecisionKind, Origin, ReviewInput, Side, SourceRef, State, Statement,
+        Status, Submit,
+    },
+};
+use std::{collections::BTreeMap, fs, io::Cursor};
+use uuid::Uuid;
+
+#[test]
+fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
+    let root = std::env::temp_dir().join(format!("genzu-book-test-{}", Uuid::new_v4()));
+    let project = "book";
+    let mut repo = Repository::open(root.clone()).unwrap();
+    let input = |set: &str, name: &str, text: &str| InputFile {
+        source_set_id: set.into(),
+        relative_path: name.into(),
+        text: text.into(),
+        archive_origin: None,
+    };
+    let snap=repo.import(project,Import{files:vec![
+        input("subject","docs/rules.md","承認済みで指摘がない版だけ公開する"),
+        input("subject","web/templates/release.html","<form method=\"post\" th:action=\"@{/release}\"><button>公開</button></form>"),
+        input("subject","app/ReleaseController.java","@Controller\nclass ReleaseController { @PostMapping(\"/release\") public String publish() { return \"release\"; } }"),
+        input("subject","db/schema.sql","CREATE TABLE release (id BIGINT PRIMARY KEY, version BIGINT NOT NULL);"),
+        input("subject","notes/settings.ini","Which system serves this file is unknown."),
+        input("other","other.md","別の設計書"),
+    ],excluded:Some(vec![])}).unwrap();
+    let run = repo
+        .create_run(
+            project,
+            NewRun {
+                snapshot_id: snap.snapshot_id.clone(),
+                target: "公開審査".into(),
+                idempotency_key: "book-run".into(),
+            },
+        )
+        .unwrap();
+    let id = &run.run_id;
+    assert!(matches!(repo.generation(project, id), Err(Error::Missing)));
+    let plan = repo
+        .start_generation(
+            project,
+            id,
+            StartGeneration {
+                source_set_ids: vec!["subject".into()],
+            },
+        )
+        .unwrap();
+    assert!(matches!(plan.phase, Phase::Planned));
+    assert_eq!(plan.scope.indexed_count, 5);
+    assert_eq!(plan.scope.unclassified_count, 1);
+    assert!(plan.planned_profiles.iter().any(|p| p == "screen_spec"));
+    assert!(plan.planned_profiles.iter().any(|p| p == "database"));
+    assert!(matches!(
+        repo.start_generation(project, id, StartGeneration::default()),
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        repo.assemble_generation(project, id),
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        repo.claim(
+            project,
+            id,
+            Change {
+                expected_revision: 0,
+                idempotency_key: "legacy".into()
+            }
+        ),
+        Err(Error::Conflict)
+    ));
+
+    let quote = |r: &Repository, source_id: &str| {
+        let e = r
+            .evidence(
+                project,
+                &snap.snapshot_id,
+                ReadRequest {
+                    source_id: source_id.into(),
+                    start_line: 1,
+                    end_line: 1,
+                },
+            )
+            .unwrap();
+        SourceRef {
+            source_id: source_id.into(),
+            start_line: 1,
+            end_line: 1,
+            evidence_id: e.evidence_id,
+            side: Side::Implementation,
+        }
+    };
+    let overview_source = snap
+        .files
+        .iter()
+        .find(|f| f.relative_path == "docs/rules.md")
+        .unwrap();
+    let foreign = snap
+        .files
+        .iter()
+        .find(|f| f.source_set_id == "other")
+        .unwrap();
+    let mut first = true;
+    let mut retried = false;
+    while let Some(unit) = {
+        let claim = repo.claim_generation_unit(project, id).unwrap();
+        claim.unit.map(|u| (u, claim.lease_id.unwrap()))
+    } {
+        let (u, lease) = unit;
+        let visible = serde_json::to_string(&repo.generation(project, id).unwrap()).unwrap();
+        assert!(!visible.contains(&lease));
+        if u.profile_id == "screen_transition" {
+            let closed = CompleteUnit {
+                partial: false,
+                unit_id: u.unit_id.clone(),
+                lease_id: lease,
+                statements: vec![],
+                blocked_reason: Some("画面遷移の戻り先が動的で確認できない".into()),
+            };
+            let view = repo
+                .complete_generation_unit(project, id, closed.clone())
+                .unwrap();
+            assert!(
+                view.units
+                    .iter()
+                    .any(|v| v.unit_id == u.unit_id && v.status == UnitStatus::Blocked)
+            );
+            assert!(repo.complete_generation_unit(project, id, closed).is_ok());
+            if !retried {
+                let view = repo.retry_generation_unit(project, id, &u.unit_id).unwrap();
+                assert!(
+                    view.units
+                        .iter()
+                        .any(|v| v.unit_id == u.unit_id && v.status == UnitStatus::Pending)
+                );
+                retried = true;
+            }
+            continue;
+        }
+        let (section, values): (&str, &[(&str, &str)]) = match u.profile_id.as_str() {
+            "screen_spec" => (
+                "events",
+                &[
+                    ("screenId", "release-screen"),
+                    ("eventId", "publish"),
+                    ("trigger", "公開"),
+                ],
+            ),
+            "api_spec" => ("main", &[("method", "POST"), ("route", "/release")]),
+            "database" => (
+                "main",
+                &[
+                    ("tableName", "release"),
+                    ("columnName", "version"),
+                    ("dataType", "BIGINT"),
+                ],
+            ),
+            "book_overview" => (
+                "main",
+                &[
+                    ("purpose", "承認済みの版を公開する"),
+                    ("actors", "設計担当と確認者"),
+                    ("workflow", "設計担当が起案し、確認者の承認後に公開する"),
+                    ("rules", "未解決の指摘があると公開不可"),
+                    ("exceptions", "配付先は未確認"),
+                ],
+            ),
+            _ => (&u.section_id, &[]),
+        };
+        // Losing the MCP process after claiming does not lose the plan or lease.
+        if first {
+            repo = Repository::open(root.clone()).unwrap();
+        }
+        let source = u
+            .source_ids
+            .first()
+            .map(String::as_str)
+            .unwrap_or(&overview_source.source_id);
+        let mut outcome = CompleteUnit {
+            partial: false,
+            unit_id: u.unit_id.clone(),
+            lease_id: lease,
+            blocked_reason: None,
+            statements: vec![Statement {
+                id: "line".into(),
+                profile_id: u.profile_id.clone(),
+                section_id: section.into(),
+                text: u.title.clone(),
+                status: Status::Observed,
+                reason: None,
+                source_refs: vec![quote(&repo, source)],
+                fields: (!values.is_empty()).then(|| {
+                    values
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect::<BTreeMap<_, _>>()
+                }),
+            }],
+        };
+        if first {
+            let real = outcome.statements[0].source_refs.clone();
+            outcome.statements[0].source_refs = vec![quote(&repo, &foreign.source_id)];
+            assert!(matches!(
+                repo.complete_generation_unit(project, id, outcome.clone()),
+                Err(Error::Invalid(_))
+            ));
+            outcome.statements[0].source_refs = real;
+            first = false;
+        }
+        if u.profile_id == "screen_spec" {
+            let mut page = outcome.clone();
+            page.partial = true;
+            let next = repo
+                .complete_generation_unit(project, id, page.clone())
+                .unwrap();
+            assert!(next.units.iter().any(|x| x.unit_id == u.unit_id
+                && x.status == UnitStatus::Leased
+                && x.statement_count == 1));
+            assert!(repo.complete_generation_unit(project, id, page).is_ok());
+            outcome.statements.clear();
+        }
+        assert!(
+            repo.complete_generation_unit(project, id, outcome.clone())
+                .is_ok()
+        );
+        assert!(repo.complete_generation_unit(project, id, outcome).is_ok());
+        assert_eq!(
+            repo.generation_unit_rows(project, id, &u.unit_id, 0)
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+    }
+    assert!(retried);
+    let draft = repo.assemble_generation(project, id).unwrap();
+    assert_eq!(draft.state, State::ReviewReady);
+    assert_eq!(
+        repo.assemble_generation(project, id).unwrap().revision,
+        draft.revision
+    );
+    let statements = draft.draft.as_ref().unwrap();
+    assert_eq!(statements.origin, Origin::Generated);
+    assert_eq!(statements.statements[0].profile_id, "book_overview");
+    assert!(
+        statements
+            .statements
+            .iter()
+            .any(|s| s.profile_id == "book_coverage" && s.status == Status::Unresolved)
+    );
+    let mut decisions: Vec<_> = statements
+        .statements
+        .iter()
+        .map(|s| Decision {
+            statement_id: s.id.clone(),
+            decision: DecisionKind::Confirmed,
+            reason: None,
+            next_owner: None,
+            next_action: None,
+        })
+        .collect();
+    let review = |ds: Vec<Decision>| ReviewInput {
+        expected_revision: draft.revision,
+        idempotency_key: "check-book".into(),
+        reviewer: "品質担当".into(),
+        decisions: ds,
+    };
+    assert!(matches!(
+        repo.review(project, id, review(decisions.clone())),
+        Err(Error::Invalid(_))
+    ));
+    for row in &mut decisions {
+        if statements
+            .statements
+            .iter()
+            .any(|s| s.id == row.statement_id && s.status == Status::Unresolved)
+        {
+            row.decision = DecisionKind::Deferred;
+            row.reason = Some("配備設定未提供".into());
+            row.next_owner = Some("設計担当".into());
+            row.next_action = Some("リダイレクト設定を確認する".into());
+        }
+    }
+    let reviewed = repo.review(project, id, review(decisions)).unwrap();
+    let zip = repo
+        .delivery(project, id, reviewed.revision, OutputKind::Handoff, None)
+        .unwrap();
+    let workbook = zip::ZipArchive::new(Cursor::new(zip)).unwrap();
+    assert!(workbook.file_names().any(|name| name == "design-book.md"));
+    let reopened = repo
+        .end_or_reopen(
+            project,
+            id,
+            Change {
+                expected_revision: reviewed.revision,
+                idempotency_key: "reopen-book".into(),
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(reopened.state, State::ScopeFrozen);
+    let mut rows = reopened.draft.unwrap().statements;
+    rows[0].text = "業務概要を人が改訂".into();
+    let corrected = repo
+        .submit(
+            project,
+            id,
+            Submit {
+                expected_revision: reopened.revision,
+                idempotency_key: "revise-book".into(),
+                statements: rows,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(corrected.draft.unwrap().origin, Origin::Generated);
+    assert_eq!(
+        repo.workflow_at(project, id, reviewed.revision)
+            .unwrap()
+            .state,
+        State::Reviewed
+    );
+    fs::remove_dir_all(root).unwrap();
+}

@@ -16,6 +16,7 @@ use genzu::{
 use genzu::{
     archive::MAX_ARCHIVE_BYTES,
     business_graph::{Graph, GraphQuery, GraphResult, SaveGraph},
+    generation::{GenerationView, StartGeneration},
     handoff::OutputKind,
     workflow::{Change, ReviewInput, Submit, Workflow},
 };
@@ -142,6 +143,31 @@ async fn create_run(
 }
 async fn run(State(a): State<App>, Path((p, id)): Path<(String, String)>) -> Api<Run> {
     work(move || a.repo.run(&p, &id)).await
+}
+async fn generation(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+) -> Api<GenerationView> {
+    work(move || a.repo.generation(&p, &id)).await
+}
+async fn start_generation(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(input): Json<StartGeneration>,
+) -> Api<GenerationView> {
+    work(move || a.repo.start_generation(&p, &id, input)).await
+}
+async fn assemble_generation(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+) -> Api<Workflow> {
+    work(move || a.repo.assemble_generation(&p, &id)).await
+}
+async fn retry_generation(
+    State(a): State<App>,
+    Path((p, id, unit)): Path<(String, String, String)>,
+) -> Api<GenerationView> {
+    work(move || a.repo.retry_generation_unit(&p, &id, &unit)).await
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -416,6 +442,18 @@ async fn main() -> io::Result<()> {
         .route(
             "/api/v1/projects/{project}/runs/{id}/workflow",
             get(workflow),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/generation",
+            get(generation).post(start_generation),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/generation/assemble",
+            post(assemble_generation),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/generation/units/{unit}/retry",
+            post(retry_generation),
         )
         .route("/api/v1/projects/{project}/runs/{id}/draft", post(draft))
         .route("/api/v1/projects/{project}/runs/{id}/review", post(review))
