@@ -31,6 +31,23 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Import {
     pub files: Vec<InputFile>,
+    #[serde(default)]
+    pub excluded: Option<Vec<ExcludedFile>>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExcludedFile {
+    pub source_set_id: String,
+    pub relative_path: String,
+    pub reason: ExclusionReason,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub enum ExclusionReason {
+    Unsupported,
+    NonUtf8OrUnreadable,
+    TooLarge,
+    Binary,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -55,6 +72,21 @@ pub struct Snapshot {
     pub snapshot_id: String,
     pub project_id: String,
     pub files: Vec<FileMeta>,
+    // Absent for pre-receipt imports, not evidence that every selection was indexed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<Vec<ExcludedFile>>,
+}
+impl Snapshot {
+    fn manifest_hash(&self) -> Result<String> {
+        let canonical = match &self.excluded {
+            None => serde_json::to_vec(&("genzu.snapshot.v1", &self.project_id, &self.files)),
+            Some(excluded) => {
+                serde_json::to_vec(&("genzu.snapshot.v2", &self.project_id, &self.files, excluded))
+            }
+        }
+        .map_err(|_| Error::Unavailable)?;
+        Ok(digest(canonical))
+    }
 }
 
 #[derive(Deserialize)]
@@ -94,6 +126,8 @@ pub struct Search {
     pub snapshot_id: String,
     pub status: &'static str,
     pub hits: Vec<Hit>,
+    pub indexed_count: usize,
+    pub excluded_count: Option<usize>,
     pub truncated: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,13 +196,31 @@ impl Repository {
             (&a.source_set_id, &a.relative_path).cmp(&(&b.source_set_id, &b.relative_path))
         });
         let files: Vec<_> = inventory.iter().map(|(f, _)| f.clone()).collect();
-        let canonical = serde_json::to_vec(&("genzu.snapshot.v1", project, &files))
-            .map_err(|_| Error::Unavailable)?;
-        let snapshot = Snapshot {
-            snapshot_id: digest(canonical),
+        let excluded = if let Some(mut excluded) = input.excluded {
+            if excluded.len() > 2500 {
+                return Err(Error::Invalid("除外ファイル数が上限を超えています"));
+            }
+            let mut exclusion_keys = BTreeSet::new();
+            for entry in &excluded {
+                slug(&entry.source_set_id)?;
+                relative(&entry.relative_path)?;
+                let key = (entry.source_set_id.clone(), entry.relative_path.clone());
+                if keys.contains(&key) || !exclusion_keys.insert(key) {
+                    return Err(Error::Invalid("取込ファイルと除外記録が重複しています"));
+                }
+            }
+            excluded.sort_unstable();
+            Some(excluded)
+        } else {
+            None
+        };
+        let mut snapshot = Snapshot {
+            snapshot_id: String::new(),
             project_id: project.to_owned(),
             files,
+            excluded,
         };
+        snapshot.snapshot_id = snapshot.manifest_hash()?;
         // A snapshot is visible only after every content blob has been committed.
         for (meta, source) in inventory {
             write_once(
@@ -186,9 +238,7 @@ impl Repository {
     pub fn snapshot(&self, project: &str, id: &str) -> Result<Snapshot> {
         hash_id(id)?;
         let snap: Snapshot = read_json(&self.project(project)?.join("snapshots").join(id))?;
-        let manifest = serde_json::to_vec(&("genzu.snapshot.v1", project, &snap.files))
-            .map_err(|_| Error::Unavailable)?;
-        if snap.project_id != project || snap.snapshot_id != id || digest(manifest) != id {
+        if snap.project_id != project || snap.snapshot_id != id || snap.manifest_hash()? != id {
             return Err(Error::Unavailable);
         }
         Ok(snap)
@@ -272,7 +322,10 @@ impl Repository {
         }
         let mut hits = Vec::new();
         let mut truncated = false;
-        'files: for file in self.snapshot(project, id)?.files {
+        let snap = self.snapshot(project, id)?;
+        let indexed_count = snap.files.len();
+        let excluded_count = snap.excluded.as_ref().map(Vec::len);
+        'files: for file in snap.files {
             let body = self.content(project, &file)?;
             for (i, line) in body.lines().enumerate() {
                 if line.contains(query) {
@@ -297,6 +350,8 @@ impl Repository {
                 "matched"
             },
             hits,
+            indexed_count,
+            excluded_count,
             truncated,
         })
     }

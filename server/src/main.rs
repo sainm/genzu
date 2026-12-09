@@ -1,3 +1,5 @@
+mod mcp;
+
 use axum::{
     Json, Router,
     body::Body,
@@ -156,6 +158,16 @@ async fn asset(State(a): State<App>, Path(n): Path<String>) -> Response {
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
+    match env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => {}
+        [mode] if mode == "mcp" => return mcp::serve().await,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: genzu [mcp]",
+            ));
+        }
+    }
     let port = env::var("GENZU_PORT")
         .ok()
         .map_or(Ok(4318), |s| s.parse::<u16>())

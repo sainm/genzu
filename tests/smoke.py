@@ -68,6 +68,14 @@ def main():
             snap = call(url, path, {"files":[f,g]})
             assert len(snap["files"]) == 2 and snap["files"][0]["sourceId"] != snap["files"][1]["sourceId"]
             assert call(url, path, {"files":[g,f]}) == snap, "manifest must be order independent"
+            rejected = {"sourceSetId": "business", "relativePath": "old.xls", "reason": "unsupported"}
+            v2 = call(url, path, {"files":[f,g], "excluded":[rejected]})
+            assert call(url, path, {"files":[g,f], "excluded":[rejected]}) == v2
+            assert v2["snapshotId"] != snap["snapshotId"]
+            assert call(url, path + "/" + v2["snapshotId"])["excluded"] == [rejected]
+            assert call(url, path + "/" + v2["snapshotId"] + "/search", {"query":"only in workbook"})["excludedCount"] == 1
+            assert "excluded" not in call(url, path + "/" + snap["snapshotId"])
+            call(url, path, {"files":[f,g], "excluded":[{**rejected,"relativePath":f["relativePath"]}]}, status=422)
             sid = snap["snapshotId"]
             evidence_path = path + "/" + sid + "/read"
             req = {"sourceId":snap["files"][0]["sourceId"],"startLine":2,"endLine":2}

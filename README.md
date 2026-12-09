@@ -2,7 +2,7 @@
 
 日本の複雑な既存システムから、**一度復元して、人に引き継げる日本語の設計書**を AI で作るプロジェクトです。論点の根拠を仕様やソースの固定版に戻せるようにし、交付後は受領チームが Excel を手動で維持できます。
 
-> Rust と React/TypeScript によるローカル開発版が起動できます。現在の実装は取込・固定版・根拠・調査範囲までです。
+> Rust と React/TypeScript によるローカル開発版が起動できます。取込・固定版・根拠・調査範囲と、ローカル Agent の読取専用 MCP が動作します。
 
 ## ローカル開発版を起動
 
@@ -16,13 +16,20 @@ cargo run --locked --manifest-path server/Cargo.toml
 
 ブラウザーで `http://127.0.0.1:4318` を開きます。Git のないフォルダー、または ZIP を展開したフォルダーを追加し、固定版として保存します。「原文を開く」で根拠 ID と SHA-256 を確認できます。別の固定版を保存しても、既存版の引用は残ります。
 
-現在は UTF-8 のテキスト資料が対象です。ZIP の直接展開、バイナリ Office/PDF、構造解析、実 Graph、AI、MCP、正式な Excel 交付は未実装です。取込上限は 2,500 ファイル・合計 16 MiB・1 ファイル 1 MiB。この段階は大規模案件の性能を保証しません。保存先は既定で `.genzu/`、上書きする場合は `GENZU_DATA_DIR` を設定します。ローカル単一利用者用なのでネットワークに公開しないでください。
+現在は UTF-8 のテキスト資料が対象です。ZIP の直接展開、バイナリ Office/PDF、構造解析、実 Graph、内蔵 AI、Agent 草案の書戻し、正式な Excel 交付は未実装です。取込上限は 2,500 ファイル・合計 16 MiB・1 ファイル 1 MiB。この段階は大規模案件の性能を保証しません。保存先は既定で `.genzu/`、上書きする場合は `GENZU_DATA_DIR` を設定します。ローカル単一利用者用なのでネットワークに公開しないでください。
 
 ```sh
 cargo test --locked --manifest-path server/Cargo.toml
 cargo build --locked --manifest-path server/Cargo.toml
 python3 tests/smoke.py
 ```
+
+## ローカル Agent と同じ Run を参照
+
+Web で Run を作り、表示された ID をローカル Agent に渡します。MCP は `genzu mcp` で起動し、Web と同じ既存の `GENZU_DATA_DIR` を絶対パスで指定します。検索範囲と除外資料は区別され、Agent の引用は Web と同じ Evidence ID になります。
+
+- [VS Code の設定・実装ノート](docs/design/implementation-stdio-mcp-v0.3-ja.md)
+- [Agent 用共通 Skill](skills/genzu-source-investigation/SKILL.md)
 
 ## 現行設計
 

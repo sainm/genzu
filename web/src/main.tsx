@@ -3,10 +3,12 @@ import { createRoot } from 'react-dom/client';
 import './style.css';
 
 type Source = { sourceId: string; sourceSetId: string; relativePath: string; bytes: number; lines: number; contentHash: string };
-type Snapshot = { snapshotId: string; files: Source[] };
+type Snapshot = { snapshotId: string; files: Source[]; excluded?: Excluded[] };
+type Excluded = { sourceSetId: string; relativePath: string; reason: keyof typeof exclusionLabels };
+const exclusionLabels = { unsupported: '対象外', non_utf8_or_unreadable: 'UTF-8 ではない、または読取不可', too_large: '1 MiB 超', binary: 'バイナリ' };
 type Input = { sourceSetId: string; relativePath: string; text: string };
 type Hit = { file: Source; line: number; excerpt: string };
-type Search = { snapshotId: string; status: 'matched' | 'no_match'; hits: Hit[]; truncated: boolean };
+type Search = { snapshotId: string; status: 'matched' | 'no_match'; hits: Hit[]; truncated: boolean; indexedCount: number; excludedCount: number | null };
 type Evidence = { evidenceId: string; snapshotId: string; file: Source; startLine: number; endLine: number; excerptHash: string; excerpt: string };
 type Run = { runId: string; state: 'scope_frozen'; input: { snapshotId: string; target: string } };
 
@@ -27,12 +29,13 @@ async function api<T>(path: string, body?: object): Promise<T> {
 }
 const short = (id: string) => id.slice(0, 12);
 const folderAttributes = { webkitdirectory: '', directory: '' };
-const fileKey = (f: Input) => `${f.sourceSetId}\0${f.relativePath}`;
+const fileKey = (f: Pick<Input, 'sourceSetId' | 'relativePath'>) => `${f.sourceSetId}\0${f.relativePath}`;
 
 function App() {
   const [queued, setQueued] = useState<Input[]>([]);
   const [sourceSet, setSourceSet] = useState('source-01');
-  const [skipped, setSkipped] = useState<string[]>([]);
+  const [skipped, setSkipped] = useState<Excluded[]>([]);
+  const [lookupId, setLookupId] = useState(() => new URLSearchParams(location.search).get('run') ?? '');
   const [roots, setRoots] = useState<string[]>([]);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [selection, setSelection] = useState<Source | null>(null);
@@ -67,27 +70,33 @@ function App() {
   async function collect(files: File[]) {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(sourceSet)) throw Error('ソース群 ID は英数字、_、- の 1～64 文字です。');
     if (files.length > 20_000) throw Error('選んだフォルダーが大きすぎます。対象を絞ってください。');
-    const keys = new Set(queued.map(fileKey)), next: Input[] = [], rejected: string[] = [];
+    const keys = new Set(queued.map(fileKey)), next: Input[] = [];
+    const rejected = new Map(skipped.map(x => [fileKey(x), x]));
     let bytes = queued.reduce((n,x) => n + new TextEncoder().encode(x.text).length, 0);
     for (const file of files) {
       const relativePath = file.webkitRelativePath || file.name;
-      if (!extensions.test(relativePath) || ignored.test(relativePath)) { rejected.push(relativePath + '（対象外）'); continue; }
-      if (file.size > MAX_FILE) { rejected.push(relativePath + '（1 MiB 超）'); continue; }
-      const k = fileKey({ sourceSetId: sourceSet, relativePath, text: '' });
-      if (keys.has(k)) { rejected.push(relativePath + '（重複）'); continue; }
+      // Never inventory repository internals or dependency/build directories.
+      if (ignored.test(relativePath)) continue;
+      const entry = { sourceSetId: sourceSet, relativePath };
+      const k = fileKey(entry);
+      if (keys.has(k)) continue;
+      const reject = (reason: Excluded['reason']) => rejected.set(k, {...entry, reason});
+      if (!extensions.test(relativePath)) { reject('unsupported'); continue; }
+      if (file.size > MAX_FILE) { reject('too_large'); continue; }
       let text: string;
       try { text = decoder.decode(await file.arrayBuffer()); }
-      catch { rejected.push(relativePath + '（UTF-8 ではない、または読取不可）'); continue; }
-      if (text.includes('\0')) { rejected.push(relativePath + '（バイナリ）'); continue; }
+      catch { reject('non_utf8_or_unreadable'); continue; }
+      if (text.includes('\0')) { reject('binary'); continue; }
       if (queued.length + next.length >= MAX_FILES || bytes + file.size > MAX_TOTAL)
         throw Error('取込上限（2,500 ファイル、合計 16 MiB）を超えます。この選択は追加していません。');
-      bytes += file.size; keys.add(k); next.push({ sourceSetId: sourceSet, relativePath, text });
+      bytes += file.size; keys.add(k); rejected.delete(k); next.push({ ...entry, text });
     }
-    setQueued([...queued, ...next]); setSkipped(rejected);
-    setMessage(`${next.length} 件を準備、${rejected.length} 件を除外しました。`);
+    if (rejected.size > 2500) throw Error('除外ファイル数の上限（2,500 件）を超えます。この選択は追加していません。');
+    setQueued([...queued, ...next]); setSkipped([...rejected.values()]);
+    setMessage(`${next.length} 件追加 · 除外は全選択で ${rejected.size} 件`);
   }
   async function importNow() {
-    const s = await api<Snapshot>('/snapshots', { files: queued });
+    const s = await api<Snapshot>('/snapshots', { files: queued, excluded: skipped });
     showSnapshot(s); setQueued([]); setSkipped([]);
     setRoots(previous => [...new Set([...previous, s.snapshotId])]);
     setMessage('固定版を保存しました。');
@@ -110,16 +119,28 @@ function App() {
     e.preventDefault();
     if (!snap) return;
     await handling(async () => {
-      setRun(await api<Run>('/runs', { snapshotId: snap.snapshotId, target, idempotencyKey: crypto.randomUUID() }));
-      setMessage('調査対象を固定しました。AI 実行はまだ接続していません。');
+      const next = await api<Run>('/runs', { snapshotId: snap.snapshotId, target, idempotencyKey: crypto.randomUUID() });
+      setRun(next); setLookupId(next.runId);
+      setMessage('調査範囲を固定しました。Run ID をローカル Agent に渡せます。');
     });
   }
+
+  async function openRun(id: string) {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw Error('Run ID を確認してください。');
+    const found = await api<Run>(`/runs/${id}`);
+    const saved = await api<Snapshot>(`/snapshots/${found.input.snapshotId}`);
+    showSnapshot(saved); setRun(found); setLookupId(id);
+  }
+  useEffect(() => {
+    const id = new URLSearchParams(location.search).get('run');
+    if (id) void handling(() => openRun(id));
+  }, []);
 
   return <div className="shell">
     <aside className="rail">
       <div className="logo"><span>源</span><div><strong>Genzu</strong><small>復元・引継ぎ</small></div></div>
       <nav aria-label="ワークフロー"><a href="#intake">01　ソース取込</a><a href="#evidence">02　原文と根拠</a><a href="#run">03　調査範囲</a></nav>
-      <footer>ローカル開発版<br/>AI・MCP・Graph は未接続</footer>
+      <footer>ローカル開発版<br/>MCP 原文調査 · ローカル</footer>
     </aside>
     <main>
       <header className="hero"><div className="eyebrow">GENZU / SOURCE WORKSPACE</div><h1>復元の根拠を固定する</h1><p>Git なしのソースから、異なる版を混ぜずに資料と引用を準備します。</p></header>
@@ -139,8 +160,8 @@ function App() {
               if(files.length) void handling(() => collect(files));
             }}/></label>
           </div>
-          <div className="actions"><span>{queued.length} 件を準備中</span><button disabled={busy || !queued.length} onClick={() => void handling(importNow)}>固定版として保存</button><button className="secondary" disabled={busy || !queued.length} onClick={() => {setQueued([]); setSkipped([]);}}>選択をクリア</button></div>
-          {skipped.length > 0 && <details><summary>直近の選択で除外した {skipped.length} 件</summary><ul>{skipped.slice(0, 30).map((x, i) => <li key={i}>{x}</li>)}</ul>{skipped.length > 30 && <p>他 {skipped.length - 30} 件</p>}</details>}
+          <div className="actions"><span>{queued.length} 件を準備中</span><button disabled={busy || !queued.length} onClick={() => void handling(importNow)}>固定版として保存</button><button className="secondary" disabled={busy || (!queued.length && !skipped.length)} onClick={() => {setQueued([]); setSkipped([]);}}>選択をクリア</button></div>
+          {skipped.length > 0 && <Exclusions list={skipped} />}
         </section>
         <section className="panel">
           <div className="tag">SNAPSHOT</div><h2>固定済みの資料</h2>
@@ -148,7 +169,7 @@ function App() {
             const id = e.target.value;
             if(id) void handling(async () => showSnapshot(await api<Snapshot>(`/snapshots/${id}`)));
           }}><option value="" disabled>固定版を選択</option>{roots.map(x => <option key={x} value={x}>{short(x)}</option>)}</select></label>
-          {snap && <><p>{snap.files.length} ファイル · Snapshot <code>{short(snap.snapshotId)}</code></p><label>原文ファイル<select disabled={busy} value={selection?.sourceId ?? ''} onChange={e => {
+          {snap && <><p>{snap.files.length} 件を索引済み · Snapshot <code>{short(snap.snapshotId)}</code></p>{snap.excluded ? <Exclusions list={snap.excluded}/> : <p>取込記録なし：除外の有無は未確認</p>}<label>原文ファイル<select disabled={busy} value={selection?.sourceId ?? ''} onChange={e => {
             const f = snap.files.find(x => x.sourceId === e.target.value); if (f) selectFile(f);
           }}><option value="" disabled>ファイルを選択</option>{snap.files.map(f => <option key={f.sourceId} value={f.sourceId}>{f.sourceSetId} / {f.relativePath}</option>)}</select></label></>}
         </section>
@@ -160,7 +181,7 @@ function App() {
           <form onSubmit={search} className="filter">
             <label>検索語<input value={query} onChange={e => setQuery(e.target.value)} required placeholder="例：受注"/></label><button disabled={busy}>検索</button>
           </form>
-          {result && <div><p className="muted">{result.status === 'no_match' ? '正常終了 · 該当 0 件' : `${result.hits.length} 件`}{result.truncated && ' · 上限で打ち切り'}</p>
+          {result && <div><p className="muted">{result.status === 'no_match' ? '索引済みの資料内で該当 0 件' : `${result.hits.length} 件`}{result.truncated && ' · 上限で打ち切り'}{result.excludedCount === null ? ' · 取込範囲の記録なし' : result.excludedCount > 0 ? ` · 除外 ${result.excludedCount} 件は未検索` : ''}</p>
           <ul className="hits">{result.hits.map(h => <li key={h.file.sourceId + ':' + h.line}><button className="hit" disabled={busy} onClick={() => selectFile(h.file,h.line)}><strong>{h.file.sourceSetId} / {h.file.relativePath}:{h.line}</strong><span>{h.excerpt}</span></button></li>)}</ul></div>}
           {selection && <form onSubmit={read} className="filter"><p>{selection.sourceSetId} / {selection.relativePath}（{selection.lines} 行）</p>
             <label>開始行<input type="number" min="1" max={selection.lines} required value={start} onChange={e=>setStart(+e.target.value)}/></label>
@@ -173,12 +194,18 @@ function App() {
         </>}
       </section>
       <section className="panel" id="run">
-        <div className="tag">03 / RUN</div><h2>調査範囲を固定する</h2><p>選んだ固定版で調査記録を作ります。現在は調査開始前までの実装です。</p>
+        <div className="tag">03 / RUN</div><h2>調査範囲を固定する</h2><p>選んだ固定版で調査記録を作り、同じ Run をローカル Agent の MCP で読み出せます。</p>
         <form onSubmit={freeze} className="filter"><label>調査対象<input value={target} onChange={e=>setTarget(e.target.value)} maxLength={160} required/></label><button disabled={!snap || busy}>Run を作成</button></form>
-        {run && <p className="muted">Run <code>{run.runId}</code> · {run.state}</p>}
+        <form className="filter" onSubmit={e => { e.preventDefault(); void handling(() => openRun(lookupId.trim())); }}><label>Run ID で開く<input value={lookupId} onChange={e=>setLookupId(e.target.value)} required/></label><button className="secondary" disabled={busy}>開く</button></form>
+        {run && <div className="muted"><p>Run <code>{run.runId}</code> · {run.state}</p><p>{run.input.target}</p><a href={`/?run=${run.runId}#run`}>この Run のリンク</a></div>}
       </section>
     </main>
   </div>;
+}
+
+function Exclusions({list}: {list: Excluded[]}) {
+  return list.length === 0 ? <p className="muted">選択された取込対象に除外はありません。</p> :
+    <details><summary>索引対象外の資料 {list.length} 件</summary><ul>{list.map(x => <li key={fileKey(x)}>{x.sourceSetId} / {x.relativePath}（{exclusionLabels[x.reason]}）</li>)}</ul></details>;
 }
 
 createRoot(document.getElementById('root')!).render(<StrictMode><App/></StrictMode>);

@@ -1,0 +1,51 @@
+# Genzu v0.3 | 取込記録とローカル Agent 読取の実装
+
+## 動作する範囲
+
+Web の Run ID をローカル Agent に渡し、MCP stdio で同じ Run、固定版の資料範囲、検索結果、原文と Evidence ID を確認できる。Rust の単一バイナリは引数なしで HTTP を提供し、`mcp` 引数で stdio を提供する。両者は同じ Rust の Repository と同じローカルデータディレクトリを使用する。プロトコルは公式 Rust SDK（rmcp）で処理する。
+
+| Tool | 引数 | 出力 |
+| --- | --- | --- |
+| `genzu_get_run` | runId | run、runPath、索引数・除外数 |
+| `genzu_list_sources` | runId、offset（任意） | 50 件ごとの索引対象・除外記録、nextOffset |
+| `genzu_search_source` | runId、query、limit（任意） | search。検索結果は位置案内であり根拠ではない |
+| `genzu_read_source` | runId、sourceId、startLine、endLine | evidence。Web と同一の ID、範囲、SHA-256 |
+
+ツールは Run から Snapshot を取得し、呼出側の Snapshot 指定、任意フォルダー、URL、ファイル書込を受け付けない。現在の MCP 対象はローカル単一利用者の `workspace` プロジェクト。Run ID は認証情報ではない。この実装を共有ネットワーク上に公開しない。エディターが使うモデルへの送信は Genzu の制御外なので、社内資料での利用はその環境で許可されている場合に限る。
+
+## 取込と検索の意味
+
+ブラウザーは複数回の選択を通してソース群 ID・相対パス・除外理由を保持する。除外された本文は送信しない。固定版と同じファイルを再選択しても除外扱いにはしない。バージョン管理内部や依存・ビルドディレクトリは対象範囲の外とする。
+
+- `excluded` のある新規保存は `genzu.snapshot.v2`。同じ一覧と資料なら選択順で ID は変わらない。除外記録が異なれば別の Snapshot とする。
+- `excluded` がない従来の `genzu.snapshot.v1` は ID と Evidence ID を維持する。取込範囲は不明であり、除外なしとは見なさない。
+- `no_match` は索引対象内の正常 0 件。除外資料は未検索。固定版の保存済み本文を読み出せない場合は `source_unavailable`。いずれも資料全体の不存在を示さない。
+
+## VS Code から試す
+
+まず Web を起動して資料を保存し、Run を作る。VS Code の MCP 設定にローカル stdio サーバーを追加する。以下の絶対パスは利用者の環境に合わせる。
+
+```json
+{
+  "servers": {
+    "genzu": {
+      "type": "stdio",
+      "command": "/absolute/path/to/genzu/server/target/debug/genzu",
+      "args": ["mcp"],
+      "env": {"GENZU_DATA_DIR": "/absolute/path/to/genzu/.genzu"}
+    }
+  }
+}
+```
+
+`GENZU_DATA_DIR` は引数なしで起動した Web と同じ、既存の絶対パス。Windows の場合は実際の `genzu.exe` パスに置き換える。Copilot の Agent 画面で「Genzu の Run ID … を取得し、出荷条件を検索して根拠 ID と未検索範囲を示して」と指定する。[VS Code の MCP 設定](https://code.visualstudio.com/docs/agent-customization/mcp-servers) · [共通 Skill](../../skills/genzu-source-investigation/SKILL.md)
+
+## 検証と未実装
+
+`tests/workbench-mcp.cjs` は Chromium で二つのフォルダーを取込み、Run を作って開き直し、別プロセスの MCP で同じ Run と引用を検証する。索引外にしかない語の正常 0 件、別版の原文拒否、保存済み原文の取得失敗も区別する。Playwright と Chromium が使用できる開発環境で実行する。
+
+```sh
+node tests/workbench-mcp.cjs
+```
+
+この検証は MCP プロトコルと Web の連携確認であり、VS Code Copilot の実機確認ではない。本番の Run 取得権・期限管理、Agent からの Run 作成と草案提出、Web での承認、Graph、AI 内蔵実行、正式な Excel/ZIP 交付は後続実装。

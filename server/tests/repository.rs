@@ -16,6 +16,7 @@ fn immutable_snapshot_is_content_addressed_and_project_scoped() {
     ));
     let repo = Repository::open(root.clone()).unwrap();
     let input = |body: &str| Import {
+        excluded: None,
         files: vec![InputFile {
             source_set_id: "spec".into(),
             relative_path: "出荷.md".into(),
