@@ -1,15 +1,17 @@
-import { StrictMode, useEffect, useState, type FormEvent } from 'react';
+import { StrictMode, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 import './studio.css';
 import RunReview from './RunReview';
 import BusinessGraph from './BusinessGraph';
+import BusinessModel from './BusinessModel';
 import SourceStructure from './SourceStructure';
 import IndexedSearch from './IndexedSearch';
 import { ArchiveImport } from './ArchiveImport';
 import { RepositoryImport } from './RepositoryImport';
 import { blankVcs, readVcs, VcsOrigins, VcsSource, type VcsOrigin } from './VcsSource';
 import {AgentSetup} from './LocalAgent';
+import RestorationOverview from './RestorationOverview';
 import ProjectBook, {getGeneration, type Generation, type GenerationPhase} from './ProjectBook';
 
 type Source = { sourceId: string; sourceSetId: string; relativePath: string; bytes: number; lines: number; contentHash: string };
@@ -19,10 +21,13 @@ const exclusionLabels = { unsupported: '対象外', non_utf8_or_unreadable: 'UTF
 type Input = { sourceSetId: string; relativePath: string; text: string };
 type DocumentLine = { line:number; locator:{kind:string; sheet?:string; cell?:string; paragraph?:number; page?:number; textLine?:number}; text:string };
 type Evidence = { evidenceId: string; snapshotId: string; file: Source; startLine: number; endLine: number; excerptHash: string; excerpt: string; documentLines?:DocumentLine[] };
-type Run = { runId: string; state: 'scope_frozen'; input: { snapshotId: string; target: string } };
+type CaseHeader = {caseId:string;title:string;initialSnapshotId:string};
+type CaseView = CaseHeader & {snapshotIds:string[];runIds:string[]};
+type Run = { runId: string; state: 'scope_frozen'; caseId?:string; bookPlanRevision?:string; input: { snapshotId: string; target: string } };
 
 const ROOT = '/api/v1/projects/workspace';
-const extensions = /\.(java|cs|ts|tsx|js|jsx|vue|jsp|jspx|xml|html|json|yaml|yml|properties|sql|md|txt|rs|go|py|rb|php|kt|scala|groovy|sh|bat|ps1|toml|ini|cfg|vb|c|cpp|h|hpp|css|csv|tsv)$/i;
+const extensions = /\.(java|cs|ts|tsx|js|jsx|vue|jsp|jspx|xml|html|json|yaml|yml|properties|sql|md|txt|rs|go|py|rb|php|kt|scala|groovy|sh|bat|ps1|toml|ini|cfg|vb|c|cpp|h|hpp|css|csv|tsv|gradle|kts|mod|sln|csproj|fsproj|vbproj|tf|graphql|proto)$/i;
+const namedInputs = /^(?:Dockerfile(?:[._-][a-z0-9][a-z0-9._-]*)?|Makefile|Gemfile|Rakefile|Jenkinsfile|Procfile)$/i;
 const ignored = /(^|\/)(\.git|node_modules|\.svn|target|\.genzu)(\/|$)/;
 const MAX_FILES = 8000, MAX_FILE = 1024 * 1024, MAX_TOTAL = 64 * 1024 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -42,7 +47,83 @@ type SourceEntry = typeof sources[number]['id'];
 const folderAttributes = { webkitdirectory: '', directory: '' };
 const fileKey = (f: Pick<Input, 'sourceSetId' | 'relativePath'>) => `${f.sourceSetId}\0${f.relativePath}`;
 
+type Workspace = 'overview'|'intake'|'profile'|'book'|'review'|'deliver'|'model'|'graph'|'structure'|'evidence'|'agent';
+const workspaceNames:Record<Workspace,string> = {
+  overview:'復元と引継ぎ',intake:'資料・生成範囲',profile:'システム鳥瞰・生成計画',book:'AI 調査',
+  review:'証拠・文書レビュー',deliver:'引継ぎパッケージ',model:'業務本体',graph:'業務関係図',structure:'実装構造',evidence:'原文と根拠',agent:'Agent 連携',
+};
+function workspaceFor(hash:string,query=location.search):Workspace {
+  const key=hash.slice(1);
+  if(key.startsWith('rr-'))return 'review';
+  if(key.startsWith('graph-'))return 'graph';
+  if(key==='run')return 'intake';
+  if(key==='source-structure')return 'structure';
+  if(key==='agent-setup')return 'agent';
+  if(Object.prototype.hasOwnProperty.call(workspaceNames,key))return key as Workspace;
+  return new URLSearchParams(query).has('run')?'book':'intake';
+}
+function focusFromURL():string {
+  const id=new URLSearchParams(location.search).get('focus');
+  return id && /^[a-zA-Z0-9_.:-]{1,128}$/.test(id)?id:'';
+}
+function ProofExcerpt({evidence}:{evidence:Evidence}) {
+  return <div className="quote">
+    <p><strong>{evidence.file.relativePath}</strong> · 固定版 {short(evidence.snapshotId)} · {evidence.startLine}–{evidence.endLine} 行</p>
+    {evidence.documentLines?.length ? <ul className="hits">{evidence.documentLines.map(row=><li key={row.line}>
+      <strong>{row.locator.kind==='cell' ? `${row.locator.sheet}!${row.locator.cell}` : row.locator.kind==='paragraph' ? `段落 ${row.locator.paragraph}` : `ページ ${row.locator.page}${row.locator.textLine ? ` · 抽出行 ${row.locator.textLine}` : ''}`}</strong>
+      <pre>{row.text}</pre>
+    </li>)}</ul> : <pre>{evidence.excerpt}</pre>}
+    <details><summary>根拠を識別する値</summary><p>Evidence <code>{evidence.evidenceId}</code></p><p>SHA-256 <code>{evidence.excerptHash}</code></p></details>
+  </div>;
+}
+
 function App() {
+  const [workspace,setWorkspace]=useState<Workspace>(()=>workspaceFor(location.hash));
+  const [focusStatement,setFocusStatement]=useState(focusFromURL);
+  const [caseId,setCaseId]=useState<string>();
+  const [caseList,setCaseList]=useState<CaseHeader[]>([]);
+  const [caseHistory,setCaseHistory]=useState<CaseView>();
+  useEffect(()=>{
+    let active=true;
+    api<CaseHeader[]>('/cases').then(list=>{if(active && Array.isArray(list))setCaseList(list);}).catch(()=>{});
+    return()=>{active=false;};
+  },[caseId]);
+  const [previewRevision,setPreviewRevision]=useState<string>();
+  const [peek,setPeek]=useState(false);
+  const [peekError,setPeekError]=useState('');
+  const [peekLoading,setPeekLoading]=useState(false);
+  const proofDialog=useRef<HTMLDialogElement>(null);
+  const proofRequest=useRef(0);
+  const startingBook=useRef(false);
+  const priorStart=useRef<{scope:string;body:Record<string,unknown>} | null>(null);
+  const previousFocus=useRef<HTMLElement|null>(null);
+  const navHeading=useRef<HTMLHeadingElement>(null);
+  useEffect(()=>{
+    function hashChanged() {setWorkspace(workspaceFor(location.hash));setFocusStatement(focusFromURL());}
+    window.addEventListener('hashchange',hashChanged);
+    window.addEventListener('popstate',hashChanged);
+    return ()=>{window.removeEventListener('hashchange',hashChanged);window.removeEventListener('popstate',hashChanged);};
+  },[]);
+  function go(next:Workspace,hash=next as string,replace=false) {
+    const url=new URL(location.href);url.hash=hash;
+    if(replace)history.replaceState(history.state,'',url);
+    else if(url.href!==location.href)history.pushState(history.state,'',url);
+    setWorkspace(next);
+    window.scrollTo(0,0);
+    requestAnimationFrame(()=>navHeading.current?.focus({preventScroll:true}));
+  }
+  function setReviewFocus(id:string) {
+    const url=new URL(location.href);
+    if(id)url.searchParams.set('focus',id);else url.searchParams.delete('focus');
+    history.replaceState(history.state,'',url);
+    setFocusStatement(id);
+  }
+  useEffect(()=>{
+    const element=proofDialog.current;
+    if(peek && element && !element.open)element.showModal();
+    if(!peek && element?.open)element.close();
+  },[peek]);
+
   const [sourceEntry,setSourceEntry]=useState<SourceEntry>('repository');
   const [queued, setQueued] = useState<Input[]>([]);
   const [sourceSet, setSourceSet] = useState('source-01');
@@ -78,9 +159,20 @@ function App() {
     catch (e) { setError(e instanceof Error ? e.message : '操作に失敗しました'); }
     finally { setBusy(false); }
   }
-  function showSnapshot(s: Snapshot) {
+  function showSnapshot(s: Snapshot, navigate=true, keepCase=false) {
+    ++proofRequest.current; setPeek(false);setPeekLoading(false);setPeekError('');
+    if(!keepCase){setCaseId(undefined);setCaseHistory(undefined);}
+    if(snap?.snapshotId!==s.snapshotId)setPreviewRevision(undefined);
     setSnap(s); setExtendDocument(false); setEvidence(null); setRun(null); setSelection(null); setStart(1); setEnd(1);
-    setBookRetryRun(null); setBookInitial(null); setBookPhase(undefined); setBookGroups([]);
+    priorStart.current=null;setBookRetryRun(null); setBookInitial(null); setBookPhase(undefined); setBookGroups([]);
+    if(navigate){
+      const url=new URL(location.href);
+      url.searchParams.delete('run');url.searchParams.delete('focus');
+      if(!keepCase)url.searchParams.delete('case');
+      url.searchParams.set('snapshot',s.snapshotId);url.hash='profile';
+      history.pushState(history.state,'',url);
+      setFocusStatement('');go('profile', 'profile', true);
+    }
   }
   function selectFile(f: Source, line = 1) {
     setSelection(f); setEvidence(null); setStart(line); setEnd(line);
@@ -104,7 +196,7 @@ function App() {
       const k = fileKey(entry);
       if (keys.has(k)) continue;
       const reject = (reason: Excluded['reason']) => rejected.set(k, {...entry, reason});
-      if (!extensions.test(relativePath)) { reject('unsupported'); continue; }
+      if (!extensions.test(relativePath) && !namedInputs.test(relativePath.split('/').at(-1)??'')) { reject('unsupported'); continue; }
       if (file.size > MAX_FILE) { reject('too_large'); continue; }
       let text: string;
       try { text = decoder.decode(await file.arrayBuffer()); }
@@ -126,8 +218,8 @@ function App() {
     setRoots(previous => [...new Set([...previous, s.snapshotId])]);
     setMessage('固定版を保存しました。');
   }
-  function imported(s: Snapshot) {
-    showSnapshot(s);
+  function imported(s: Snapshot, merged: boolean) {
+    showSnapshot(s,true,merged);
     setRoots(previous => [...new Set([...previous, s.snapshotId])]);
     setMessage('ZIP の資料を固定版に保存しました。');
   }
@@ -135,10 +227,15 @@ function App() {
     const f = snap?.files.find(x => x.sourceId === sourceId);
     if (!f || !snap) return;
     selectFile(f, startLine); setEnd(endLine);
-    void handling(async () => {
-      setEvidence(await api<Evidence>(`/snapshots/${snap.snapshotId}/read`, {sourceId,startLine,endLine}));
-      document.getElementById('evidence')?.scrollIntoView({behavior: 'smooth'});
-    });
+    const key=++proofRequest.current;
+    previousFocus.current=document.activeElement instanceof HTMLElement?document.activeElement:null;
+    setPeek(true);setPeekLoading(true);setPeekError('');
+    void api<Evidence>(`/snapshots/${snap.snapshotId}/read`,{sourceId,startLine,endLine}).then(next=>{
+      if(key!==proofRequest.current)return;
+      if(next.snapshotId!==snap.snapshotId||next.file.sourceId!==sourceId)throw Error('根拠が選択した固定版と一致しません。');
+      setEvidence(next);
+    }).catch(e=>{if(key===proofRequest.current)setPeekError(e instanceof Error?e.message:'原文を取得できません。');})
+      .finally(()=>{if(key===proofRequest.current)setPeekLoading(false);});
   }
   async function importDocument(file: File) {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(sourceSet)) throw Error('資料のソース群 ID を指定してください。');
@@ -150,7 +247,7 @@ function App() {
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) throw Error(data?.message ?? `資料の取込に失敗しました（HTTP ${res.status}）`);
-    showSnapshot(data as Snapshot);
+    showSnapshot(data as Snapshot,true,Boolean(extendDocument && snap?.excluded));
     setRoots(previous => [...new Set([...previous, (data as Snapshot).snapshotId])]);
     setMessage('設計資料を固定版に保存しました。抽出位置から根拠を確認できます。');
   }
@@ -168,83 +265,141 @@ function App() {
     await handling(async () => {
       const next = await api<Run>('/runs', { snapshotId: snap.snapshotId, target, idempotencyKey: crypto.randomUUID() });
       setRun(next); setLookupId(next.runId); setBookRetryRun(null); setBookInitial(null); setBookPhase(undefined);
+      const url=new URL(location.href);url.searchParams.set('run',next.runId);url.searchParams.delete('snapshot');
+      history.replaceState(history.state,'',url);
       setMessage('調査範囲を固定しました。Run ID をローカル Agent に渡せます。');
     });
   }
 
   async function startBook() {
-    if (!snap || busy) return;
+    if (!snap || busy || startingBook.current) return;
+    startingBook.current=true;
     const fixed = snap;
+    const scope=JSON.stringify([fixed.snapshotId,target.trim(),caseId,bookGroups]);
+    if(priorStart.current?.scope!==scope) priorStart.current={scope,body:{
+      snapshotId:fixed.snapshotId,target:target.trim()||'固定資料の全範囲',idempotencyKey:crypto.randomUUID(),
+      studio:{sourceSetIds:bookGroups, ...(caseId?{caseId}:{}), ...(!bookGroups.length && previewRevision!==undefined?{planRevision:previewRevision}:{})},
+    }};
+    const body=priorStart.current.body;
     await handling(async () => {
-      const next = bookRetryRun?.input.snapshotId === fixed.snapshotId ? bookRetryRun : await api<Run>('/runs', {
-        snapshotId:fixed.snapshotId, target:target.trim() || '固定資料の全範囲', idempotencyKey:crypto.randomUUID(),
-      });
+      const next=bookRetryRun?.input.snapshotId===fixed.snapshotId?bookRetryRun:await api<Run>('/runs',body);
       setRun(next); setLookupId(next.runId); setBookRetryRun(next); setBookInitial(null); setBookPhase(undefined);
-      history.replaceState(history.state,'',`/?run=${encodeURIComponent(next.runId)}#book`);
       const plan = await getGeneration(next.runId, {start:true,sourceSetIds:bookGroups});
       if (!plan || plan.snapshotId !== fixed.snapshotId) throw Error('固定版の一式作成計画を確認できません。');
       setBookInitial(plan); setBookPhase(plan.phase); setBookRetryRun(null);
+      if(next.caseId)setCaseId(next.caseId);
+      history.replaceState(history.state,'',`/?run=${encodeURIComponent(next.runId)}#book`);go('book','book',true);
       setMessage('一式作成の計画を固定しました。下の連携欄から、同じ Run を Copilot または Codex で開けます。');
+      priorStart.current=null;
     });
+    startingBook.current=false;
   }
-  useEffect(() => {
-    if (bookInitial) document.getElementById('book')?.scrollIntoView({behavior:'smooth'});
-  }, [bookInitial]);
-
-  async function openRun(id: string) {
+  async function openCase(id:string,navigate=true) {
+    if(!/^[a-f0-9]{64}$/.test(id))throw Error('復元案件 ID を確認してください。');
+    const record=await api<CaseView>(`/cases/${id}`);
+    if(record.caseId!==id || !Array.isArray(record.snapshotIds)||!Array.isArray(record.runIds))throw Error('対象の復元案件を確認できません。');
+    setCaseHistory(record);
+    if(navigate){
+      const url=new URL(location.href);url.searchParams.set('case',id);url.hash='overview';
+      history.replaceState(history.state,'',url);go('overview','overview',true);
+    }
+  }
+  async function openRun(id: string, navigate=true) {
     if (!/^[a-f0-9]{64}$/.test(id)) throw Error('Run ID を確認してください。');
     const found = await api<Run>(`/runs/${id}`);
     const saved = await api<Snapshot>(`/snapshots/${found.input.snapshotId}`);
-    showSnapshot(saved); setRun(found); setLookupId(id);
+    showSnapshot(saved,false); setRun(found); setCaseId(found.caseId); setLookupId(id);
+    if(navigate){
+      history.replaceState(history.state,'',`/?run=${encodeURIComponent(found.runId)}#book`);setReviewFocus('');go('book','book',true);
+    }
   }
   useEffect(() => {
-    const id = new URLSearchParams(location.search).get('run');
-    if (id) void handling(() => openRun(id));
+    const params=new URLSearchParams(location.search);
+    const id=params.get('run'), snapshot=params.get('snapshot'), existingCase=params.get('case');
+    if(existingCase && location.hash==='#overview')void handling(()=>openCase(existingCase,false));
+    else if(id)void handling(()=>openRun(id,false));
+    else if(snapshot && /^[a-f0-9]{64}$/.test(snapshot))void handling(async()=>showSnapshot(await api<Snapshot>(`/snapshots/${snapshot}`),false));
+    else if(existingCase)void handling(()=>openCase(existingCase,false));
   }, []);
-  useEffect(() => {
-    if (run && (location.hash === '#book' || location.hash === '#review')) {
-      document.getElementById(location.hash.slice(1))?.scrollIntoView();
-    }
-  }, [run?.runId]);
-
+  function closeProof() {setPeek(false);requestAnimationFrame(()=>previousFocus.current?.focus());}
+  function chapterNav(event:MouseEvent<HTMLAnchorElement>, next:Workspace,hash?:string){
+    if(event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return;
+    event.preventDefault();go(next,hash);
+  }
   const sourceGroups = [...new Set(snap?.files.map(file=>file.sourceSetId) ?? [])].sort();
 
-  const step = bookPhase==='assembled' ? 2 : run && !bookRetryRun ? 1 : 0;
-  const progress = [
-    { title:'資料準備', status:snap?'資料を固定済み':'資料を未選択', href:'#intake' },
-    { title:'AI 調査', status:bookPhase==='assembled'?'草案作成済み':run?'作業を確認':'未開始', href:run?'#book':'#run' },
-    { title:'人のレビュー', status:bookPhase==='assembled'?'草案を確認':'草案待ち', href:run?'#review':'#run' },
-    { title:'文書交付', status:'レビューから交付', href:run?'#review':'#run' },
+  const step = workspace==='deliver' && run ? 3 : bookPhase==='assembled' ? 2 : run && !bookRetryRun ? 1 : 0;
+  const progress:{title:string;status:string;to:Workspace}[] = [
+    {title:'資料準備',status:snap?'資料を固定済み':'資料を未選択',to:snap?'profile':'intake'},
+    {title:'AI 調査',status:bookPhase==='assembled'?'草案作成済み':run?'作業を確認':'未開始',to:run?'book':snap?'profile':'intake'},
+    {title:'人のレビュー',status:bookPhase==='assembled'?'草案を確認':'草案待ち',to:run?'review':snap?'profile':'intake'},
+    {title:'文書交付',status:'レビューから交付',to:run?'deliver':snap?'profile':'intake'},
   ];
+  const workspaceLink=(name:Workspace, icon:string, hash=name as string)=><a href={'#'+hash}
+    aria-current={workspace===name?'page':undefined} onClick={e=>chapterNav(e,name,hash)}>
+      <span aria-hidden="true">{icon}</span>{workspaceNames[name]}
+  </a>;
+  const startAction=snap && <>
+    {sourceGroups.length > 1 && (!run || bookRetryRun) && <details className="pb-groups">
+      <summary>資料群を絞る（指定なしは全体）</summary>
+      <fieldset disabled={busy || Boolean(bookRetryRun)}><legend>対象の資料群</legend>
+        {sourceGroups.map(group=><label key={group}><input type="checkbox" checked={bookGroups.includes(group)}
+          onChange={e=>{const selected=e.target.checked;setBookGroups(old=>selected?[...old,group]:old.filter(x=>x!==group));}}/>{group}</label>)}
+      </fieldset>
+    </details>}
+    {run && !bookRetryRun ? <a className="pb-review-link" href="#book" onClick={e=>chapterNav(e,'book')}>現在の作成状況を開く</a> :
+      <button type="button" disabled={busy} onClick={()=>void startBook()}>{bookRetryRun ? '同じ Run で一式作成を再試行' : '設計書一式の作成を始める'}</button>}
+  </>;
   return <div className="shell studio">
     <aside className="rail">
       <div className="logo"><span>源</span><div><strong>Genzu</strong><small>復元・引継ぎスタジオ</small></div></div>
       <div className="rail-caption">ワークフロー</div>
       <nav aria-label="ワークフロー">
-        <a className="rail-home" href="#overview"><span aria-hidden="true">▦</span>復元と引継ぎ</a>
-        <a href="#intake"><span aria-hidden="true">□</span>資料・生成範囲</a>
-        <a href={run?'#book':'#run'}><span aria-hidden="true">∿</span>AI 調査</a>
-        {run && <a href="#graph"><span aria-hidden="true">⬡</span>業務関係図</a>}
-        {run && <a href="#source-structure"><span aria-hidden="true">⊞</span>実装構造</a>}
-        {run && <a href="#review"><span aria-hidden="true">◇</span>文書レビュー・交付</a>}
-        <a href="#evidence"><span aria-hidden="true">⌕</span>原文と根拠</a>
-        <a href="#agent-setup"><span aria-hidden="true">⌘</span>Agent 連携</a>
+        {workspaceLink('overview','▦')}{workspaceLink('intake','□')}
+        {snap && workspaceLink('profile','◫')}
+        {run && <>{workspaceLink('book','∿')}{workspaceLink('model','⌘')}{workspaceLink('graph','⬡')}{workspaceLink('structure','⊞','source-structure')}
+          {workspaceLink('review','◇')}{workspaceLink('deliver','⇩')}</>}
+        {workspaceLink('evidence','⌕')}{workspaceLink('agent','⌘','agent-setup')}
       </nav>
       <footer><strong>ローカルワークスペース</strong><br/>ソース・草案はこの端末で管理</footer>
     </aside>
-    <main id="overview">
-      <div className="studio-topline"><span>GENZU</span><span aria-hidden="true">/</span><strong>復元と引継ぎ</strong><span className="studio-local">● ローカル</span></div>
-      <header className="hero studio-hero"><div className="eyebrow">GENZU / ONE-TIME RECONSTRUCTION</div>
+    <main>
+      <div className="studio-topline"><span>GENZU</span><span aria-hidden="true">/</span><h1 ref={navHeading} tabIndex={-1}>{workspaceNames[workspace]}</h1><span className="studio-local">● ローカル</span></div>
+      <header className="hero studio-hero" hidden={workspace!=='overview' && workspace!=='intake'}><div className="eyebrow">GENZU / ONE-TIME RECONSTRUCTION</div>
         <h1>一度復元し、引き継ぐ。</h1>
         <p>既存システムから、次の担当者が読める業務仕様書とシステム詳細設計書を作ります。</p>
       </header>
       <ol className="studio-progress" aria-label="復元作業の段階">
         {progress.map((item,i)=><li key={item.title} data-current={i===step}>
-          <a href={item.href} aria-current={i===step?'step':undefined}><span className="studio-step">{i<step?'✓':i+1}</span><span><strong>{item.title}</strong><small>{item.status}</small></span></a>
+          <a href={'#'+item.to} onClick={e=>chapterNav(e,item.to)} aria-current={i===step?'step':undefined}><span className="studio-step">{i<step?'✓':i+1}</span><span><strong>{item.title}</strong><small>{item.status}</small></span></a>
         </li>)}
       </ol>
       {(error || message) && <div className={error ? 'status error' : 'status'} role={error ? 'alert' : 'status'}>{error || message}</div>}
-      <div className="grid studio-work">
+      <section className="panel rs-case" id="overview" hidden={workspace!=='overview'}>
+        <div className="tag">CASE / RESTORATION</div><h2>復元案件</h2>
+        <p>{run?.input.target ?? '既存システムの復元・引継ぎ'}</p>
+        <p>{snap ? `固定版の資料 ${snap.files.length} 件` : '固定資料を取得すると、システムの鳥瞰と必要な成果物を確認できます。'}</p>
+        <div className="actions"><a className="pb-review-link" href={'#'+progress[step].to} onClick={e=>chapterNav(e,progress[step].to)}>次に必要な作業を開く</a></div>
+        {caseList.length>0 && <details className="studio-extra"><summary>保存済みの復元案件（{caseList.length} 件）</summary>
+          <ul className="rs-refs">{caseList.map(c=><li key={c.caseId}><button type="button" className="secondary" onClick={()=>void handling(()=>openCase(c.caseId))}>
+            <strong>{c.title}</strong><code>{short(c.caseId)}</code>
+          </button></li>)}</ul>
+        </details>}
+        {caseHistory && <section className="rs-inset">
+          <h3>{caseHistory.title}</h3><p>開く作業を選択してください。保存された交付物は、その作業の引継ぎパッケージで取得できます。</p>
+          {caseHistory.runIds.length ? <ul className="rs-refs">{caseHistory.runIds.map(id=><li key={id}>
+            <button type="button" className="secondary" onClick={()=>void handling(()=>openRun(id))}>作成状況を開く <code>{short(id)}</code></button>
+          </li>)}</ul> : <p>まだ作成記録はありません。</p>}
+          <details className="studio-extra"><summary>案件に属する固定版（{caseHistory.snapshotIds.length} 件）</summary>
+            <ul className="rs-refs">{caseHistory.snapshotIds.map(id=><li key={id}>
+              <button type="button" className="secondary" onClick={()=>void handling(async()=>{
+                showSnapshot(await api<Snapshot>(`/snapshots/${id}`),true,true); setCaseId(caseHistory.caseId);
+              })}>固定資料を開く <code>{short(id)}</code></button>
+            </li>)}</ul>
+          </details>
+        </section>}
+      </section>
+      <div className="grid studio-work" hidden={workspace!=='intake'}>
         <section className="panel studio-intake" id="intake" aria-labelledby="intake-title">
           <div className="tag">01 / 資料準備</div><h2 id="intake-title">ソースを取り込む</h2>
           <p>使う入口をひとつ選びます。版は取込時に固定されます。</p>
@@ -305,15 +460,9 @@ function App() {
           <div className="tag">02 / 次に進む</div><h2 id="next-title">{snap?'設計書一式の作成':'資料を取り込むと作成できます'}</h2>
           {snap ? <><div className="studio-ready"><span aria-hidden="true">✓</span><p><strong>資料を固定済み</strong><small>{snap.files.length} 件を索引済み{snap.excluded?.length ? ' · 索引外 '+snap.excluded.length+' 件' : ''}</small></p></div>
             <p>固定した資料から両冊を作成します。ローカル Agent で送信する指示は一度だけです。</p>
-          {sourceGroups.length > 1 && (!run || bookRetryRun) && <details className="pb-groups">
-            <summary>資料群を絞る（指定なしは全体）</summary>
-            <fieldset disabled={busy || Boolean(bookRetryRun)}><legend>対象の資料群</legend>
-              {sourceGroups.map(group=><label key={group}><input type="checkbox" checked={bookGroups.includes(group)}
-                onChange={e=>{const selected=e.target.checked;setBookGroups(old=>selected?[...old,group]:old.filter(x=>x!==group));}}/>{group}</label>)}
-            </fieldset>
-          </details>}
-          {run && !bookRetryRun ? <a className="pb-review-link" href="#book">現在の作成状況を開く</a> :
-            <button type="button" disabled={!snap || busy} onClick={()=>void startBook()}>{bookRetryRun ? '同じ Run で一式作成を再試行' : '設計書一式の作成を始める'}</button>}
+            <div className="actions">
+              <a className="pb-review-link" href="#profile" onClick={e=>chapterNav(e,'profile')}>システム鳥瞰・生成計画を見る</a>
+            </div>
             <VcsOrigins list={snap.vcsOrigins}/>
             <details className="studio-extra"><summary>取込記録・固定版 ID</summary>
               <p>固定版 <code>{short(snap.snapshotId)}</code></p>{snap.excluded ? <Exclusions list={snap.excluded}/> : <p>取込記録なし：除外の有無は未確認</p>}
@@ -332,14 +481,24 @@ function App() {
           {run && <p className="muted"><a href={`/?run=${run.runId}#run`}>この Run のリンク</a></p>}
         </section>
       </div>
-      <AgentSetup/>
+      {snap && <div className="rs-workspace" hidden={workspace!=='profile'}>
+        <RestorationOverview key={snap.snapshotId} snapshotId={snap.snapshotId} scopeSelected={Boolean(bookGroups.length)}
+          onEvidence={r=>openEvidence(r.sourceId,r.startLine,r.endLine)} onPlanRevision={setPreviewRevision}>{startAction}</RestorationOverview>
+      </div>}
+      {!snap && workspace==='profile' && <section className="panel"><p>固定版を読み込むと鳥瞰を表示します。</p><a href="#intake">資料を取り込む</a></section>}
+      <div className="rs-workspace" hidden={workspace!=='agent'}><AgentSetup/></div>
       {run && <>
-        {snap && <ProjectBook key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
+        {snap && <div className="rs-workspace" hidden={workspace!=='book'}><ProjectBook key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
           scope={{snapshotId:snap.snapshotId,target:run.input.target,files:snap.files,excludedCount:snap.excluded?.length}}
-          onPlan={plan=>setBookPhase(plan?.phase)}/>}
-        <RunReview key={run.runId + "-review"} runId={run.runId} evidence={evidence} onEvidence={openEvidence} generationPhase={bookPhase} generationStarting={Boolean(busy && bookRetryRun)}/>
+          onPlan={plan=>setBookPhase(plan?.phase)}/></div>}
+        <div className="rs-workspace" hidden={workspace!=='review' && workspace!=='deliver'}>
+          <RunReview key={run.runId + "-review"} runId={run.runId} evidence={evidence} onEvidence={openEvidence}
+            generationPhase={bookPhase} generationStarting={Boolean(busy && bookRetryRun)} deliveryOnly={workspace==='deliver'}
+            studioRun={Boolean(run.caseId)} focusStatement={focusStatement} onFocusStatement={setReviewFocus}
+            onOpenGraph={()=>go('graph')} onOpenEvidenceWorkspace={()=>go('evidence')}/>
+        </div>
       </>}
-      <section className="panel" id="evidence">
+      <section className="panel rs-workspace" id="evidence" hidden={workspace!=='evidence'}>
         <div className="tag">付録 / EVIDENCE</div><h2>固定版の検索と引用</h2>
         {!snap ? <p>上の画面から固定版を保存または選択してください。</p> : <>
           <details className="studio-extra"><summary>ファイルを指定して開く</summary><label>原文ファイル<select disabled={busy} value={selection?.sourceId ?? ''} onChange={e => {
@@ -352,18 +511,28 @@ function App() {
             <label>終了行<input type="number" min={start} max={Math.min(selection.lines,start+99)} required value={end} onChange={e=>setEnd(+e.target.value)}/></label>
             <button disabled={busy || !selection.lines}>原文を開く</button>
           </form>}
-          {evidence && <div className="quote"><p>固定版 {short(evidence.snapshotId)} · {evidence.startLine}–{evidence.endLine} 行</p>
-            {evidence.documentLines?.length ? <ul className="hits">{evidence.documentLines.map(row=><li key={row.line}>
-              <strong>{row.locator.kind==='cell' ? `${row.locator.sheet}!${row.locator.cell}` : row.locator.kind==='paragraph' ? `段落 ${row.locator.paragraph}` : `ページ ${row.locator.page}${row.locator.textLine ? ` · 抽出行 ${row.locator.textLine}` : ''}`}</strong>
-              <pre>{row.text}</pre>
-            </li>)}</ul> : <pre>{evidence.excerpt}</pre>}<details><summary>根拠を識別する値</summary><p>Evidence <code>{evidence.evidenceId}</code></p><p>SHA-256 <code>{evidence.excerptHash}</code></p></details>
-          </div>}
+          {workspace==='evidence' && evidence && <ProofExcerpt evidence={evidence}/>}
         </>}
       </section>
       {run && <>
-        <SourceStructure key={run.runId + "-structure"} runId={run.runId} onEvidence={openEvidence}/>
-        <BusinessGraph key={run.runId + "-graph"} runId={run.runId} selectedEvidence={evidence} onEvidence={openEvidence}/>
+        <div className="rs-workspace" id="source-structure" hidden={workspace!=='structure'}>
+          <SourceStructure key={run.runId + "-structure"} runId={run.runId} onEvidence={openEvidence}/>
+        </div>
+        {workspace==='model'&&<BusinessModel runId={run.runId} onReview={id=>{setReviewFocus(id);go('review');}}
+          onGraph={()=>go('graph')} onEvidence={openEvidence}/>}
+        <div className="rs-workspace" hidden={workspace!=='graph'}>
+          <BusinessGraph key={run.runId + "-graph"} runId={run.runId} selectedEvidence={evidence} onEvidence={openEvidence} statementScope={focusStatement}/>
+        </div>
       </>}
+      {!run && ['book','review','deliver','model','graph','structure'].includes(workspace) && <section className="panel">
+        <p>まだ復元作業を開始していません。</p><a href={snap?'#profile':'#intake'}>資料と生成計画へ</a>
+      </section>}
+      <dialog ref={proofDialog} className="rs-proof" aria-labelledby="rs-proof-heading" onClose={closeProof}>
+        <div className="rs-heading"><h2 id="rs-proof-heading">固定版の原文と根拠</h2><button type="button" className="secondary" autoFocus onClick={closeProof}>閉じる</button></div>
+        {peekLoading && <p role="status">原文を読み込んでいます。</p>}
+        {peekError && <p className="status error" role="alert">{peekError}</p>}
+        {peek && !peekLoading && evidence && <ProofExcerpt evidence={evidence}/>}
+      </dialog>
     </main>
   </div>;
 }

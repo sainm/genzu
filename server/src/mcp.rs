@@ -209,12 +209,16 @@ impl LocalAgent {
         Ok(self
             .run_query(args.run_id, |repo, project, run| {
                 let plan = repo.generation(&project, &run.run_id)?;
+                let workflow = repo.workflow(&project, &run.run_id)?;
+                let targets = if run.case_id.is_some() { workflow.repair_target_ids() } else { Vec::new() };
                 Ok(json!({
+                    "revisionRepair": (!targets.is_empty()).then(||json!({"workflowRevision":workflow.revision,"statementIds":targets})),
                     "runId": plan.run_id,
                     "snapshotId": plan.snapshot_id,
                     "plannedProfiles": plan.planned_profiles,
                     "skill": include_str!("../../skills/genzu-source-investigation/SKILL.md"),
                     "templates": genzu::handoff::template_schema(),
+                    "restorationPlan": repo.frozen_plan(&project, &run.run_id)?,
                 }))
             })
             .await)

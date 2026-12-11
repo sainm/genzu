@@ -19,6 +19,7 @@ type Graph = { runId: string; snapshotId: string; revision: number; nodes: Node[
 type GraphView = Graph & { gaps?: string[]; truncated?: boolean };
 type Props = {
   runId: string;
+  statementScope?:string;
   onEvidence?: (sourceId: string, startLine: number, endLine: number) => void;
   selectedEvidence?: { evidenceId: string; file: { sourceId: string }; startLine: number; endLine: number } | null;
 };
@@ -50,9 +51,11 @@ export default function BusinessGraph(props: Props) {
   return <GraphPanel key={props.runId} {...props}/>;
 }
 
-function GraphPanel({runId, onEvidence, selectedEvidence}: Props) {
+function GraphPanel({runId, onEvidence, selectedEvidence, statementScope}: Props) {
   const [graph, setGraph] = useState<Graph | null>(null);
   const [view, setView] = useState<GraphView | null>(null);
+  const [wholeGraph,setWholeGraph]=useState(false);
+  useEffect(()=>{setWholeGraph(false);setFocus(null);setView(null);},[statementScope]);
   const [focus, setFocus] = useState<{type: 'node' | 'edge'; id: string} | null>(null);
   const [node, setNode] = useState<Node | null>(null);
   const [edge, setEdge] = useState<Edge | null>(null);
@@ -163,7 +166,12 @@ function GraphPanel({runId, onEvidence, selectedEvidence}: Props) {
   const selectedCandidate = structure?.links.find(c => c.candidateId === candidateId);
   const candidates = structure?.links.filter(c => c.status === 'candidate') ?? [];
   const selectableStatements = workflow?.draft?.statements.filter(s => s.sourceRefs.some(r => edge?.evidence.some(p => p.evidenceId === r.evidenceId))) ?? [];
-  const shown = view ?? graph;
+  const scopeGraph=graph && statementScope && !wholeGraph ? (()=>{
+    const edges=graph.edges.filter(e=>e.statementRefs?.some(r=>r.statementId===statementScope));
+    const connected=new Set(edges.flatMap(e=>[e.from,e.to]));
+    return {...graph,edges,nodes:graph.nodes.filter(n=>connected.has(n.id))};
+  })() : null;
+  const shown = scopeGraph ?? view ?? graph;
   const selectedNode = focus?.type === 'node' ? graph?.nodes.find(n => n.id === focus.id) : undefined;
   const selectedEdge = focus?.type === 'edge' ? graph?.edges.find(e => e.id === focus.id) : undefined;
   const label = (id: string) => graph?.nodes.find(n => n.id === id)?.label ?? id;
@@ -179,6 +187,10 @@ function GraphPanel({runId, onEvidence, selectedEvidence}: Props) {
     </header>
     {error && <p className="status error" role="alert">{error}</p>}
     {graph && <p className="bz-meta">固定版 <code>{graph.snapshotId.slice(0, 12)}</code> · グラフ改訂 {graph.revision} · 全 {graph.nodes.length} ノード／{graph.edges.length} 関係</p>}
+    {graph && statementScope && <div className="rs-banner">
+      <p>{wholeGraph?'全体の関係を表示しています。':'選択した用例の記述に根拠付きで紐づいた関係だけを表示しています。'}</p>
+      <div className="bz-actions"><button type="button" className="secondary" onClick={()=>{setWholeGraph(x=>!x);setFocus(null);setView(null);}}>{wholeGraph?'用例に絞る':'全体の関係を見る'}</button><a href="#review">同じ用例の照合に戻る</a></div>
+    </div>}
     {graph && <details className="bz-selector" id="graph-candidates"><summary>構造索引から候補を取り込む</summary>
       <p>固定版から検出した関係だけを候補として取り込みます。根拠ありへの変更は原文を照合した後に行います。</p>
       <button type="button" className="secondary" disabled={busy} onClick={() => void action(async () => {setStructure(await runData<Structure>(runId, '/structure')); selectCandidate('');})}>構造候補を読み出す</button>
@@ -199,7 +211,7 @@ function GraphPanel({runId, onEvidence, selectedEvidence}: Props) {
         </>}
       </div>}
     </details>}
-    {graph && <form className="bz-filter" onSubmit={e => {e.preventDefault(); void find();}}>
+    {graph && !scopeGraph && <form className="bz-filter" onSubmit={e => {e.preventDefault(); void find();}}>
       <label>名称・説明・ID<input value={query} onChange={e => setQuery(e.target.value)} maxLength={100}/></label>
       <label>関係種別<select value={relation} onChange={e => setRelation(e.target.value as Relation | '')}><option value="">すべて</option>{Object.entries(relations).map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
       <label>展開の深さ<select value={depth} onChange={e => setDepth(Number(e.target.value))}>{[0,1,2,3,4].map(i => <option key={i}>{i}</option>)}</select></label>
@@ -208,7 +220,7 @@ function GraphPanel({runId, onEvidence, selectedEvidence}: Props) {
     </form>}
     {shown && <><div className="bz-legend">{Object.entries(statuses).map(([k,v]) => <span key={k} className={`bz-${k}`}>{v}</span>)}</div>
       {view?.truncated && <p className="bz-meta">表示上限に達しました。検索語や展開範囲を絞ってください。</p>}
-      {!shown.nodes.length ? <p className="bz-empty">{view ? '該当するノードがありません。' : 'まだノードはありません。業務概念またはルールを追加してください。'}</p> :
+      {!shown.nodes.length ? <p className="bz-empty">{scopeGraph ? 'この用例と固定版の根拠で結ばれた関係は、まだ登録されていません。' : view ? '該当するノードがありません。' : 'まだノードはありません。業務概念またはルールを追加してください。'}</p> :
         <Diagram data={shown} focus={focus} onFocus={setFocus}/>}
     </>}
     {selectedNode && <div className="bz-detail">

@@ -63,6 +63,7 @@ async function main() {
     await graph.getByRole('button',{name:edgeName,exact:true}).click();
     await graph.getByRole('button',{name:'原文を表示',exact:true}).click();
     await page.getByText('決済済みの場合のみ出荷可能',{exact:true}).waitFor();
+    await page.getByRole('dialog').getByRole('button',{name:'閉じる',exact:true}).click();
     await graph.getByRole('button',{name:'受注：業務概念',exact:true}).click();
     await graph.getByRole('button',{name:'このノードの周辺を展開',exact:true}).click();
     await graph.getByRole('button',{name:'全体表示',exact:true}).waitFor();

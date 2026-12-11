@@ -118,9 +118,23 @@ pub const PROFILES: &[TemplateProfile] = &[
             workflow:"業務の流れ" true, rules:"業務判断" true, exceptions:"例外時の対応" true,
             entry:"入口・入力" true, processing:"処理順・判定・分岐" true,
             data:"データ入出力・更新対象" true, transaction:"トランザクション・ロック" true,
-            failure:"失敗時の応答・復旧" true, regression:"保守時の回帰確認" true
+            failure:"失敗時の応答・復旧" true, regression:"保守時の回帰確認" true,
+            ruleIds:"共通ルール ID（カンマ区切り）" false
         ]
     ),
+    TemplateProfile {
+        profile_id: "business_rule",
+        label: "業務規則・共通判断",
+        sections: &[TemplateSection {
+            section_id: "主処理",
+            sheet: "業務規則",
+            fields: fields![
+                ruleId:"共通ルール ID" false,title:"ルール名" false,
+                scope:"適用範囲" false,condition:"発動条件" false,
+                outcome:"判断結果" false,exception:"例外" false
+            ],
+        }],
+    },
     TemplateProfile {
         profile_id: "screen_spec",
         label: "画面詳細設計",

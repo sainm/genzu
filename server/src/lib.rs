@@ -1,9 +1,12 @@
 pub mod archive;
 pub mod business_graph;
+pub mod coverage;
 mod delivery;
 pub mod document_extract;
 pub mod generation;
 pub mod handoff;
+pub mod project_profile;
+pub mod restoration;
 pub mod search_index;
 pub mod structure;
 pub mod vcs;
@@ -262,6 +265,10 @@ pub struct Run {
     pub project_id: String,
     pub state: String,
     pub input: NewRun,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_plan_revision: Option<String>,
 }
 
 #[derive(Clone)]
@@ -612,6 +619,8 @@ impl Repository {
             project_id: project.into(),
             state: "scope_frozen".into(),
             input,
+            case_id: None,
+            book_plan_revision: None,
         };
         write_json(&path, &run)?;
         Ok(run)

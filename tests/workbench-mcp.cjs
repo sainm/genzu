@@ -46,6 +46,7 @@ async function main() {
     const snap = await (await saved).json();
     assert.equal(snap.files.length, 2);
     assert.deepEqual(snap.excluded, [{sourceSetId: 'source-01', relativePath: 'legacy/old.java', reason: 'non_utf8_or_unreadable'}]);
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
     await page.getByText('取込記録・固定版 ID',{exact:true}).click();
     await page.getByText('索引対象外の資料 1 件').click();
     await page.getByText('source-01 / legacy/old.java', {exact: false}).waitFor();
@@ -58,6 +59,7 @@ async function main() {
     const runLink = await page.getByRole('link', {name: 'この Run のリンク'}).getAttribute('href');
     await page.goto(url + runLink);
     await page.getByRole('link', {name: 'この Run のリンク'}).waitFor();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'原文と根拠',exact:true}).click();
     await page.getByLabel('検索語').fill('RULE_ONLY_IN_EXCLUDED');
     await page.getByRole('button', {name: '検索', exact: true}).click();
     await page.getByText('索引済みの資料内で該当 0 件 · 除外 1 件は未検索').waitFor();
@@ -138,6 +140,7 @@ async function main() {
     assert.notEqual(agentRun.run.runId, run.runId);
     assert.equal(agentRun.workflow.state, 'scope_frozen');
     await page.goto(url + agentRun.runPath);
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
     await page.getByRole('link', {name: 'この Run のリンク'}).waitFor();
     assert.equal(await page.getByRole('link', {name: 'この Run のリンク'}).getAttribute('href'), `/?run=${agentRun.run.runId}#run`);
     await page.goto(url + runLink);

@@ -20,7 +20,7 @@ export type ArchiveSnapshot = {
   }[];
 };
 
-type Props = { busy: boolean; onImported: (snapshot: ArchiveSnapshot) => void; baseSnapshotId?: string };
+type Props = { busy: boolean; onImported: (snapshot: ArchiveSnapshot, merged: boolean) => void; baseSnapshotId?: string };
 
 export function ArchiveImport({ busy, onImported, baseSnapshotId }: Props) {
   const [archive, setArchive] = useState<File | null>(null);
@@ -67,7 +67,7 @@ export function ArchiveImport({ busy, onImported, baseSnapshotId }: Props) {
         throw new Error(data?.message ?? `ZIP の取込に失敗しました（HTTP ${response.status}）。`);
       }
       const snapshot: ArchiveSnapshot = data;
-      onImported(snapshot);
+      onImported(snapshot,merge);
       setReceipt(`ZIP を固定版として保存しました。索引 ${snapshot.files.length} 件、除外 ${snapshot.excluded?.length ?? 0} 件。`);
       const fileInput = form.querySelector<HTMLInputElement>('input[type="file"]');
       if (fileInput) fileInput.value = '';

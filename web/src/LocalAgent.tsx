@@ -113,3 +113,29 @@ export function LocalAgentHandoff({runId,snapshotId,stage}:{runId:string;snapsho
     </>}
   </section>;
 }
+
+export function LocalAgentRepair({runId,snapshotId,active,count}:{runId:string;snapshotId:string;active:boolean;count:number}) {
+  const [message,setMessage]=useState('');
+  if(!/^[a-f0-9]{64}$/.test(runId)|| !/^[a-f0-9]{64}$/.test(snapshotId))return null;
+  const prompt=[
+    'Genzu の差戻し・留保箇所のみ、この固定 Run で再調査してください。',
+    `Run ID: ${runId}`, `Snapshot ID: ${snapshotId}`,
+    'まず genzu_get_generation_guide の revisionRepair と genzu_get_run の指摘を取得し、固定版と対象を確認してください。',
+    'genzu_claim_run で試行を取得し、genzu_submit_draft には revisionRepair.statementIds 内の修正した記述だけを元の ID で提出してください。ほかの記述と承認は変更しないでください。',
+    '再実行のため新しい Run や固定版を作らず、根拠が不足する場合は未確認として返してください。',
+  ].join('\n');
+  const query=`prompt=${encodeURIComponent(prompt)}`;
+  async function copy() {
+    try {await navigator.clipboard.writeText(prompt);setMessage('再調査の依頼をコピーしました。');}
+    catch {setMessage('コピーできませんでした。下の依頼文を選択してください。');}
+  }
+  return <section className="la-handoff" aria-label="差戻し・留保の再調査">
+    <h3>同じ固定版で再調査</h3>
+    {active?<p role="status">Agent が再調査を取得しました。草案が戻るまでこのページで確認できます。</p>:<>
+      <p>差戻し・留保の {count} 件が対象です。確認済みの他の記述は、この依頼では変更しません。</p>
+      <div className="la-launch"><a className="la-action" href={`vscode://agents/new?${query}`}>Copilot で再調査する</a>
+        <a className="la-action la-secondary" href={`codex://threads/new?${query}`}>Codex で再調査する</a></div>
+      <details><summary>Agent が開けないとき</summary><button type="button" className="secondary" onClick={()=>void copy()}>再調査の依頼をコピー</button><pre>{prompt}</pre>{message&&<p role="status">{message}</p>}</details>
+    </>}
+  </section>;
+}

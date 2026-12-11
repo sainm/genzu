@@ -27,6 +27,7 @@ async function main() {
     const base64 = await readFile(path.join(__dirname,'fixtures/docs_legacy_xls.b64'),'utf8');
     await page.getByLabel('設計資料を直接取り込む', {exact:true}).setInputFiles({name:'旧設計.xls',mimeType:'application/vnd.ms-excel',buffer:Buffer.from(base64,'base64')});
     await page.getByText('設計資料を固定版に保存しました。抽出位置から根拠を確認できます。', {exact:true}).waitFor();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'原文と根拠',exact:true}).click();
     await page.getByLabel('検索語').fill('支払確認済み');
     await page.getByRole('button',{name:'検索',exact:true}).click();
     await page.getByRole('button',{name:/旧設計.xls:1/}).click();

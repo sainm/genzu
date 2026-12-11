@@ -35,6 +35,7 @@ if(!git&&!svn)throw Error('Set GENZU_TEST_GIT_URL and/or GENZU_TEST_SVN_URL to a
    assert.deepEqual(await (await page.request.get(server+'/api/v1/projects/workspace/snapshots',{headers})).json(),[]);
    for(const [label,source,old] of [['Git',git,process.env.GENZU_TEST_GIT_REVISION],['SVN',svn,process.env.GENZU_TEST_SVN_REVISION]]){
      if(!source)continue;
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
      await form.getByRole('radio',{name:label,exact:true}).check();
      await urlField.fill(source);
      const exact=form.getByLabel(label==='Git'?'Git コミット ID（指定する場合）':'SVN リビジョン（指定する場合）');
@@ -55,6 +56,7 @@ if(!git&&!svn)throw Error('Set GENZU_TEST_GIT_URL and/or GENZU_TEST_SVN_URL to a
      assert.equal(origin.resolvedFrom.url,source);
      if(label==='Git')assert.ok(origin.resolvedFrom.branch);
      assert.equal(await page.getByText(origin.revision,{exact:true}).isVisible(),false);
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
      await page.getByText('バージョン詳細',{exact:true}).click();
      assert.equal(await page.getByText(origin.revision,{exact:true}).isVisible(),true);
      if(old){
@@ -63,6 +65,7 @@ if(!git&&!svn)throw Error('Set GENZU_TEST_GIT_URL and/or GENZU_TEST_SVN_URL to a
        assert.equal(pinned.vcsOrigins[0].revision,old);
        const previous=await (await page.request.get(server+'/api/v1/projects/workspace/snapshots/'+latest.snapshotId,{headers})).json();
        assert.equal(previous.vcsOrigins[0].revision,origin.revision);
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
        await advanced.click();
      }
      console.log(label,origin.revision,latest.files.length+' files');

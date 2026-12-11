@@ -32,8 +32,15 @@ async function main() {
     let snapshot;
 
     await page.route(`**${API}/runs`,async route=>{
-      if (route.request().method()==='POST') runs++;
-      await route.continue();
+      if (route.request().method()==='POST') {
+        runs++;
+        // This legacy recovery test isolates the generation retry. The separate
+        // restoration-studio test exercises the managed request and plan revision.
+        const {studio,...legacy}=route.request().postDataJSON();
+        assert.deepEqual(studio.sourceSetIds,['source-01']);
+        return route.continue({postData:JSON.stringify(legacy)});
+      }
+      return route.continue();
     });
     await page.route(`**${API}/runs/*/generation`,async route=>{
       const req=route.request();
@@ -66,6 +73,7 @@ async function main() {
       }});
     });
     await page.goto(base);
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'Agent 連携',exact:true}).click();
     const setup = page.getByRole('region',{name:'ローカル Agent で実行',exact:true});
     await setup.getByText('GitHub Copilot',{exact:true}).waitFor();
     await setup.getByText('Codex',{exact:true}).waitFor();
@@ -81,6 +89,7 @@ async function main() {
     assert.equal((await page.request.get(setupEndpoint)).status(),403);
     assert.equal((await page.request.get(setupEndpoint,{headers:{'X-Genzu-Local':'1','Origin':'https://outside.invalid'}})).status(),403);
     await setup.getByText('初回だけ：この PC の Genzu MCP を登録',{exact:true}).click();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
     await page.getByRole('tab',{name:'フォルダー・ファイル',exact:true}).click();
     await page.getByText('取得済みファイルの版を手入力する（任意）',{exact:true}).click();
     await page.getByLabel('ファイルを追加',{exact:true}).setInputFiles({name:'業務ルール.md',mimeType:'text/plain',buffer:Buffer.from('業務を記録する。\n')});
@@ -91,7 +100,7 @@ async function main() {
     await page.getByRole('button',{name:'固定版として保存',exact:true}).click();
     const ctx = page.request;
     const headers={'X-Genzu-Local':'1'};
-    await page.getByText(/2 件を索引済み/).waitFor();
+    await page.locator('#profile').getByRole('heading',{name:'システム鳥瞰と生成計画',exact:true}).waitFor();
     const [snapshotId]=await (await ctx.get(base+API+'/snapshots',{headers})).json();
     snapshot=await (await ctx.get(base+API+'/snapshots/'+snapshotId,{headers})).json();
     await page.getByText('資料群を絞る（指定なしは全体）',{exact:true}).click();

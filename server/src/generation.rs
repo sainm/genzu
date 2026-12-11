@@ -205,8 +205,75 @@ pub(crate) fn validate_use_cases(rows: &[Statement]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn case_rule_ids(row: &Statement) -> impl Iterator<Item = &str> {
+    row.fields
+        .as_ref()
+        .and_then(|fields| fields.get("ruleIds"))
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+pub(crate) fn business_rule_id(row: &Statement) -> Option<&str> {
+    (row.profile_id == "business_rule")
+        .then(|| row.fields.as_ref()?.get("ruleId").map(String::as_str))?
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+fn canonical_rule_id(id: &str) -> bool {
+    id.len() <= 40
+        && id.strip_prefix("BR-").is_some_and(|v| {
+            v.split('-').all(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+        })
+}
+fn validate_rule_links(rows: &[Statement]) -> Result<()> {
+    let mut rules = BTreeMap::new();
+    for row in rows {
+        if let Some(id) = business_rule_id(row) {
+            if !canonical_rule_id(id) || rules.insert(id, row).is_some() {
+                return Err(Error::Invalid(
+                    "共通ルール ID は重複しない BR- 形式にしてください",
+                ));
+            }
+            if row.status == Status::Observed
+                && (row.source_refs.is_empty()
+                    || row.fields.as_ref().is_none_or(|f| {
+                        ["title", "scope", "condition", "outcome"]
+                            .iter()
+                            .any(|field| f.get(*field).is_none_or(|v| v.trim().is_empty()))
+                    }))
+            {
+                return Err(Error::Invalid(
+                    "観測済みの共通ルールには名称・範囲・条件・結果・根拠が必要です",
+                ));
+            }
+        }
+    }
+    for row in rows.iter().filter(|r| r.profile_id == "use_case") {
+        let mut seen = BTreeSet::new();
+        for id in case_rule_ids(row) {
+            if !seen.insert(id)
+                || seen.len() > 30
+                || rules.get(id).is_none_or(|rule| {
+                    row.status == Status::Observed && rule.status != Status::Observed
+                })
+            {
+                return Err(Error::Invalid(
+                    "用例の共通ルール参照が重複、存在しない、または未確認です",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_dual_draft(rows: &[Statement]) -> Result<()> {
     validate_use_cases(rows)?;
+    validate_rule_links(rows)?;
     for profile in ["book_overview", "technical_overview"] {
         let matches = rows
             .iter()
@@ -565,11 +632,21 @@ impl Repository {
                     .map(|f| f.source_set_id.clone()),
             )
             .collect();
+        let frozen_plan = self.frozen_plan(project, id)?;
         let requested: BTreeSet<_> = if input.source_set_ids.is_empty() {
-            available.clone()
+            frozen_plan.as_ref().map_or_else(
+                || available.clone(),
+                |plan| plan.source_set_ids.iter().cloned().collect(),
+            )
         } else {
             input.source_set_ids.into_iter().collect()
         };
+        if frozen_plan
+            .as_ref()
+            .is_some_and(|plan| !plan.source_set_ids.iter().eq(requested.iter()))
+        {
+            return Err(Error::Conflict);
+        }
         if !requested.is_subset(&available) || requested.is_empty() {
             return Err(Error::Invalid("固定版に存在するソース群を指定してください"));
         }
@@ -593,15 +670,78 @@ impl Repository {
         }
         let mut groups: BTreeMap<_, Vec<&FileMeta>> = BTreeMap::new();
         let mut unclassified = Vec::new();
+        // Managed Runs use the same catalog that the user saw. Lexical discoveries
+        // outside that catalog still go to internal analysis, not an unapproved book.
+        let adopted = frozen_plan.as_ref().map(|plan| {
+            plan.catalog["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["status"].as_str() == Some("adopted"))
+                .filter_map(|row| row["catalogId"].as_str().map(|id| (id, row)))
+                .collect::<BTreeMap<_, _>>()
+        });
+        let catalog_profile = |profile| match profile {
+            "screen_spec" | "screen_transition" => Some("screen"),
+            "api_spec" => Some("api"),
+            "database" | "er" => Some("data"),
+            "batch" => Some("batch"),
+            "report" => Some("report"),
+            "interface" => Some("external_interface"),
+            _ => None,
+        };
         for f in &selected {
             let text = self.content(project, f)?;
-            let profiles = classify(f, &text);
+            let mut profiles = classify(f, &text);
+            if let Some(adopted) = &adopted {
+                let initial = profiles.len();
+                profiles.retain(|id| {
+                    catalog_profile(id).is_none_or(|catalog_id| adopted.contains_key(catalog_id))
+                });
+                if profiles.len() < initial && !profiles.contains(&"implementation_map") {
+                    profiles.push("implementation_map");
+                }
+            }
             if profiles.is_empty() {
                 unclassified.push(*f);
             } else {
                 for profile in profiles {
                     groups.entry(profile).or_default().push(*f);
                 }
+            }
+        }
+        if let Some(adopted) = &adopted {
+            let by_id: BTreeMap<_, _> = selected
+                .iter()
+                .map(|f| (f.source_id.as_str(), *f))
+                .collect();
+            for (catalog_id, template) in [
+                ("screen", "screen_spec"),
+                ("event", "screen_spec"),
+                ("api", "api_spec"),
+                ("data", "database"),
+                ("batch", "batch"),
+                ("report", "report"),
+                ("external_interface", "interface"),
+                ("important_class", "implementation_map"),
+            ] {
+                let Some(item) = adopted.get(catalog_id) else {
+                    continue;
+                };
+                let target = groups.entry(template).or_default();
+                for source in item["evidence"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r["sourceId"].as_str().and_then(|id| by_id.get(id)))
+                {
+                    if !target.iter().any(|f| f.source_id == source.source_id) {
+                        target.push(source);
+                    }
+                }
+                target.sort_unstable_by(|a, b| {
+                    (&a.source_set_id, &a.relative_path).cmp(&(&b.source_set_id, &b.relative_path))
+                });
             }
         }
         // An unrecognized file is visible and gets its own triage unit, never dropped.

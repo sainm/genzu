@@ -18,10 +18,13 @@ use genzu::{
     business_graph::{Graph, GraphQuery, GraphResult, SaveGraph},
     generation::{GenerationView, StartGeneration},
     handoff::OutputKind,
+    restoration::{
+        AddSnapshot, Case, CaseView, FrozenPlan, IssuedDelivery, NewCase, StudioSelection,
+    },
     workflow::{Change, ReviewInput, Submit, Workflow},
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{env, io, net::Ipv4Addr, path::PathBuf};
 use tokio::net::TcpListener;
 
@@ -153,12 +156,141 @@ async fn indexed_search(
 ) -> Api<genzu::search_index::IndexedSearchPage> {
     work(move || a.repo.indexed_search(&p, &id, req)).await
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RunRequest {
+    snapshot_id: String,
+    target: String,
+    idempotency_key: String,
+    studio: Option<StudioSelection>,
+}
 async fn create_run(
     State(a): State<App>,
     Path(p): Path<String>,
-    Json(x): Json<NewRun>,
+    Json(x): Json<RunRequest>,
 ) -> Api<Run> {
-    work(move || a.repo.create_run(&p, x)).await
+    let input = NewRun {
+        snapshot_id: x.snapshot_id,
+        target: x.target,
+        idempotency_key: x.idempotency_key,
+    };
+    work(move || match x.studio {
+        Some(selection) => a.repo.create_studio_run(&p, input, selection),
+        None => a.repo.create_run(&p, input),
+    })
+    .await
+}
+async fn project_profile(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+) -> Api<Value> {
+    work(move || {
+        let snap = a.repo.snapshot(&p, &id)?;
+        let groups: std::collections::BTreeSet<_> = snap
+            .files
+            .iter()
+            .map(|f| f.source_set_id.clone())
+            .chain(
+                snap.excluded
+                    .iter()
+                    .flatten()
+                    .map(|f| f.source_set_id.clone()),
+            )
+            .collect();
+        let mut value = serde_json::to_value(a.repo.project_profile(&p, &id)?)
+            .map_err(|_| Error::Unavailable)?;
+        let revision = genzu::restoration::plan_hash(
+            &id,
+            &groups.into_iter().collect::<Vec<_>>(),
+            &value["plan"],
+        )?;
+        value["bookPlanRevision"] = json!(revision);
+        Ok(value)
+    })
+    .await
+}
+async fn create_case(
+    State(a): State<App>,
+    Path(p): Path<String>,
+    Json(x): Json<NewCase>,
+) -> Api<Case> {
+    work(move || a.repo.create_case(&p, x)).await
+}
+async fn list_cases(State(a): State<App>, Path(p): Path<String>) -> Api<Vec<Case>> {
+    work(move || a.repo.list_cases(&p)).await
+}
+async fn case_view(State(a): State<App>, Path((p, id)): Path<(String, String)>) -> Api<CaseView> {
+    work(move || a.repo.case_view(&p, &id)).await
+}
+async fn case_snapshot(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<AddSnapshot>,
+) -> Api<CaseView> {
+    work(move || a.repo.add_case_snapshot(&p, &id, &x.snapshot_id)).await
+}
+async fn book_plan(State(a): State<App>, Path((p, id)): Path<(String, String)>) -> Api<FrozenPlan> {
+    work(move || a.repo.frozen_plan(&p, &id)?.ok_or(Error::Missing)).await
+}
+async fn coverage(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+) -> Api<genzu::coverage::Coverage> {
+    work(move || a.repo.coverage(&p, &id)).await
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LimitedDelivery {
+    revision: u64,
+    use_case_ids: Vec<String>,
+}
+async fn limited_delivery(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<LimitedDelivery>,
+) -> std::result::Result<Response, ApiError> {
+    let (bytes, receipt) = tokio::task::spawn_blocking(move || {
+        let bytes = a
+            .repo
+            .limited_delivery(&p, &id, x.revision, x.use_case_ids)?;
+        let receipt = a
+            .repo
+            .retain_delivery(&p, &id, x.revision, "limited", &bytes)?;
+        Ok::<_, Error>((bytes, receipt))
+    })
+    .await
+    .map_err(|_| ApiError(Error::Unavailable))?
+    .map_err(ApiError)?;
+    Ok(issued_zip(bytes, "genzu-limited-handoff.zip", receipt))
+}
+async fn issued_deliveries(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+) -> Api<Vec<IssuedDelivery>> {
+    work(move || a.repo.issued_deliveries(&p, &id)).await
+}
+async fn download_issued(
+    State(a): State<App>,
+    Path((p, id, delivery)): Path<(String, String, String)>,
+) -> std::result::Result<Response, ApiError> {
+    let (receipt, bytes) =
+        tokio::task::spawn_blocking(move || a.repo.download_issued(&p, &id, &delivery))
+            .await
+            .map_err(|_| ApiError(Error::Unavailable))?
+            .map_err(ApiError)?;
+    let name = if receipt.mode == "limited" {
+        "genzu-limited-handoff.zip"
+    } else {
+        "genzu-handoff.zip"
+    };
+    Ok(issued_zip(bytes, name, Some(receipt)))
+}
+fn issued_zip(bytes: Vec<u8>, name: &str, receipt: Option<IssuedDelivery>) -> Response {
+    let mut response = zip_response(bytes, name);
+    if let Some(id) = receipt.and_then(|r| HeaderValue::from_str(&r.delivery_id).ok()) {
+        response.headers_mut().insert("x-genzu-delivery-id", id);
+    }
+    response
 }
 async fn run(State(a): State<App>, Path((p, id)): Path<(String, String)>) -> Api<Run> {
     work(move || a.repo.run(&p, &id)).await
@@ -282,6 +414,13 @@ async fn review(
 ) -> Api<Workflow> {
     work(move || a.repo.review(&p, &id, x)).await
 }
+async fn review_increment(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<ReviewInput>,
+) -> Api<Workflow> {
+    work(move || a.repo.review_increment(&p, &id, x)).await
+}
 async fn cancel(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
@@ -309,9 +448,17 @@ async fn export(
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
     let is_handoff = matches!(q.kind, OutputKind::Handoff);
-    let bytes = tokio::task::spawn_blocking(move || {
-        a.repo
-            .delivery(&p, &id, q.revision, q.kind, q.graph_revision)
+    let (bytes, receipt) = tokio::task::spawn_blocking(move || {
+        let bytes = a
+            .repo
+            .delivery(&p, &id, q.revision, q.kind, q.graph_revision)?;
+        let receipt = if is_handoff {
+            a.repo
+                .retain_delivery(&p, &id, q.revision, "formal", &bytes)?
+        } else {
+            None
+        };
+        Ok::<_, Error>((bytes, receipt))
     })
     .await
     .map_err(|_| ApiError(Error::Unavailable))?
@@ -321,7 +468,10 @@ async fn export(
     } else {
         "genzu-draft.zip"
     };
-    Ok((
+    Ok(issued_zip(bytes, name, receipt))
+}
+fn zip_response(bytes: Vec<u8>, name: &str) -> Response {
+    (
         [
             (header::CONTENT_TYPE, "application/zip"),
             (
@@ -331,7 +481,7 @@ async fn export(
         ],
         Body::from(bytes),
     )
-        .into_response())
+        .into_response()
 }
 async fn graph(
     State(a): State<App>,
@@ -456,6 +606,19 @@ async fn main() -> io::Result<()> {
         )
         .route("/api/v1/projects/{project}/snapshots/{id}", get(snapshot))
         .route(
+            "/api/v1/projects/{project}/snapshots/{id}/project-profile",
+            get(project_profile),
+        )
+        .route(
+            "/api/v1/projects/{project}/cases",
+            get(list_cases).post(create_case),
+        )
+        .route("/api/v1/projects/{project}/cases/{id}", get(case_view))
+        .route(
+            "/api/v1/projects/{project}/cases/{id}/snapshots",
+            post(case_snapshot),
+        )
+        .route(
             "/api/v1/projects/{project}/snapshots/{id}/read",
             post(evidence),
         )
@@ -478,6 +641,26 @@ async fn main() -> io::Result<()> {
         .route("/api/v1/projects/{project}/runs", post(create_run))
         .route("/api/v1/projects/{project}/runs/{id}", get(run))
         .route(
+            "/api/v1/projects/{project}/runs/{id}/book-plan",
+            get(book_plan),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/coverage",
+            get(coverage),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/deliveries/limited",
+            post(limited_delivery),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/deliveries",
+            get(issued_deliveries),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/deliveries/{delivery}/download",
+            get(download_issued),
+        )
+        .route(
             "/api/v1/projects/{project}/archive/{source_set}",
             post(archive).layer(DefaultBodyLimit::max(MAX_ARCHIVE_BYTES)),
         )
@@ -499,6 +682,10 @@ async fn main() -> io::Result<()> {
         )
         .route("/api/v1/projects/{project}/runs/{id}/draft", post(draft))
         .route("/api/v1/projects/{project}/runs/{id}/review", post(review))
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/review-decisions",
+            post(review_increment),
+        )
         .route("/api/v1/projects/{project}/runs/{id}/cancel", post(cancel))
         .route("/api/v1/projects/{project}/runs/{id}/reopen", post(reopen))
         .route("/api/v1/projects/{project}/runs/{id}/export", get(export))

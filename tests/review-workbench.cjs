@@ -53,8 +53,11 @@ async function main() {
     await first.getByLabel('記述の状態').selectOption('observed');
     await review.getByRole('button', { name: '草案を保存' }).click();
     await review.getByRole('alert').filter({ hasText: '原文の根拠を添えて' }).waitFor();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'原文と根拠',exact:true}).click();
+    await page.getByText('ファイルを指定して開く',{exact:true}).click();
     await page.getByLabel('原文ファイル').selectOption(snap.files[0].sourceId);
     await page.getByRole('button', { name: '原文を開く' }).click();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'証拠・文書レビュー',exact:true}).click();
     await first.getByRole('button', { name: '表示中の原文を根拠に追加' }).click();
     await review.getByRole('button', { name: '記述を追加' }).click();
 

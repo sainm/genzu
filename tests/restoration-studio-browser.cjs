@@ -1,0 +1,147 @@
+// Chromium checks the v0.4 UI even against older binaries: the new APIs are
+// intercepted as a test fixture. Import, immutable source quote, and static Web
+// serving use the actual server. Shirube exercises the integrated real APIs.
+const assert = require('node:assert/strict');
+const { chromium } = require('playwright');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const { createInterface } = require('node:readline');
+const { mkdtemp, rm } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
+const ROOT=path.join(__dirname,'..');
+const API='/api/v1/projects/workspace';
+const pin='2'.repeat(64), runId='4'.repeat(64), caseId='8'.repeat(64);
+const clickNav=(page,name)=>page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name,exact:true}).click();
+async function main(){
+  const data=await mkdtemp(path.join(tmpdir(),'genzu-studio-v04-'));
+  const server=spawn(path.join(ROOT,'server','target','debug',process.platform==='win32'?'genzu.exe':'genzu'),[],
+    {cwd:ROOT,env:{...process.env,GENZU_PORT:'0',GENZU_DATA_DIR:data},stdio:['ignore','pipe','inherit']});
+  let browser;
+  try{
+    const [line]=await once(createInterface({input:server.stdout}),'line');
+    const origin=line.replace('Genzu: ','');
+    browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN || undefined,args:['--no-sandbox']});
+    const page=await browser.newPage({viewport:{width:1240,height:820}});
+    page.setDefaultTimeout(7000);
+    const pageErrors=[];
+    page.on('pageerror',e=>pageErrors.push(e.message));
+    let snapshot, profileRequests=0, started=0, reviewed=0, limited=0;
+    let run, generation, workflow;
+    await page.route(`**${API}/snapshots`, async route=>{
+      if(route.request().method()!=='POST')return route.continue();
+      const res=await route.fetch();
+      snapshot=await res.json();
+      return route.fulfill({response:res});
+    });
+    await page.route(`**${API}/snapshots/*/project-profile`, route=>{
+      profileRequests++;
+      const f=snapshot.files[0];
+      const evidence=[{sourceId:f.sourceId,relativePath:f.relativePath,startLine:1,endLine:1}];
+      return route.fulfill({json:{
+        snapshotId:snapshot.snapshotId,scannerVersion:'ui-test',status:'ready',
+        coverage:{indexedCount:1,excludedCount:0,unclassifiedCount:0,unavailableCount:0},
+        fileKinds:[{kind:'build',count:1}],modules:[{moduleId:'app',label:'application',path:'.',roles:['build'],sourceCount:1}],
+        claims:[{claimId:'test',kind:'build',label:'Gradle の設定',status:'declared',evidence}],
+        plan:{catalogVersion:'v0.4',entries:[
+          {catalogId:'system',book:'technical',title:'システム構成',status:'adopted',reason:'ビルド定義から判定',evidence},
+          {catalogId:'batch',book:'technical',title:'バッチ処理設計書',status:'pending',reason:'ジョブ設定未確認',evidence:[]}
+        ]},bookPlanRevision:pin
+      }});
+    });
+    await page.route(`**${API}/runs`, route=>{
+      if(route.request().method()!=='POST')return route.continue();
+      started++;
+      const req=route.request().postDataJSON();
+      assert.deepEqual(req.studio,{sourceSetIds:[],planRevision:pin});
+      run={runId,caseId,bookPlanRevision:pin,input:{snapshotId:snapshot.snapshotId,target:req.target},state:'scope_frozen'};
+      return route.fulfill({json:run});
+    });
+    await page.route(`**${API}/runs/${runId}`, route=>route.fulfill({json:run}));
+    await page.route(`**${API}/runs/${runId}/generation`, route=>{
+      if(route.request().method()==='POST'){
+        const src=snapshot.files[0].sourceId;
+        generation={runId,snapshotId:snapshot.snapshotId,phase:'assembled',units:[],scope:{sourceSetIds:['source-01'],indexedCount:1,excludedCount:0}};
+        workflow={runId,snapshotId:snapshot.snapshotId,revision:6,state:'review_ready',
+          draft:{origin:'generated',statements:[
+            {id:'ship-1',profileId:'use_case',sectionId:'main',text:'受注を引継ぐ',status:'observed',fields:{useCaseId:'UC-SHIP-01',title:'受注を引継ぐ',rules:'出荷可能な場合に引継ぐ',entry:'POST /ship'},sourceRefs:[{sourceId:src,startLine:1,endLine:1,evidenceId:'a'.repeat(64),side:'implementation'}]},
+            {id:'other-2',profileId:'use_case',sectionId:'main',text:'別用例',status:'unresolved',fields:{useCaseId:'UC-OTHER-02',title:'別用例',entry:'POST /other'},sourceRefs:[]},
+          ]}};
+      }
+      return generation?route.fulfill({json:generation}):route.fulfill({status:404,json:{}});
+    });
+    await page.route(`**${API}/runs/${runId}/workflow`,route=>workflow?route.fulfill({json:workflow}):route.fulfill({status:404,json:{}}));
+    await page.route(`**${API}/runs/${runId}/graph`,route=>route.fulfill({json:{runId,snapshotId:snapshot.snapshotId,revision:0,nodes:[],edges:[]}}));
+    await page.route(`**${API}/runs/${runId}/coverage`,route=>route.fulfill({json:{
+      runId,snapshotId:snapshot.snapshotId,revision:workflow.revision,formalAllowed:false,limitedAllowed:reviewed>0,reasons:['別用例は根拠不足'],
+      rows:[{useCaseId:'UC-SHIP-01',title:'受注を引継ぐ',status:reviewed?'confirmed':'review_pending',evidenceCount:1,profileId:'use_case',statementId:'ship-1'},
+        {useCaseId:'UC-OTHER-02',title:'別用例',status:'unresolved',evidenceCount:0,profileId:'use_case',statementId:'other-2'}],
+    }}));
+    await page.route(`**${API}/runs/${runId}/review-decisions`,route=>{
+      const req=route.request().postDataJSON();
+      assert(req.idempotencyKey);
+      assert.equal(req.expectedRevision,6);
+      assert.deepEqual(req.decisions,[{statementId:'ship-1',decision:'confirmed'}]);
+      reviewed++;
+      workflow={...workflow,revision:7,review:{reviewer:req.reviewer,decisions:req.decisions}};
+      return route.fulfill({json:workflow});
+    });
+    await page.route(`**${API}/runs/${runId}/deliveries/limited`,route=>{
+      assert.deepEqual(route.request().postDataJSON(),{revision:7,useCaseIds:['UC-SHIP-01']});
+      limited++;
+      return route.fulfill({status:200,contentType:'application/zip',body:Buffer.from('local test zip response')});
+    });
+    await page.goto(origin);
+    assert.equal(await page.getByRole('heading',{name:'ソースを取り込む'}).count(),1);
+    await page.getByRole('tab',{name:'フォルダー・ファイル',exact:true}).click();
+    await page.getByLabel('ファイルを追加').setInputFiles({name:'build.gradle.kts',mimeType:'text/plain',buffer:Buffer.from('plugins { java }\n')});
+    await page.getByRole('button',{name:'固定版として保存',exact:true}).click();
+    await page.getByRole('heading',{name:'システム鳥瞰と生成計画',exact:true}).waitFor();
+    await page.getByText('Gradle の設定',{exact:true}).click();
+    assert(profileRequests>=1);
+    assert.equal(new URL(page.url()).hash,'#profile');
+    assert.equal(await page.getByRole('heading',{name:'ソースを取り込む'}).count(),0);
+    await page.getByRole('button',{name:/build.gradle.kts.*1–1 行を表示/}).click();
+    const quote=page.getByRole('dialog');
+    await quote.getByText('plugins { java }',{exact:true}).waitFor();
+    await quote.getByRole('button',{name:'閉じる',exact:true}).click();
+    await page.getByText('バッチ処理設計書',{exact:true}).click();
+    await page.getByText('ジョブ設定未確認',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'設計書一式の作成を始める',exact:true}).click();
+    await page.getByRole('link',{name:'一式の草案を開く',exact:true}).click();
+    assert.equal(started,1);
+    await page.getByRole('button',{name:'UC-SHIP-01 · 受注を引継ぐ',exact:true}).click();
+    await page.getByRole('button',{name:'システム詳細設計書を表示',exact:true}).click();
+    await page.getByText('POST /ship',{exact:true}).waitFor();
+    assert.equal(await page.getByText('POST /other',{exact:true}).count(),0);
+    await page.getByRole('button',{name:'この用例の関係グラフ',exact:true}).click();
+    await page.getByText('この用例と固定版の根拠で結ばれた関係は、まだ登録されていません。',{exact:true}).waitFor();
+    await page.getByRole('link',{name:'同じ用例の照合に戻る',exact:true}).click();
+    await page.getByText('POST /ship',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'照合を開始',exact:true}).click();
+    await page.getByLabel('処置',{exact:true}).selectOption('confirmed');
+    await page.getByLabel('確認者名').fill('テスト担当');
+    await page.getByRole('checkbox',{name:'原文と留保の内容を照合しました。',exact:true}).check();
+    await page.getByRole('button',{name:'入力した判断を保存',exact:true}).click();
+    await page.getByText('保存済みの確認者：テスト担当',{exact:true}).waitFor();
+    assert.equal(reviewed,1);
+    await clickNav(page,'引継ぎパッケージ');
+    await page.getByText('限定交付可能',{exact:true}).waitFor();
+    assert.equal(await page.getByRole('button',{name:'正式交付 ZIP',exact:true}).isDisabled(),true);
+    await page.getByRole('checkbox',{name:'UC-SHIP-01 · 受注を引継ぐ',exact:true}).check();
+    const download=page.waitForEvent('download');
+    await page.getByRole('button',{name:'限定交付 ZIP',exact:true}).click();
+    await download;
+    assert.equal(limited,1);
+    await page.setViewportSize({width:390,height:850});
+    const panel=await page.locator('#deliver').boundingBox();
+    assert(panel.x>=0 && panel.x+panel.width<=390);
+    assert.deepEqual(pageErrors,[]);
+    console.log('Passed: auto overview, catalog plan, exact evidence, one run, use-case workspace focus, incremental review and gated limited delivery.');
+  }finally{
+    await browser?.close();
+    if(server.exitCode===null&&server.signalCode===null){const exit=once(server,'exit');server.kill();await exit;}
+    await rm(data,{recursive:true,force:true});
+  }
+}
+main().catch(e=>{console.error(e);process.exitCode=1});

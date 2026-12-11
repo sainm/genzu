@@ -43,7 +43,8 @@ async function main() {
     const button = page.getByRole('button', { name: 'ZIP を取り込む' });
     await file.setInputFiles(zip);
     await button.click();
-    await page.getByText('ZIP を固定版として保存しました。索引 1 件、除外 1 件。').waitFor();
+    await page.getByRole('status').getByText('ZIP の資料を固定版に保存しました。',{exact:true}).waitFor();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
     await page.getByText('取込記録・固定版 ID',{exact:true}).click();
     await page.getByText('索引対象外の資料 1 件', { exact: true }).click();
     await page.getByText('archive-01 / 設計/発送.txt', { exact: false }).waitFor();
@@ -51,18 +52,20 @@ async function main() {
     await encoding.check();
     await file.setInputFiles(zip);
     await button.click();
-    await page.getByText('ZIP を固定版として保存しました。索引 2 件、除外 0 件。').waitFor();
-    assert.ok(await encoding.isChecked());
+    await page.getByRole('status').getByText('ZIP の資料を固定版に保存しました。',{exact:true}).waitFor();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'原文と根拠',exact:true}).click();
     await page.getByLabel('検索語').fill('出荷条件');
     await page.getByRole('button', { name: '検索', exact: true }).click();
     await page.getByText('出荷条件：保留', { exact: true }).waitFor();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
     const merge = page.getByLabel('選択中の固定版に資料群を加える（新しい固定版）');
     assert.equal(await merge.isChecked(), false, 'merging must be opt-in');
     await page.getByLabel('ZIP のソース群 ID').fill('archive-02');
     await merge.check();
     await file.setInputFiles(zip);
     await button.click();
-    await page.getByText('ZIP を固定版として保存しました。索引 4 件、除外 0 件。').waitFor();
+    await page.getByRole('status').getByText('ZIP の資料を固定版に保存しました。',{exact:true}).waitFor();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
     assert.equal(await merge.isChecked(), false);
 
     await page.getByRole('tab',{name:'フォルダー・ファイル',exact:true}).click();
@@ -78,10 +81,12 @@ async function main() {
     await folderScope.getByText('1 件を準備中',{exact:true}).waitFor();
     await folderScope.getByRole('button',{name:'固定版として保存'}).click();
     await page.getByRole('status').getByText('固定版を保存しました。',{exact:true}).waitFor();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
     await page.locator('.vcs-origins li').filter({hasText:'source-01 / SVN'}).waitFor();
     await page.getByText('バージョン詳細',{exact:true}).click();
     await page.getByText('123',{exact:true}).waitFor();
     await page.reload();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
     await page.getByText('保存済みの固定版を開く',{exact:true}).click();
     const saved=page.getByLabel('保存済みスナップショット');
     await saved.locator('option').nth(4).waitFor({state:'attached'});
@@ -93,6 +98,7 @@ async function main() {
     }
     assert.ok(svnId);
     await saved.selectOption(svnId);
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
     await page.getByText('バージョン詳細',{exact:true}).click();
     await page.getByText('123',{exact:true}).waitFor();
     assert.deepEqual(pageErrors, []);

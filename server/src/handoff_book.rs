@@ -91,7 +91,13 @@ impl Edition {
             Self::Legacy => true,
             Self::Business => matches!(
                 key,
-                "useCaseId" | "businessBasis" | "actors" | "workflow" | "rules" | "exceptions"
+                "useCaseId"
+                    | "businessBasis"
+                    | "actors"
+                    | "workflow"
+                    | "rules"
+                    | "exceptions"
+                    | "ruleIds"
             ),
             Self::Technical => matches!(
                 key,
@@ -102,6 +108,7 @@ impl Edition {
                     | "transaction"
                     | "failure"
                     | "regression"
+                    | "ruleIds"
             ),
         }
     }
@@ -137,6 +144,7 @@ impl<'a> Book<'a> {
                 "読み方".into(),
                 match p.kind {
                     OutputKind::Draft => "照合前の草案です。根拠をレビューしてから利用してください。",
+                    OutputKind::Handoff if p.is_limited() => "限定交付：指定された確認済み用例のみです。範囲外の設計・調査は確定しません。",
                     OutputKind::Handoff => "レビュー済みの内容です。未確認・採用外・資料範囲の留保は本文と区別しています。",
                 }.into(),
             ],
@@ -149,7 +157,7 @@ impl<'a> Book<'a> {
                     && included(s, reviews.get(s.id.as_str()).copied(), p.kind)
             })
             .collect();
-        for (key, label, _) in edition.fields() {
+        for (key, label, _) in edition.fields().iter().filter(|_| !p.is_limited()) {
             let texts = approved_overview
                 .iter()
                 .filter_map(|s| s.fields.get(*key).filter(|x| !x.trim().is_empty()))
@@ -389,7 +397,11 @@ impl<'a> Book<'a> {
     }
 
     fn render_markdown(&self, p: &Package) -> String {
-        let mut out = format!("# {}\n\n", self.edition.title());
+        let mut out = if p.is_limited() {
+            format!("# {}（限定交付）\n\n", self.edition.title())
+        } else {
+            format!("# {}\n\n", self.edition.title())
+        };
         // Treat generated strings as prose, never as trusted Markdown or HTML.
         fn literal(s: &str) -> String {
             let mut out = String::new();
@@ -424,7 +436,7 @@ impl<'a> Book<'a> {
         }
         for (i, row) in self.summary.iter().enumerate() {
             let fields = self.edition.fields();
-            let title = if i >= 2 && i < 2 + fields.len() {
+            let title = if !p.is_limited() && i >= 2 && i < 2 + fields.len() {
                 format!("{} / {}", fields[i - 2].2, row[0])
             } else {
                 row[0].clone()
@@ -466,7 +478,31 @@ impl<'a> Book<'a> {
                         ));
                     }
                 } else {
+                    let id = Self::field_value(s, "ruleId");
+                    if s.profile_id == "business_rule" && id.starts_with("BR-") {
+                        out.push_str("#### ");
+                        block(&mut out, id);
+                    }
                     block(&mut out, &s.text);
+                }
+                if s.profile_id == "use_case" && self.edition != Edition::Legacy {
+                    let raw = Self::field_value(s, "ruleIds");
+                    for id in raw.split(',').map(str::trim).filter(|id| {
+                        id.starts_with("BR-")
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+                    }) {
+                        let prefix = if self.edition == Edition::Business {
+                            ""
+                        } else {
+                            "business-spec.md"
+                        };
+                        out.push_str(&format!(
+                            "[共通ルール {id}]({prefix}#{})  \n",
+                            id.to_ascii_lowercase()
+                        ));
+                    }
                 }
                 for f in &chapter.fields {
                     let v = Self::field_value(s, f.key);
@@ -520,7 +556,7 @@ impl<'a> Book<'a> {
                 &format!(
                     "文書版 {} ／ {} ／ Run ID: {} ／ Snapshot ID: {}",
                     p.revision,
-                    p.kind.label(),
+                    p.delivery_label(),
                     p.run_id,
                     p.snapshot_id
                 ),

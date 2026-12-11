@@ -12,7 +12,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAX_REV: u64 = 500;
+const MAX_REV: u64 = 2_000;
 const LEASE_SECONDS: u64 = 1200;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -165,6 +165,105 @@ fn hash_input(tag: &str, input: &impl Serialize) -> Result<String> {
         .map_err(|_| Error::Unavailable)
 }
 
+impl Workflow {
+    pub fn repair_target_ids(&self) -> Vec<&str> {
+        if !matches!(self.state, State::ScopeFrozen | State::Investigating)
+            || self
+                .draft
+                .as_ref()
+                .is_none_or(|d| d.origin != Origin::Generated)
+        {
+            return Vec::new();
+        }
+        self.review
+            .iter()
+            .flat_map(|r| &r.decisions)
+            .filter(|d| matches!(d.decision, DecisionKind::Rejected | DecisionKind::Deferred))
+            .map(|d| d.statement_id.as_str())
+            .collect()
+    }
+}
+
+fn merge_agent_repairs(view: &Workflow, edits: &[Statement]) -> Result<Vec<Statement>> {
+    let old = view.draft.as_ref().ok_or(Error::Conflict)?;
+    let allowed: BTreeSet<_> = view.repair_target_ids().into_iter().collect();
+    if edits.is_empty() || allowed.is_empty() {
+        return Err(Error::Invalid(
+            "差戻し・留保された記述だけを再調査してください",
+        ));
+    }
+    let mut changed = BTreeMap::new();
+    for edit in edits {
+        let prior = old
+            .statements
+            .iter()
+            .find(|s| s.id == edit.id)
+            .ok_or(Error::Invalid("再調査の対象記述が見つかりません"))?;
+        let identity = |s: &Statement| {
+            s.fields
+                .as_ref()
+                .and_then(|f| f.get("useCaseId").or_else(|| f.get("ruleId")))
+                .cloned()
+        };
+        if !allowed.contains(edit.id.as_str())
+            || prior.profile_id != edit.profile_id
+            || prior.section_id != edit.section_id
+            || identity(prior) != identity(edit)
+            || changed.insert(edit.id.as_str(), edit).is_some()
+        {
+            return Err(Error::Invalid(
+                "再調査は差戻し・留保の対象と同じ ID・章・用例に限定されます",
+            ));
+        }
+    }
+    Ok(old
+        .statements
+        .iter()
+        .map(|s| changed.remove(s.id.as_str()).unwrap_or(s).clone())
+        .collect())
+}
+
+fn carry_unchanged_decisions(view: &mut Workflow, next: &[Statement]) -> Result<()> {
+    let (Some(prior), Some(review)) = (&view.draft, &mut view.review) else {
+        view.review = None;
+        return Ok(());
+    };
+    let previous: BTreeMap<_, _> = prior.statements.iter().map(|row| (&row.id, row)).collect();
+    let mut unchanged = BTreeSet::new();
+    let mut shared_changed = false;
+    let is_shared = |row: &Statement| {
+        matches!(
+            row.profile_id.as_str(),
+            "book_overview" | "technical_overview" | "business_rule"
+        )
+    };
+    for row in next {
+        if let Some(old) = previous.get(&row.id)
+            && hash_input("carry-statement", old)? == hash_input("carry-statement", row)?
+        {
+            unchanged.insert(&row.id);
+        } else if is_shared(row) {
+            shared_changed = true;
+        }
+    }
+    shared_changed |= previous
+        .values()
+        .any(|row| is_shared(row) && !unchanged.contains(&row.id));
+    // Shared rules/overview may affect the whole book; carry nothing in that case.
+    // A localized edit carries only byte-equivalent statements on the same snapshot.
+    if shared_changed {
+        view.review = None;
+    } else {
+        review
+            .decisions
+            .retain(|d| unchanged.contains(&d.statement_id));
+        if review.decisions.is_empty() {
+            view.review = None;
+        }
+    }
+    Ok(())
+}
+
 impl Repository {
     fn workflow_base(&self, project: &str, id: &str) -> Result<(PathBuf, Workflow)> {
         let run = self.run(project, id)?;
@@ -289,7 +388,13 @@ impl Repository {
     }
 
     pub fn claim(&self, project: &str, id: &str, input: Change) -> Result<Claim> {
-        if self.generation(project, id).is_ok() {
+        let managed = self.run(project, id)?.case_id.is_some();
+        let generation = self.generation(project, id);
+        let repair = managed
+            && generation
+                .as_ref()
+                .is_ok_and(|g| g.workflow_revision.is_some());
+        if (generation.is_ok() || managed) && !repair {
             return Err(Error::Conflict);
         }
         let request_hash = hash_input("claim", &input)?;
@@ -301,6 +406,11 @@ impl Repository {
             &input.idempotency_key,
             request_hash,
             |view, _| {
+                if repair && view.repair_target_ids().is_empty() {
+                    return Err(Error::Invalid(
+                        "先に差戻し・留保を保存して再調査を開始してください",
+                    ));
+                }
                 if view.state != State::ScopeFrozen
                     && !(view.state == State::Investigating
                         && view.lease_until.is_some_and(|x| x <= t))
@@ -423,6 +533,7 @@ impl Repository {
             slug(a)?;
         }
         let request_hash = hash_input("submit", &(&input, attempt))?;
+        let managed = self.run(project, id)?.case_id.is_some();
         let t = now()?;
         Ok(self
             .append_workflow(
@@ -434,7 +545,16 @@ impl Repository {
                 |view, secret| {
                     let active = view.state == State::Investigating
                         && view.lease_until.is_some_and(|x| x > t);
+                    let repair = attempt.is_some()
+                        && managed
+                        && view
+                            .draft
+                            .as_ref()
+                            .is_some_and(|d| d.origin == Origin::Generated);
                     let origin = match attempt {
+                        Some(token) if active && secret == Some(token) && repair => {
+                            Origin::Generated
+                        }
                         Some(token) if active && secret == Some(token) => Origin::Agent,
                         None if view.state == State::ScopeFrozen
                             || (view.state == State::Investigating && !active) =>
@@ -451,22 +571,29 @@ impl Repository {
                         }
                         _ => return Err(Error::Conflict),
                     };
+                    let repaired;
+                    let statements = if repair {
+                        repaired = merge_agent_repairs(view, &input.statements)?;
+                        &repaired
+                    } else {
+                        &input.statements
+                    };
                     if origin == Origin::Generated {
-                        self.check_book_revision_scope(
-                            project,
-                            id,
-                            &view.snapshot_id,
-                            &input.statements,
-                        )?;
+                        self.check_book_revision_scope(project, id, &view.snapshot_id, statements)?;
                         self.validate_statements_with_limits(
                             project,
                             &view.snapshot_id,
-                            &input.statements,
+                            statements,
                             crate::generation::MAX_BOOK_ROWS,
                             crate::generation::MAX_BOOK_QUOTES,
                         )?;
                     } else {
-                        self.validate_statements(project, &view.snapshot_id, &input.statements)?;
+                        self.validate_statements(project, &view.snapshot_id, statements)?;
+                    }
+                    if managed && origin == Origin::Generated {
+                        carry_unchanged_decisions(view, statements)?;
+                    } else {
+                        view.review = None;
                     }
                     view.draft = Some(Draft {
                         draft_id: digest(format!(
@@ -474,7 +601,7 @@ impl Repository {
                             view.revision
                         )),
                         origin,
-                        statements: input.statements.clone(),
+                        statements: statements.clone(),
                     });
                     view.state = State::ReviewReady;
                     view.lease_until = None;
@@ -523,7 +650,38 @@ impl Repository {
     }
 
     pub fn review(&self, project: &str, id: &str, input: ReviewInput) -> Result<Workflow> {
-        let request_hash = hash_input("review", &input)?;
+        self.review_with_mode(project, id, input, false)
+    }
+
+    pub fn review_increment(
+        &self,
+        project: &str,
+        id: &str,
+        input: ReviewInput,
+    ) -> Result<Workflow> {
+        if self.run(project, id)?.case_id.is_none() {
+            return Err(Error::Invalid(
+                "用例単位の照合は復元案件の Run で使ってください",
+            ));
+        }
+        self.review_with_mode(project, id, input, true)
+    }
+
+    fn review_with_mode(
+        &self,
+        project: &str,
+        id: &str,
+        input: ReviewInput,
+        incremental: bool,
+    ) -> Result<Workflow> {
+        let request_hash = hash_input(
+            if incremental {
+                "review-increment"
+            } else {
+                "review"
+            },
+            &input,
+        )?;
         Ok(self
             .append_workflow(
                 project,
@@ -545,10 +703,21 @@ impl Repository {
                     } else {
                         (250, 500)
                     };
-                    if input.decisions.len() != draft.statements.len()
+                    if input.decisions.is_empty()
                         || input.decisions.len() > max_rows
+                        || (!incremental && input.decisions.len() != draft.statements.len())
                     {
-                        return Err(Error::Invalid("すべての記述に処置を指定してください"));
+                        return Err(Error::Invalid("対象記述の処置を指定してください"));
+                    }
+                    if incremental
+                        && view
+                            .review
+                            .as_ref()
+                            .is_some_and(|r| r.reviewer != input.reviewer)
+                    {
+                        return Err(Error::Invalid(
+                            "続きの照合には保存済みの確認者名を使ってください",
+                        ));
                     }
                     let rows: BTreeMap<_, _> =
                         draft.statements.iter().map(|s| (&s.id, s)).collect();
@@ -603,11 +772,32 @@ impl Repository {
                         max_rows,
                         max_quotes,
                     )?;
+                    let mut merged: BTreeMap<_, _> = if incremental {
+                        view.review
+                            .iter()
+                            .flat_map(|r| &r.decisions)
+                            .map(|d| (d.statement_id.clone(), d.clone()))
+                            .collect()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    for d in &input.decisions {
+                        merged.insert(d.statement_id.clone(), d.clone());
+                    }
+                    let decisions: Vec<_> = draft
+                        .statements
+                        .iter()
+                        .filter_map(|row| merged.remove(&row.id))
+                        .collect();
+                    view.state = if decisions.len() == draft.statements.len() {
+                        State::Reviewed
+                    } else {
+                        State::ReviewReady
+                    };
                     view.review = Some(Review {
                         reviewer: input.reviewer.clone(),
-                        decisions: input.decisions.clone(),
+                        decisions,
                     });
-                    view.state = State::Reviewed;
                     Ok(None)
                 },
             )?
@@ -622,6 +812,7 @@ impl Repository {
         reopen: bool,
     ) -> Result<Workflow> {
         let hash = hash_input(if reopen { "reopen" } else { "cancel" }, &input)?;
+        let managed = self.run(project, id)?.case_id.is_some();
         Ok(self
             .append_workflow(
                 project,
@@ -645,7 +836,9 @@ impl Repository {
                         {
                             view.draft = None;
                         }
-                        view.review = None;
+                        if !managed || view.draft.is_none() {
+                            view.review = None;
+                        }
                     } else {
                         if !matches!(view.state, State::ScopeFrozen | State::Investigating) {
                             return Err(Error::Conflict);

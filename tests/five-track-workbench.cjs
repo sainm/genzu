@@ -28,6 +28,7 @@ async function main() {
     const importRequest = page.waitForResponse(r=>r.url().includes('/document/') && r.ok());
     await page.getByLabel('設計資料を直接取り込む').setInputFiles({name:'旧設計書.xls',mimeType:'application/vnd.ms-excel',buffer:xls});
     const snapshot = await (await importRequest).json();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'原文と根拠',exact:true}).click();
     await page.getByLabel('検索語',{exact:true}).fill('支払確認済み');
     await page.getByLabel('拡張子',{exact:true}).fill('xls');
     await page.getByRole('button',{name:'検索',exact:true}).click();
@@ -38,9 +39,11 @@ async function main() {
     assert.deepEqual(proof.documentLines[0].locator,{kind:'cell',sheet:'出荷画面',cell:'D5'});
     assert.equal(proof.snapshotId,snapshot.snapshotId);
     await page.getByText('出荷画面!D5',{exact:true}).waitFor();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
     await page.getByText('調査範囲の指定・Run の手動操作',{exact:true}).click();
     await page.getByLabel('調査対象').fill('出荷画面設計');
     await page.getByRole('button',{name:'Run を作成'}).click();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'証拠・文書レビュー',exact:true}).click();
     await page.getByRole('button',{name:"手入力で草案を作成"}).click();
     await page.getByLabel('文書種別').selectOption('screen_spec');
     await page.getByLabel('セクション').selectOption('events');

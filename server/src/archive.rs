@@ -86,6 +86,21 @@ fn path_info(name: &str, directory: bool) -> Result<(&str, bool)> {
 }
 
 fn supports_text(path: &str) -> bool {
+    let basename = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if matches!(
+        basename.as_str(),
+        "dockerfile"
+            | "makefile"
+            | "gemfile"
+            | "rakefile"
+            | "jenkinsfile"
+            | "procfile"
+            | "go.mod"
+            | "go.work"
+    ) || basename.starts_with("dockerfile.")
+    {
+        return true;
+    }
     path.rsplit('/')
         .next()
         .and_then(|base| base.rsplit_once('.'))
@@ -129,6 +144,16 @@ fn supports_text(path: &str) -> bool {
                 "h",
                 "hpp",
                 "css",
+                "gradle",
+                "kts",
+                "mod",
+                "sln",
+                "csproj",
+                "fsproj",
+                "vbproj",
+                "tf",
+                "graphql",
+                "proto",
             ]
             .iter()
             .any(|allowed| ext.eq_ignore_ascii_case(allowed))

@@ -1,12 +1,13 @@
 use crate::{
-    Error, Repository, Result,
+    Error, Repository, Result, coverage,
     generation::UnitStatus,
     handoff::{
-        self, CitationRow, GenerationSummary, OutputKind, Package, ReviewRow, SourceRow,
-        StatementRow,
+        self, CitationRow, DeliveryScope, GenerationSummary, OutputKind, Package, ResidualScopeRow,
+        ReviewRow, SourceRow, StatementRow,
     },
     workflow::{DecisionKind, Origin, Side, State, Status},
 };
+use std::collections::BTreeSet;
 
 impl Repository {
     pub fn delivery(
@@ -17,10 +18,156 @@ impl Repository {
         kind: OutputKind,
         graph_revision: Option<u64>,
     ) -> Result<Vec<u8>> {
+        self.delivery_with_scope(project, run_id, revision, kind, graph_revision, None)
+    }
+
+    pub fn limited_delivery(
+        &self,
+        project: &str,
+        run_id: &str,
+        revision: u64,
+        use_case_ids: Vec<String>,
+    ) -> Result<Vec<u8>> {
+        if use_case_ids.is_empty() || use_case_ids.len() > crate::generation::MAX_BOOK_ROWS {
+            return Err(Error::Invalid(
+                "限定交付には確認済みのユースケースを指定してください",
+            ));
+        }
+        let selected = use_case_ids.iter().cloned().collect::<BTreeSet<_>>();
+        if selected.len() != use_case_ids.len() {
+            return Err(Error::Invalid("ユースケースの指定が重複しています"));
+        }
+        self.delivery_with_scope(
+            project,
+            run_id,
+            revision,
+            OutputKind::Handoff,
+            None,
+            Some(selected),
+        )
+    }
+
+    fn delivery_with_scope(
+        &self,
+        project: &str,
+        run_id: &str,
+        revision: u64,
+        kind: OutputKind,
+        graph_revision: Option<u64>,
+        selected: Option<BTreeSet<String>>,
+    ) -> Result<Vec<u8>> {
         let view = self.workflow_at(project, run_id, revision)?;
+        let managed = self.managed_delivery(project, &view)?;
+        let verify_latest = managed && kind == OutputKind::Handoff;
+        if verify_latest && self.workflow(project, run_id)?.revision != revision {
+            return Err(Error::Conflict);
+        }
+        if selected.is_some() && !managed {
+            return Err(Error::Invalid("この Run では限定交付を利用できません"));
+        }
+        let plan = if view
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.origin == Origin::Generated)
+        {
+            let g = self.generation(project, run_id)?;
+            if g.snapshot_id != view.snapshot_id || g.workflow_revision.is_none() {
+                return Err(Error::Conflict);
+            }
+            Some(g)
+        } else {
+            None
+        };
+        let scope_report = managed.then(|| coverage::report(&view, plan.as_ref(), true));
+        let delivery_scope = if let Some(report) = &scope_report {
+            if kind == OutputKind::Handoff && selected.is_none() && !report.formal_allowed {
+                return Err(Error::Invalid(
+                    "主要な未確認・不一致、または調査範囲の留保が残っているため正式交付できません",
+                ));
+            }
+            let cases = report
+                .rows
+                .iter()
+                .filter(|r| r.use_case_id.is_some())
+                .collect::<Vec<_>>();
+            let included = if let Some(ids) = &selected {
+                if !report.limited_allowed
+                    || ids.iter().any(|id| {
+                        !cases
+                            .iter()
+                            .any(|r| r.use_case_id.as_ref() == Some(id) && r.status == "confirmed")
+                    })
+                {
+                    return Err(Error::Invalid(
+                        "限定交付は現在の版で確認済みの用例のみ指定できます",
+                    ));
+                }
+                ids.iter().cloned().collect()
+            } else {
+                cases
+                    .iter()
+                    .filter(|r| kind == OutputKind::Draft || r.status == "confirmed")
+                    .filter_map(|r| r.use_case_id.clone())
+                    .collect()
+            };
+            let residuals = report
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.status != "confirmed"
+                        || selected.as_ref().is_some_and(|ids| {
+                            r.use_case_id.as_ref().is_some_and(|id| !ids.contains(id))
+                        })
+                })
+                .map(|r| ResidualScopeRow {
+                    statement_id: r.statement_id.clone(),
+                    use_case_id: r.use_case_id.clone(),
+                    profile_id: r.profile_id.clone(),
+                    status: if r.status == "confirmed" {
+                        "outside_scope"
+                    } else {
+                        r.status
+                    }
+                    .into(),
+                })
+                .collect();
+            Some(DeliveryScope {
+                mode: if selected.is_some() {
+                    "limited"
+                } else if kind == OutputKind::Handoff {
+                    "formal"
+                } else {
+                    "draft"
+                },
+                use_case_ids: included,
+                discovery_complete: report.discovery_complete,
+                residuals,
+                reasons: report.reasons.clone(),
+            })
+        } else {
+            None
+        };
         let draft = view.draft.ok_or(Error::Conflict)?;
+        if selected.is_some() {
+            let plan = plan.as_ref().ok_or(Error::Conflict)?;
+            for row in draft.statements.iter().filter(|s| {
+                matches!(
+                    s.profile_id.as_str(),
+                    "book_overview" | "technical_overview"
+                )
+            }) {
+                for quote in &row.source_refs {
+                    let e = self.verified_quote(project, &view.snapshot_id, quote)?;
+                    if !plan.scope.source_set_ids.contains(&e.file.source_set_id) {
+                        return Err(Error::Invalid("限定交付の概要根拠が指定範囲にありません"));
+                    }
+                }
+            }
+        }
+
         let run = self.run(project, run_id)?;
-        if matches!(kind, OutputKind::Handoff)
+        if selected.is_none()
+            && matches!(kind, OutputKind::Handoff)
             && (view.state != State::Reviewed
                 || view.review.as_ref().is_none_or(|r| {
                     r.decisions.len() != draft.statements.len()
@@ -31,30 +178,22 @@ impl Repository {
         {
             return Err(Error::Conflict);
         }
-        // Generated drafts and their manual revisions keep the same frozen
-        // project-generation scope, not the potentially larger snapshot.
-        let generation = if matches!(draft.origin, Origin::Generated) {
-            let g = self.generation(project, run_id)?;
-            if g.snapshot_id != view.snapshot_id || g.workflow_revision.is_none() {
-                return Err(Error::Conflict);
-            }
-            Some(GenerationSummary {
-                source_set_ids: g.scope.source_set_ids,
-                indexed_count: g.scope.indexed_count,
-                excluded_count: g.scope.excluded_count,
-                unclassified_count: g.scope.unclassified_count,
-                planned_profiles: g.planned_profiles,
-                completed_units: g
-                    .units
-                    .iter()
-                    .filter(|u| u.status == UnitStatus::Completed)
-                    .count(),
-                blocked_units: g.uncovered_count,
-            })
-        } else {
-            None
-        };
-        if kind == OutputKind::Handoff
+        // Generated drafts and their manual revisions keep the original frozen scope.
+        let generation = plan.map(|g| GenerationSummary {
+            source_set_ids: g.scope.source_set_ids,
+            indexed_count: g.scope.indexed_count,
+            excluded_count: g.scope.excluded_count,
+            unclassified_count: g.scope.unclassified_count,
+            planned_profiles: g.planned_profiles,
+            completed_units: g
+                .units
+                .iter()
+                .filter(|u| u.status == UnitStatus::Completed)
+                .count(),
+            blocked_units: g.uncovered_count,
+        });
+        if !managed
+            && kind == OutputKind::Handoff
             && generation
                 .as_ref()
                 .is_some_and(|g| g.planned_profiles.iter().any(|p| p == "use_case"))
@@ -129,9 +268,49 @@ impl Repository {
                 original_sha256: None,
             });
         }
+        let is_selected = |s: &crate::workflow::Statement, ids: &BTreeSet<String>| {
+            s.profile_id == "use_case"
+                && s.fields
+                    .as_ref()
+                    .and_then(|f| f.get("useCaseId"))
+                    .is_some_and(|id| ids.contains(id))
+        };
+        let relevant_rules: BTreeSet<String> = selected
+            .as_ref()
+            .into_iter()
+            .flat_map(|ids| draft.statements.iter().filter(move |s| is_selected(s, ids)))
+            .flat_map(crate::generation::case_rule_ids)
+            .map(str::to_owned)
+            .collect();
+        for id in &relevant_rules {
+            let Some(rule) = draft
+                .statements
+                .iter()
+                .find(|s| crate::generation::business_rule_id(s) == Some(id.as_str()))
+            else {
+                return Err(Error::Invalid("限定交付の共通ルール参照が不明です"));
+            };
+            if rule.source_refs.is_empty()
+                || !view.review.as_ref().is_some_and(|r| {
+                    r.decisions
+                        .iter()
+                        .any(|d| d.statement_id == rule.id && d.decision == DecisionKind::Confirmed)
+                })
+            {
+                return Err(Error::Invalid(
+                    "限定交付の対象用例に必要な共通ルールを確認してください",
+                ));
+            }
+        }
         let mut statements = Vec::new();
         let mut citations = Vec::new();
-        for s in draft.statements {
+        for s in draft.statements.into_iter().filter(|s| {
+            selected.as_ref().is_none_or(|ids| {
+                is_selected(s, ids)
+                    || crate::generation::business_rule_id(s)
+                        .is_some_and(|id| relevant_rules.contains(id))
+            })
+        }) {
             for r in &s.source_refs {
                 let e = self.verified_quote(project, &view.snapshot_id, r)?;
                 if !in_scope(&e.file.source_set_id) {
@@ -182,10 +361,28 @@ impl Repository {
             });
         }
         let reviewer = view.review.as_ref().map(|r| r.reviewer.clone());
+        let scope_statement_ids = statements
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<BTreeSet<_>>();
+        if selected.is_some() {
+            let cited = citations
+                .iter()
+                .map(|c| c.source_id.as_str())
+                .collect::<BTreeSet<_>>();
+            sources.retain(|s| s.source_id.as_deref().is_some_and(|id| cited.contains(id)));
+        }
+        let included_source_sets = sources
+            .iter()
+            .map(|s| s.source_set_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let export_source_set =
+            |id: &str| in_scope(id) && (selected.is_none() || included_source_sets.contains(id));
         let reviews = view
             .review
             .into_iter()
             .flat_map(|x| x.decisions)
+            .filter(|d| scope_statement_ids.contains(d.statement_id.as_str()))
             .map(|d| ReviewRow {
                 statement_id: d.statement_id,
                 reason: d.reason,
@@ -231,24 +428,36 @@ impl Repository {
                 self.graph_export(project, run_id, revision)
             })
             .transpose()?;
-        handoff::build(&Package {
+        let bytes = handoff::build(&Package {
             project_id: project.into(),
             run_id: run_id.into(),
             snapshot_id: view.snapshot_id,
             revision,
-            target: run.input.target,
+            target: if let Some(ids) = &selected {
+                format!(
+                    "確認済みの指定用例のみ：{}",
+                    ids.iter().cloned().collect::<Vec<_>>().join("、")
+                )
+            } else {
+                run.input.target
+            },
+            delivery_scope,
             kind,
-            excluded_count,
+            excluded_count: if selected.is_some() {
+                Some(0)
+            } else {
+                excluded_count
+            },
             declared_vcs_origins: snapshot
                 .vcs_origins
                 .iter()
-                .filter(|v| v.resolved_from.is_none() && in_scope(&v.source_set_id))
+                .filter(|v| v.resolved_from.is_none() && export_source_set(&v.source_set_id))
                 .cloned()
                 .collect(),
             resolved_vcs_origins: snapshot
                 .vcs_origins
                 .iter()
-                .filter(|v| in_scope(&v.source_set_id))
+                .filter(|v| export_source_set(&v.source_set_id))
                 .filter_map(crate::VcsOrigin::resolved_receipt)
                 .collect(),
             sources,
@@ -256,8 +465,13 @@ impl Repository {
             citations,
             reviews,
             reviewer,
-            generation,
+            generation: if selected.is_some() { None } else { generation },
             graph,
-        })
+        })?;
+        // Recheck just before returning the ZIP; do not hand back a stale review revision.
+        if verify_latest && self.workflow(project, run_id)?.revision != revision {
+            return Err(Error::Conflict);
+        }
+        Ok(bytes)
     }
 }

@@ -58,6 +58,8 @@ pub struct Package {
     pub target: String,
     pub kind: OutputKind,
     pub reviewer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_scope: Option<DeliveryScope>,
     pub excluded_count: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub declared_vcs_origins: Vec<crate::VcsOrigin>,
@@ -71,6 +73,47 @@ pub struct Package {
     pub generation: Option<GenerationSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph: Option<Vec<u8>>,
+}
+
+impl Package {
+    fn is_limited(&self) -> bool {
+        self.delivery_scope
+            .as_ref()
+            .is_some_and(|s| s.mode == "limited")
+    }
+
+    fn delivery_label(&self) -> &'static str {
+        if self.is_limited() {
+            "限定交付（指定済みの確認済み用例のみ）"
+        } else if self
+            .delivery_scope
+            .as_ref()
+            .is_some_and(|s| s.mode == "formal")
+        {
+            "正式交付（承認範囲内）"
+        } else {
+            self.kind.label()
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryScope {
+    pub mode: &'static str,
+    pub use_case_ids: Vec<String>,
+    pub discovery_complete: bool,
+    pub residuals: Vec<ResidualScopeRow>,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResidualScopeRow {
+    pub statement_id: String,
+    pub use_case_id: Option<String>,
+    pub profile_id: String,
+    pub status: String,
 }
 
 #[derive(Serialize)]
@@ -260,6 +303,8 @@ fn status_label(s: &str) -> &str {
         "excluded" => "索引対象外",
         "observed" => "観測",
         "candidate" => "候補",
+        "review_pending" => "照合待ち",
+        "outside_scope" => "限定交付の範囲外",
         "unresolved" => "未確認",
         "conflict" => "不一致",
         "confirmed" => "確認済み",
@@ -462,6 +507,143 @@ fn sheet_name(profile: &str, index: usize) -> String {
     format!("{:02}_{}", index + 1, label)
 }
 
+fn canonical_use_case_id(id: &str) -> bool {
+    id.len() <= 40
+        && id.strip_prefix("UC-").is_some_and(|tail| {
+            tail.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+        })
+}
+
+fn trace_index(p: &Package) -> String {
+    fn literal(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace(['\r', '\n', '\t'], " ")
+            .chars()
+            .flat_map(|c| {
+                if matches!(
+                    c,
+                    '\\' | '`'
+                        | '*'
+                        | '_'
+                        | '['
+                        | ']'
+                        | '('
+                        | ')'
+                        | '#'
+                        | '!'
+                        | '|'
+                        | '+'
+                        | '~'
+                        | '-'
+                ) {
+                    vec!['\\', c]
+                } else {
+                    vec![c]
+                }
+            })
+            .collect()
+    }
+    fn link(id: &str, file: &str, name: &str) -> String {
+        format!("[{name}](../{file}#{})", id.to_ascii_lowercase())
+    }
+    fn location(c: &CitationRow) -> String {
+        c.locator.as_ref().map_or_else(
+            || format!("{}–{} 行", c.start_line, c.end_line),
+            |l| literal(l),
+        )
+    }
+    let emitted = p
+        .statements
+        .iter()
+        .filter_map(|s| {
+            let id = s.fields.get("useCaseId")?;
+            (s.profile_id == "use_case"
+                && s.status == "observed"
+                && canonical_use_case_id(id)
+                && (if let Some(r) = p.reviews.iter().find(|r| r.statement_id == s.id) {
+                    r.decision == "confirmed"
+                } else {
+                    p.kind == OutputKind::Draft
+                }))
+            .then_some((s.id.as_str(), id.as_str()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut by_case: BTreeMap<&str, Vec<&CitationRow>> = BTreeMap::new();
+    let mut by_file: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for c in &p.citations {
+        if let Some(id) = emitted.get(c.statement_id.as_str()) {
+            by_case.entry(id).or_default().push(c);
+            by_file
+                .entry((&c.source_set_id, &c.relative_path))
+                .or_default()
+                .insert(id);
+        }
+    }
+    let mut out = format!(
+        "# 根拠の双方向索引
+
+区分：{}
+
+固定版：{}
+
+索引にない依存が存在しないことを意味しません。原文・引用本文の同梱はありません。
+
+## 用例から資料へ
+
+",
+        p.delivery_label(),
+        literal(&p.snapshot_id)
+    );
+    for (id, refs) in by_case {
+        out.push_str(&format!(
+            "### {}
+
+{} / {}
+
+",
+            literal(id),
+            link(id, "business-spec.md", "業務冊"),
+            link(id, "technical-design.md", "技術冊")
+        ));
+        for c in refs {
+            out.push_str(&format!(
+                "- {} / {} · {} · 根拠 ID {}
+",
+                literal(&c.source_set_id),
+                literal(&c.relative_path),
+                location(c),
+                literal(&c.evidence_id)
+            ));
+        }
+        out.push('\n');
+    }
+    out.push_str(
+        "## 資料から用例へ
+
+",
+    );
+    for ((set, path), ids) in by_file {
+        out.push_str(&format!(
+            "- {} / {}：{}
+",
+            literal(set),
+            literal(path),
+            ids.iter()
+                .map(|id| { link(id, "technical-design.md", &literal(id)) })
+                .collect::<Vec<_>>()
+                .join("、")
+        ));
+    }
+    out
+}
+
 pub fn build(p: &Package) -> Result<Vec<u8>> {
     validate(p)?;
     let canonical = serde_json::to_vec(&("genzu.handoff.v2", p)).map_err(|_| Error::Unavailable)?;
@@ -472,10 +654,14 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         .map(|r| (r.statement_id.as_str(), r))
         .collect();
     let indexed = p.sources.iter().filter(|s| s.status == "indexed").count();
-    let scope = p.excluded_count.map_or_else(
-        || format!("索引済み {indexed} 件。旧版のため除外数不明。"),
-        |n| format!("索引済み {indexed} 件、未検索（対象外）{n} 件。"),
-    );
+    let scope = if p.is_limited() {
+        format!("選択済みの確認済み用例の引用資料 {indexed} 件のみ。固定版の全体を含みません。")
+    } else {
+        p.excluded_count.map_or_else(
+            || format!("索引済み {indexed} 件。旧版のため除外数不明。"),
+            |n| format!("索引済み {indexed} 件、未検索（対象外）{n} 件。"),
+        )
+    };
     let source_rows: Vec<_> = p
         .sources
         .iter()
@@ -600,7 +786,7 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         }
     }
     let info = vec![
-        vec!["交付区分".into(), p.kind.label().into()],
+        vec!["交付区分".into(), p.delivery_label().into()],
         vec!["案件 ID".into(), p.project_id.clone()],
         vec!["調査対象".into(), p.target.clone()],
         vec!["Run ID".into(), p.run_id.clone()],
@@ -621,10 +807,10 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
             "原文・引用の本文は含めません。".into(),
         ],
     ];
-    let dual = p
-        .generation
-        .as_ref()
-        .is_some_and(|g| g.planned_profiles.iter().any(|v| v == "use_case"));
+    let dual = p.is_limited()
+        || p.generation
+            .as_ref()
+            .is_some_and(|g| g.planned_profiles.iter().any(|v| v == "use_case"));
     let human = p
         .statements
         .iter()
@@ -681,7 +867,7 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
                 &[vec![
                     p.revision.to_string(),
                     p.target.clone(),
-                    p.kind.label().into(),
+                    p.delivery_label().into(),
                     p.reviewer.clone().unwrap_or_default(),
                     p.run_id.clone(),
                     "この交付版の履歴行。過去の改訂は推定しません。".into(),
@@ -729,7 +915,7 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
             - 両冊は同じ固定版・調査・文書版です。同じユースケース ID で照合できます。\n
             - 本文に採用していない事項は「残課題」と台帳で確認します。原文・引用本文は同梱しません。\n
             - Genzu や接続は不要です。元 ZIP を保管し、コピーを手動で編集してください。\n",
-            p.kind.label(), scope
+            p.delivery_label(), scope
         )
     } else if human.is_some() {
         format!(
@@ -738,7 +924,7 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
             2. 詳細設計と「残課題」を確認し、必要な場合だけ「根拠」「版情報」で照合してください。\n\
             3. 元 ZIP は保管し、受領後の手動更新はコピーに対して行ってください。\n\
             4. 証拠台帳・固定版情報・関係図データは本文と分離しています。原本・引用本文は同梱していません。\n",
-            p.kind.label(),
+            p.delivery_label(),
             scope
         )
     } else {
@@ -749,10 +935,35 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
          3. 保存用の元 ZIP は保管し、受領後の手動更新はコピーに対して行ってください。編集後のハッシュが変わるのは正常です。\n\
          4. 索引対象外・未確認・不一致を確認済みとして扱わないでください。\n\n\
          Genzu、ネット接続やアカウントは不要です。原本や引用本文は含めていません。CSV は UTF-8 BOM 付きです。\n",
-            p.kind.label(),
+            p.delivery_label(),
             scope
         )
     };
+    let mut readme = readme;
+    if let Some(delivery) = &p.delivery_scope {
+        readme.push_str(
+            "
+## 交付範囲と逆引き
+
+範囲外や未発見の処理まで網羅したという保証はありません。
+
+",
+        );
+        readme.push_str("- [用例・根拠の双方向索引](appendix/trace-index.md)\n");
+        readme.push_str("- [未確認・範囲外の一覧](appendix/residuals.csv)\n");
+        if delivery
+            .use_case_ids
+            .iter()
+            .all(|x| canonical_use_case_id(x))
+        {
+            readme.push_str(&format!(
+                "
+対象用例：{}
+",
+                delivery.use_case_ids.join("、")
+            ));
+        }
+    }
     let mut files = vec![
         ("README-HANDOFF.md", readme.into_bytes()),
         ("source-register.csv", csv(SOURCES, &source_rows)),
@@ -766,6 +977,30 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         files.push(("design-book.md", human.markdown.into_bytes()));
     }
     files.extend(extra_books);
+    if let Some(scope) = &p.delivery_scope {
+        let trace = if dual {
+            trace_index(p)
+        } else {
+            "# 根拠の双方向索引\n\n対になる用例を持つ二冊の草案はありません。\n".into()
+        };
+        files.push(("appendix/trace-index.md", trace.into_bytes()));
+        let rows = scope
+            .residuals
+            .iter()
+            .map(|r| {
+                vec![
+                    r.use_case_id.clone().unwrap_or_default(),
+                    r.statement_id.clone(),
+                    r.profile_id.clone(),
+                    status_label(&r.status).into(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        files.push((
+            "appendix/residuals.csv",
+            csv(&["ユースケース ID", "記述 ID", "文書種別", "状態"], &rows),
+        ));
+    }
     if let Some(graph) = &p.graph {
         files.push(("graph.json", graph.clone()));
     }
@@ -799,6 +1034,11 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         "reviewSummary":{"confirmed":p.reviews.iter().filter(|r|r.decision=="confirmed").count(),"open":open_rows.len(),"total":p.statements.len()},
         "files":file_info
     });
+    if let Some(scope) = &p.delivery_scope {
+        manifest["deliveryScope"] = json!(scope);
+        manifest["outputKind"] = json!(scope.mode);
+        manifest["reviewSummary"]["residual"] = json!(scope.residuals.len());
+    }
     if !p.declared_vcs_origins.is_empty() {
         manifest["scope"]["declaredVcsOrigins"] = json!(p.declared_vcs_origins);
     }
@@ -945,6 +1185,7 @@ mod tests {
             revision: 3,
             target: "出荷条件".into(),
             kind: OutputKind::Handoff,
+            delivery_scope: None,
             reviewer: Some("確認担当".into()),
             excluded_count: Some(1),
             declared_vcs_origins: Vec::new(),
