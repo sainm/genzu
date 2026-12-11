@@ -42,6 +42,10 @@ Web の「ローカル Agent で実行」から、初回だけ MCP の設定を�
 - [VS Code の設定・実装ノート](docs/design/implementation-stdio-mcp-v0.3-ja.md)
 - [Agent 用共通 Skill](skills/genzu-source-investigation/SKILL.md)
 
+## 次期設計 v0.4
+
+- [復元・引継ぎスタジオ 詳細設計書 v0.4](docs/design/reconstruction-studio-v0.4-ja.md)：システム鳥瞰、自動選書、用例レビュー、交付判定の設計・受入基準。
+
 ## 現行設計
 
 - [設計書一式の計画・Agent 実行・人の照合](docs/design/project-design-book-ja.md)
