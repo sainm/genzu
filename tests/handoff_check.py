@@ -15,10 +15,62 @@ import zipfile
 import openpyxl
 
 
+def check_dual(bundle, names):
+    assert names - {'graph.json'} == {
+        'README-HANDOFF.md', 'source-register.csv', 'evidence.csv', 'open-items.csv',
+        'delivery-manifest.json', 'business-spec.md', 'business-spec.xlsx',
+        'technical-design.md', 'technical-design.xlsx',
+    }
+    manifest = json.loads(bundle.read('delivery-manifest.json'))
+    assert {entry['path'] for entry in manifest['files']} == names - {'delivery-manifest.json'}
+    for entry in manifest['files']:
+        raw = bundle.read(entry['path'])
+        assert len(raw) == entry['size']
+        assert hashlib.sha256(raw).hexdigest() == entry['sha256']
+    assert len(manifest['books']) == 2
+    usecases = []
+    for name, overview, other in (
+        ('business-spec', '業務概要', 'technical-design.md'),
+        ('technical-design', 'システム概要', 'business-spec.md'),
+    ):
+        md = bundle.read(name + '.md').decode('utf-8')
+        body, appendix = md.split('## 付録：根拠と固定版', 1)
+        assert f'{other}#uc-pub-01' in body
+        assert 'UC-EXT-01' not in body.split('## 残課題・確認事項')[0]
+        assert 'UC\\-EXT\\-01' in body.split('## 残課題・確認事項')[1]
+        assert manifest['snapshotId'] in appendix and manifest['snapshotId'] not in body
+        if name == 'business-spec':
+            assert '再試験に合格' in body
+            assert 'トランザクション・ロック' not in body
+        else:
+            assert 'トランザクション・ロック' in body and '@Transactional' in body
+            assert r'OPEN\_FINDING' in body and r'RELEASE\_BLOCKED' in body
+        book = openpyxl.load_workbook(io.BytesIO(bundle.read(name + '.xlsx')))
+        assert book.sheetnames[0] == overview
+        assert {'ユースケース','残課題','根拠','版情報'} <= set(book.sheetnames)
+        assert not any(cell.data_type == 'f' for sheet in book for row in sheet.iter_rows() for cell in row)
+        assert not any(sheet.protection.sheet for sheet in book)
+        cases = book['ユースケース']
+        heads = [c.value for c in cases[1]]
+        usecases.append([r[heads.index('ユースケース ID')] for r in cases.iter_rows(min_row=2, values_only=True)])
+        link = cases.cell(2,heads.index('照合番号') + 1)
+        assert link.hyperlink.location.startswith("'根拠'!A")
+        assert book['根拠'][link.hyperlink.location.split('!')[1]].value == link.value
+        cases['A2'] = '受領者が手動で更新'
+        edited = io.BytesIO()
+        book.save(edited)
+        assert openpyxl.load_workbook(io.BytesIO(edited.getvalue()))['ユースケース']['A2'].value == '受領者が手動で更新'
+    assert usecases[0] == usecases[1] == ['UC-PUB-01']
+    print('Passed: two independently readable documents, matching IDs, ZIP hashes, evidence jump and offline Excel editing.')
+
+
 def check(path, fixture=False, template_fixture=False, human_fixture=False):
     with zipfile.ZipFile(path) as bundle:
         assert bundle.testzip() is None
         names = set(bundle.namelist())
+        if "business-spec.xlsx" in names:
+            check_dual(bundle, names)
+            return
         human = "design-book.md" in names
         assert names - {"graph.json", "design-book.md"} == {
             'README-HANDOFF.md', 'design.xlsx', 'source-register.csv',

@@ -99,6 +99,28 @@ pub const PROFILES: &[TemplateProfile] = &[
             workflow:"業務の流れ" true, rules:"判断条件" true, exceptions:"例外時の対応" true
         ]
     ),
+    profile!(
+        "technical_overview",
+        "システム全体の構成",
+        "システム概要",
+        fields![
+            architecture:"システム構成" true, components:"モジュールと責務" true,
+            sharedServices:"共通処理・外部連携" true, boundaries:"稼働・確認の前提と境界" true
+        ]
+    ),
+    profile!(
+        "use_case",
+        "業務・技術の対応",
+        "ユースケース",
+        fields![
+            useCaseId:"ユースケース ID" true, title:"名称" true,
+            businessBasis:"業務記述の根拠区分" true, actors:"担当と役割" true,
+            workflow:"業務の流れ" true, rules:"業務判断" true, exceptions:"例外時の対応" true,
+            entry:"入口・入力" true, processing:"処理順・判定・分岐" true,
+            data:"データ入出力・更新対象" true, transaction:"トランザクション・ロック" true,
+            failure:"失敗時の応答・復旧" true, regression:"保守時の回帰確認" true
+        ]
+    ),
     TemplateProfile {
         profile_id: "screen_spec",
         label: "画面詳細設計",

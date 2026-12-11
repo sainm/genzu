@@ -54,6 +54,26 @@ impl Repository {
         } else {
             None
         };
+        if kind == OutputKind::Handoff
+            && generation
+                .as_ref()
+                .is_some_and(|g| g.planned_profiles.iter().any(|p| p == "use_case"))
+        {
+            crate::generation::validate_dual_draft(&draft.statements)?;
+            let review = view.review.as_ref().ok_or(Error::Conflict)?;
+            if !crate::generation::DUAL_PROFILES.iter().all(|profile| {
+                draft.statements.iter().any(|s| {
+                    &s.profile_id == profile
+                        && review.decisions.iter().any(|d| {
+                            d.statement_id == s.id && d.decision == DecisionKind::Confirmed
+                        })
+                })
+            }) {
+                return Err(Error::Invalid(
+                    "交付には両冊の概要と、確認済みの対になるユースケースが少なくとも 1 件必要です",
+                ));
+            }
+        }
         let in_scope = |source_set_id: &str| {
             generation
                 .as_ref()

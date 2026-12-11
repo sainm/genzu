@@ -170,6 +170,33 @@ fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
                     ("exceptions", "配付先は未確認"),
                 ],
             ),
+            "technical_overview" => (
+                "main",
+                &[
+                    ("architecture", "Web と DB の二層"),
+                    ("components", "公開受付と判定"),
+                    ("sharedServices", "版の確認を共用する"),
+                    ("boundaries", "配備設定は未確認"),
+                ],
+            ),
+            "use_case" => (
+                "main",
+                &[
+                    ("useCaseId", "UC-PUB-01"),
+                    ("title", "公開判定"),
+                    ("businessBasis", "implementation"),
+                    ("actors", "公開担当"),
+                    ("workflow", "確認して公開"),
+                    ("rules", "指摘が残ると止める"),
+                    ("exceptions", "担当者へ戻す"),
+                    ("entry", "POST /release"),
+                    ("processing", "受付後に公開条件を再照合"),
+                    ("data", "release を更新"),
+                    ("transaction", "実行環境では未確認"),
+                    ("failure", "失敗時の復旧は未確認"),
+                    ("regression", "許可・拒否の両分岐を比べる"),
+                ],
+            ),
             _ => (&u.section_id, &[]),
         };
         // Losing the MCP process after claiming does not lose the plan or lease.
@@ -211,6 +238,42 @@ fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
             ));
             outcome.statements[0].source_refs = real;
             first = false;
+        }
+        if u.profile_id == "use_case" {
+            assert!(matches!(
+                repo.assemble_generation(project, id),
+                Err(Error::Conflict)
+            ));
+            let partial = repo.claim_generation_unit(project, id).unwrap();
+            assert!(partial.unit.is_none());
+            let mut wrong = outcome.clone();
+            wrong.statements[0]
+                .fields
+                .as_mut()
+                .unwrap()
+                .insert("businessBasis".into(), "documented".into());
+            assert!(matches!(
+                repo.complete_generation_unit(project, id, wrong),
+                Err(Error::Invalid(_))
+            ));
+            let mut duplicate = outcome.clone();
+            let mut repeated = duplicate.statements[0].clone();
+            repeated.id = "second-row".into();
+            duplicate.statements.push(repeated);
+            assert!(matches!(
+                repo.complete_generation_unit(project, id, duplicate),
+                Err(Error::Invalid(_))
+            ));
+            let mut incomplete = outcome.clone();
+            incomplete.statements[0]
+                .fields
+                .as_mut()
+                .unwrap()
+                .remove("transaction");
+            assert!(matches!(
+                repo.complete_generation_unit(project, id, incomplete),
+                Err(Error::Invalid(_))
+            ));
         }
         if u.profile_id == "screen_spec" {
             let mut page = outcome.clone();
@@ -291,7 +354,15 @@ fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
         .delivery(project, id, reviewed.revision, OutputKind::Handoff, None)
         .unwrap();
     let workbook = zip::ZipArchive::new(Cursor::new(zip)).unwrap();
-    assert!(workbook.file_names().any(|name| name == "design-book.md"));
+    for file in [
+        "business-spec.md",
+        "technical-design.md",
+        "business-spec.xlsx",
+        "technical-design.xlsx",
+    ] {
+        assert!(workbook.file_names().any(|name| name == file), "{file}");
+    }
+    assert!(!workbook.file_names().any(|name| name == "design-book.md"));
     let reopened = repo
         .end_or_reopen(
             project,
@@ -306,6 +377,24 @@ fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
     assert_eq!(reopened.state, State::ScopeFrozen);
     let mut rows = reopened.draft.unwrap().statements;
     rows[0].text = "業務概要を人が改訂".into();
+    let trimmed = rows
+        .iter()
+        .filter(|r| r.profile_id != "technical_overview")
+        .cloned()
+        .collect();
+    assert!(matches!(
+        repo.submit(
+            project,
+            id,
+            Submit {
+                expected_revision: reopened.revision,
+                idempotency_key: "missing-technical".into(),
+                statements: trimmed,
+            },
+            None
+        ),
+        Err(Error::Invalid(_))
+    ));
     let corrected = repo
         .submit(
             project,
@@ -318,7 +407,46 @@ fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
             None,
         )
         .unwrap();
-    assert_eq!(corrected.draft.unwrap().origin, Origin::Generated);
+    let corrected_draft = corrected.draft.as_ref().unwrap();
+    assert_eq!(corrected_draft.origin, Origin::Generated);
+    let held = corrected_draft
+        .statements
+        .iter()
+        .map(|row| {
+            let defer = row.profile_id == "use_case" || row.status != Status::Observed;
+            Decision {
+                statement_id: row.id.clone(),
+                decision: if defer {
+                    DecisionKind::Deferred
+                } else {
+                    DecisionKind::Confirmed
+                },
+                reason: defer.then(|| "原文の追確認が必要".into()),
+                next_owner: defer.then(|| "設計担当".into()),
+                next_action: defer.then(|| "照合する".into()),
+            }
+        })
+        .collect();
+    let all_held = repo
+        .review(
+            project,
+            id,
+            ReviewInput {
+                expected_revision: corrected.revision,
+                idempotency_key: "held-cases".into(),
+                reviewer: "品質担当".into(),
+                decisions: held,
+            },
+        )
+        .unwrap();
+    assert!(
+        repo.delivery(project, id, all_held.revision, OutputKind::Draft, None)
+            .is_ok()
+    );
+    assert!(matches!(
+        repo.delivery(project, id, all_held.revision, OutputKind::Handoff, None),
+        Err(Error::Invalid(_))
+    ));
     assert_eq!(
         repo.workflow_at(project, id, reviewed.revision)
             .unwrap()

@@ -126,7 +126,7 @@ async function main(){
    const belongs=f=>u.sourceIds.includes(f.sourceId);
    const take=u.sourceIds.map(x=>files[x]);
    if(u.profileId==='book_overview'){
-    assert(claimed.generation.units.every(x=>x.unitId===u.unitId||['completed','blocked'].includes(x.status)));
+    assert(claimed.generation.units.every(x=>['book_overview','technical_overview','use_case'].includes(x.profileId)||['completed','blocked'].includes(x.status)));
     make('設計変更を起案し、根拠のある修訂版だけを公開する。',{
      purpose:'設計書の修訂と品質判断を、同じ変更番号で追跡できるようにする。',
      actors:'起案者は章と理由を登録する。確認担当はチェックを実施し、整改担当は指摘を修正する。別の担当が版を承認し、公開担当が交付する。',
@@ -134,6 +134,33 @@ async function main(){
      rules:'版が確定しており、必須チェックと同じ版の承認が揃い、未完了の指摘がないときだけ公開する。',
      exceptions:'必須チェックが不合格、未処理の指摘が残る、基準版が古い場合は公開を止める。外部配付の運用はこの資料から確定できない。',
     },[spec,rule,fs,sv]);
+   }else if(u.profileId==='technical_overview'){
+    make('Web の画面と変更領域のサービスが設計書の公開を処理する。',{
+     architecture:'Thymeleaf と Spring MVC の Web モジュールから、変更管理ドメインを呼び出す。',
+     components:'Controller は受付、ChangeReleaseService は判定とトランザクション、ReleasePolicy は条件判定を担当する。',
+     sharedServices:'公開は設計書単位のロックと版管理を利用する。',
+     boundaries:'H2 DDL を照合した。外部配付は範囲外。運用環境の設定は未確認。'
+    },[ct,sv,rule]);
+   }else if(u.profileId==='use_case'){
+    const policyRange=await evidence(rules,lineAt(rules,'for (Check check : checks)'),lineAt(rules,'return List.copyOf'));
+    const serviceRange=await evidence(service,lineAt(service,'@Transactional'),lineAt(service,'changes.publish(')+1);
+    const dbRange=await evidence(ddl,lineAt(ddl,'CREATE TABLE change_release'),lineAt(ddl,'CREATE TABLE change_release')+11);
+    const sampleData={useCaseId:'UC-PUB-01',title:'承認済みの修訂版を公開する',
+     businessBasis:'documented',actors:'確認担当がチェックし、修正担当が指摘へ対応し、公開担当が公開する。',
+     workflow:'版を確定し、必須チェックと現行版の承認を揃え、指摘を解消してから公開する。',
+     rules:'任意チェックでも不合格に伴う未完了指摘があれば公開できない。',
+     exceptions:'修正だけでは不十分。再試験に合格して指摘を完了にしてから公開をやり直す。',
+     entry:'Thymeleaf 公開フォームから POST /changes/{id}/publication。Controller が rev と publisher を受け付ける。',
+     processing:'サービスが固定された修訂版の条件を再評価する。必須チェックと指摘の判定は別。任意チェック失敗で指摘が残る場合は OPEN_FINDING であり CHECK_FAILED ではない。',
+     data:'現行版のチェック・実行・指摘・承認を読み込む。条件を満たしたときだけ change_release に 1 行 INSERT する。',
+     transaction:'サービスは @Transactional。変更と設計書をロックしてから条件を再検査する。',
+     failure:'公開 POST のエラーは RELEASE_BLOCKED。最初の阻止理由のメッセージを返し、INSERT は実行しない。',
+     regression:'必須 PASS と現行版承認を固定し、任意チェックの指摘 OPEN と READY は公開不可、再試験 PASS 後の CLOSED では 1 行追加を確認。'
+    };
+    make('公開の判定・対応を両冊で照合する。',sampleData,[spec,ct,policyRange,serviceRange,dbRange,fs]);
+    make('外部配付の設定を確認できない。',{useCaseId:'UC-EXT-01',title:'公開後の外部配付'},[],u.sectionId);
+    rows.at(-1).status='unresolved';
+    rows.at(-1).reason='この固定版には外部配付の実装資料が含まれない。設計記載上は対象外。';
    }else if(u.profileId==='screen_spec'){
     for(const f of take){
      const ls=getText(f);const h=ls.findIndex(x=>/<h1[ >]/.test(x));if(h<0)continue;
@@ -213,6 +240,9 @@ async function main(){
   await call(runPath+'/export?kind=handoff&revision='+merged.workflow.revision,undefined,409);
   await page.goto(base+merged.reviewPath);
   await page.getByRole('heading',{name:'業務の全体像'}).waitFor();
+  await page.getByRole('heading',{name:'業務仕様書',exact:true}).first().waitFor();
+  await page.getByRole('heading',{name:'システム詳細設計書',exact:true}).first().waitFor();
+  await page.getByText('UC-PUB-01 · 承認済みの修訂版を公開する',{exact:true}).waitFor();
   await page.getByText('設計変更を起案し、根拠のある修訂版だけを公開する。',{exact:true}).waitFor();
   const decisions=draft.statements.map(row=>row.status==='observed'?
    {statementId:row.id,decision:'confirmed'}:{statementId:row.id,decision:'deferred',reason:'未確認の資料または記述',nextOwner:'設計担当',nextAction:'根拠を再確認'});

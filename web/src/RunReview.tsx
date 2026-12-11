@@ -35,6 +35,8 @@ const decisionLabels: Record<Disposition, string> = { confirmed: '確認済み',
 const workflowLabels: Record<Workflow['state'], string> = { scope_frozen: '草案作成前', investigating: 'Agent 調査中', review_ready: '照合待ち', reviewed: '照合済み', cancelled: '中断済み' };
 const profiles = [
   ['book_overview', '業務の全体像'],
+  ['technical_overview', 'システム構成と共通処理'],
+  ['use_case', '業務と技術の対応'],
   ['business_rule', '業務ルール'],
   ['implementation_map', '実装対応'],
   ['screen_spec', '画面詳細設計'],
@@ -95,7 +97,11 @@ function validateDraft(rows: Statement[], generated: boolean): string | undefine
 
 function deliverable(flow: Workflow | null) {
   const count = flow?.draft?.statements.length ?? 0;
-  return Boolean(flow?.state === 'reviewed' && count && flow.review?.decisions.length === count && flow.review.decisions.every(x => x.decision !== 'rejected'));
+  if (flow?.state !== 'reviewed' || !count || flow.review?.decisions.length !== count || flow.review.decisions.some(x => x.decision === 'rejected')) return false;
+  const rows = flow.draft?.statements ?? [];
+  if (flow.draft?.origin !== 'generated' || !rows.some(row => row.profileId === 'use_case')) return true;
+  const confirmed = new Set(flow.review.decisions.filter(d=>d.decision==='confirmed').map(d=>d.statementId));
+  return ['book_overview','technical_overview','use_case'].every(profile => rows.some(row=>row.profileId===profile && confirmed.has(row.id)));
 }
 
 function DecisionsView({ decisions }: { decisions: Decision[] }) {
@@ -125,9 +131,19 @@ export default function RunReview({ runId, evidence, onEvidence, generationPhase
     return templateProfile(row.profileId)?.sections.find(t=>t.sectionId===row.sectionId);
   }
   function displayedFields(row: Statement) {
-    const pairs = Object.entries(row.fields ?? {}).filter(([,value])=>value.trim());
-    if (!pairs.length) return null;
-    return <dl>{pairs.map(([key,value])=><div key={key}><dt>{templateSection(row)?.fields.find(f=>f.key===key)?.label ?? key}</dt><dd>{value}</dd></div>)}</dl>;
+    const values = row.fields ?? {};
+    const schema = templateSection(row)?.fields ?? [];
+    const render = (keys: string[]) => <dl>{keys.filter(key=>values[key]?.trim()).map(key=>{
+      const value = values[key];
+      const shown = key !== 'businessBasis' ? value : value === 'documented' ? '提供された業務資料あり' : value === 'implementation' ? '現行実装の観測（正式な業務要件ではない）' : value;
+      return <div key={key}><dt>{schema.find(f=>f.key===key)?.label ?? key}</dt><dd style={{whiteSpace:'pre-wrap'}}>{shown}</dd></div>;
+    })}</dl>;
+    if (row.profileId === 'use_case') return <>
+      <section><h4>業務仕様書</h4>{render(['businessBasis','actors','workflow','rules','exceptions'])}</section>
+      <section><h4>システム詳細設計書</h4>{render(['entry','processing','data','transaction','failure','regression'])}</section>
+    </>;
+    const pairs = schema.length ? schema.map(f=>f.key) : Object.keys(values);
+    return pairs.some(key=>values[key]?.trim()) ? render(pairs) : null;
   }
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
   const [historical, setHistorical] = useState<Workflow | null>(null);
@@ -374,6 +390,7 @@ export default function RunReview({ runId, evidence, onEvidence, generationPhase
   const staleReview = reviewBase !== null && (reviewBase !== workflow?.revision || workflow.state !== 'review_ready');
   const hasReturned = workflow?.review?.decisions.some(x => x.decision === 'rejected') ?? false;
   const canDeliver = deliverable(workflow);
+  const dual = wholeBook && statements.some(row => row.profileId === 'use_case');
   const allowReopen = workflow?.state === 'review_ready' || workflow?.state === 'reviewed' || workflow?.state === 'cancelled';
   const allowCancel = !generationActive && (workflow?.state === 'scope_frozen' || workflow?.state === 'investigating');
   const completeCount = statements.filter(row => decisions[row.id]?.decision).length;
@@ -445,7 +462,7 @@ export default function RunReview({ runId, evidence, onEvidence, generationPhase
       {statements.length > 0 && <div className="rr-current">
         <div className="rr-title-line"><h3>{wholeBook ? '設計書一式の草案' : '保存済みの草案'}</h3><span className="rr-pill">{wholeBook ? '固定版から統合' : workflow.draft?.origin === 'agent' ? 'ローカル Agent 提出' : '人の入力'}</span></div>
         {wholeBook && <div className="rr-book-intro">
-          <p>まず業務の全体像を読み、必要な章と判断を確認します。根拠は各記述から開けます。</p>
+          <p>{dual ? "業務仕様書とシステム詳細設計書を、同じユースケース ID で照合します。根拠は各記述から開けます。" : "まず業務の全体像を読み、必要な章と判断を確認します。根拠は各記述から開けます。"}</p>
           {overview && <section aria-labelledby="rr-overview-title">
             <h4 id="rr-overview-title">業務の全体像</h4>
             <p className="rr-statement">{overview.text}</p>
@@ -464,7 +481,7 @@ export default function RunReview({ runId, evidence, onEvidence, generationPhase
             return <article className="rr-card" key={row.id} id={wholeBook && chapterStart.has(i) ? `rr-chapter-${i}` : undefined}>
               <div className="rr-title-line"><strong>{wholeBook ? (templateSection(row)?.sheet ?? profileName(row.profileId)) : `記述 ${i + 1} · ${profileName(row.profileId)} / ${row.sectionId}`}</strong><span className={`rr-pill rr-${row.status}`}>{statusLabels[row.status]}</span></div>
               {row.id === overview?.id ? <p><a href="#rr-overview-title">上段の全体像を読み直す</a></p> : <>
-                <p className="rr-statement">{row.text}</p>
+                <p className="rr-statement">{row.profileId === 'use_case' ? `${row.fields?.useCaseId ?? ''} · ${row.fields?.title ?? row.text}` : row.text}</p>
                 {displayedFields(row)}
               </>}
               {row.reason && <p>{wholeBook ? '判断・未確認の理由：' : '判定理由：'}{row.reason}</p>}
@@ -503,7 +520,7 @@ export default function RunReview({ runId, evidence, onEvidence, generationPhase
         </form>
         {workflow.review && <p className="muted">保存済みの確認者：{workflow.review.reviewer}</p>}
         {workflow.state !== 'scope_frozen' && <div className="rr-delivery">
-          <div><strong>オフライン引継ぎ</strong><p>{canDeliver ? '確認済みの記述と留保を、編集可能な Excel と台帳にまとめます。' : hasReturned ? '差し戻しがあるため、交付版は出力できません。改訂してください。' : '照合済みになるまでは草案版のみ出力できます。'}</p></div>
+          <div><strong>オフライン引継ぎ</strong><p>{canDeliver ? (dual ? '両冊を編集可能な Excel・Markdown として同じ ZIP にまとめます。' : '確認済みの記述と留保を、編集可能な Excel と台帳にまとめます。') : hasReturned ? '差し戻しがあるため、交付版は出力できません。改訂してください。' : dual && workflow.state === 'reviewed' ? '正式交付には両冊の概要と、対応するユースケース 1 件以上の確認が必要です。' : '照合済みになるまでは草案版のみ出力できます。'}</p></div>
           <div className="rr-actions">
             <details className="rr-book-evidence"><summary>根拠の付録オプション</summary><label>ZIP に追加する Graph 版（任意）<input inputMode="numeric" value={graphRevision} size={6} onChange={e=>setGraphRevision(e.target.value)} placeholder="なし"/></label></details>
             <button type="button" className="secondary" onClick={() => download('draft')} disabled={busy}>草案 ZIP</button>

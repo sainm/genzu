@@ -617,93 +617,48 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
             "原文・引用の本文は含めません。".into(),
         ],
     ];
+    let dual = p
+        .generation
+        .as_ref()
+        .is_some_and(|g| g.planned_profiles.iter().any(|v| v == "use_case"));
     let human = p
         .statements
         .iter()
         .any(|row| book::marker(row) || book::coverage(row));
-    let human = (human || p.generation.is_some())
-        .then(|| book::Book::from_package(p, &review_by_id))
+    let human = (!dual && (human || p.generation.is_some()))
+        .then(|| book::Book::from_package(p, &review_by_id, book::Edition::Legacy))
         .transpose()?;
     let mut book = Workbook::new();
     // The immutable revision, not the download clock, identifies this file.
     // Use a fixed OOXML metadata timestamp so the same revision re-exports byte-for-byte.
     let metadata_epoch = ExcelDateTime::from_ymd(2000, 1, 1).map_err(|_| Error::Unavailable)?;
     book.set_properties(&DocProperties::new().set_creation_datetime(&metadata_epoch));
-    if let Some(human) = &human {
-        let mut evidence_positions = BTreeMap::new();
-        for (idx, citation) in p.citations.iter().enumerate() {
-            evidence_positions
-                .entry(human.references[citation.statement_id.as_str()].as_str())
-                .or_insert(idx + 2);
+    let mut extra_books = Vec::new();
+    if dual {
+        for (edition, md, xlsx) in [
+            (
+                book::Edition::Business,
+                "business-spec.md",
+                "business-spec.xlsx",
+            ),
+            (
+                book::Edition::Technical,
+                "technical-design.md",
+                "technical-design.xlsx",
+            ),
+        ] {
+            let view = book::Book::from_package(p, &review_by_id, edition)?;
+            let mut workbook = Workbook::new();
+            workbook.set_properties(&DocProperties::new().set_creation_datetime(&metadata_epoch));
+            write_reading_book(p, &view, &mut workbook, &evidence_rows, &info)?;
+            extra_books.push((md, view.markdown.into_bytes()));
+            extra_books.push((
+                xlsx,
+                workbook.save_to_buffer().map_err(|_| Error::Unavailable)?,
+            ));
         }
-        add_reading_sheet(
-            &mut book,
-            "業務概要",
-            &["確認すること", "本文"],
-            &human.summary,
-            true,
-            &evidence_positions,
-        )?;
-        for chapter in &human.chapters {
-            let mut header = vec!["本文"];
-            header.extend(chapter.fields.iter().map(|f| f.label));
-            header.extend_from_slice(&["レビュー", "照合番号"]);
-            add_reading_sheet(
-                &mut book,
-                chapter.title,
-                &header,
-                &human.render_rows(chapter),
-                false,
-                &evidence_positions,
-            )?;
-        }
-        add_reading_sheet(
-            &mut book,
-            "残課題",
-            &[
-                "状態",
-                "残っていること",
-                "理由",
-                "担当",
-                "次の確認",
-                "照合番号",
-            ],
-            &human.open,
-            false,
-            &evidence_positions,
-        )?;
-        let evidence = p
-            .citations
-            .iter()
-            .zip(&evidence_rows)
-            .map(|(citation, row)| {
-                let mut result = vec![human.references[citation.statement_id.as_str()].clone()];
-                result.extend(row.iter().cloned());
-                result
-            })
-            .collect::<Vec<_>>();
-        let mut headings = vec!["照合番号"];
-        headings.extend_from_slice(EVIDENCE);
-        add_sheet(&mut book, "根拠", &headings, &evidence)?;
-        if !human.relationships.is_empty() {
-            add_reading_sheet(
-                &mut book,
-                "関係と根拠",
-                &[
-                    "起点",
-                    "関係",
-                    "相手",
-                    "確認区分",
-                    "理由",
-                    "根拠の位置",
-                    "関連する記述",
-                ],
-                &human.relationships,
-                false,
-                &evidence_positions,
-            )?;
-        }
-        add_sheet(&mut book, "版情報", &["項目", "値"], &info)?;
+    } else if let Some(human) = &human {
+        write_reading_book(p, human, &mut book, &evidence_rows, &info)?;
     } else {
         add_sheet(&mut book, "版情報", &["項目", "値"], &info)?;
         if has_screen {
@@ -757,8 +712,22 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         add_sheet(&mut book, "根拠", EVIDENCE, &evidence_rows)?;
         add_sheet(&mut book, "残課題", OPEN, &open_rows)?;
     }
-    let book = book.save_to_buffer().map_err(|_| Error::Unavailable)?;
-    let readme = if human.is_some() {
+    let legacy_workbook = if dual {
+        None
+    } else {
+        Some(book.save_to_buffer().map_err(|_| Error::Unavailable)?)
+    };
+    let readme = if dual {
+        format!(
+            "# Genzu 業務仕様書・システム詳細設計書\n\n区分：{}\n\n対象範囲：{}\n\n
+            - 業務担当・受入担当：business-spec.md または business-spec.xlsx。\n
+            - 開発・保守担当：technical-design.md または technical-design.xlsx。\n
+            - 両冊は同じ固定版・調査・文書版です。同じユースケース ID で照合できます。\n
+            - 本文に採用していない事項は「残課題」と台帳で確認します。原文・引用本文は同梱しません。\n
+            - Genzu や接続は不要です。元 ZIP を保管し、コピーを手動で編集してください。\n",
+            p.kind.label(), scope
+        )
+    } else if human.is_some() {
         format!(
             "# Genzu 設計書・引継ぎ資料\n\n区分：{}\n\n対象範囲：{}\n\n\
             1. design-book.md または design.xlsx の先頭「業務概要」からお読みください。\n\
@@ -782,14 +751,17 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
     };
     let mut files = vec![
         ("README-HANDOFF.md", readme.into_bytes()),
-        ("design.xlsx", book),
         ("source-register.csv", csv(SOURCES, &source_rows)),
         ("evidence.csv", csv(EVIDENCE, &evidence_rows)),
         ("open-items.csv", csv(OPEN, &open_rows)),
     ];
+    if let Some(bytes) = legacy_workbook {
+        files.push(("design.xlsx", bytes));
+    }
     if let Some(human) = human {
         files.push(("design-book.md", human.markdown.into_bytes()));
     }
+    files.extend(extra_books);
     if let Some(graph) = &p.graph {
         files.push(("graph.json", graph.clone()));
     }
@@ -823,6 +795,12 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         "reviewSummary":{"confirmed":p.reviews.iter().filter(|r|r.decision=="confirmed").count(),"open":open_rows.len(),"total":p.statements.len()},
         "files":file_info
     });
+    if dual {
+        manifest["books"] = json!([
+            {"title":"業務仕様書","markdown":"business-spec.md","workbook":"business-spec.xlsx"},
+            {"title":"システム詳細設計書","markdown":"technical-design.md","workbook":"technical-design.xlsx"}
+        ]);
+    }
     if let Some(generation) = &p.generation {
         manifest["generationCoverage"] =
             serde_json::to_value(generation).map_err(|_| Error::Unavailable)?;
@@ -846,6 +824,98 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         .finish()
         .map_err(|_| Error::Unavailable)?
         .into_inner())
+}
+
+fn write_reading_book(
+    p: &Package,
+    human: &book::Book<'_>,
+    book: &mut Workbook,
+    evidence_rows: &[Row],
+    info: &[Row],
+) -> Result<()> {
+    let scoped = p
+        .citations
+        .iter()
+        .zip(evidence_rows)
+        .filter(|(citation, _)| human.contains_statement(p, &citation.statement_id))
+        .collect::<Vec<_>>();
+    let mut evidence_positions = BTreeMap::new();
+    for (idx, (citation, _)) in scoped.iter().enumerate() {
+        evidence_positions
+            .entry(human.references[citation.statement_id.as_str()].as_str())
+            .or_insert(idx + 2);
+    }
+    add_reading_sheet(
+        book,
+        human.edition.overview(),
+        if human.edition == book::Edition::Legacy {
+            &["確認すること", "本文"][..]
+        } else {
+            &["確認すること", "本文", "照合番号"][..]
+        },
+        &human.summary,
+        true,
+        &evidence_positions,
+    )?;
+    for chapter in &human.chapters {
+        let mut header = vec!["本文"];
+        header.extend(chapter.fields.iter().map(|f| f.label));
+        header.extend_from_slice(&["レビュー", "照合番号"]);
+        add_reading_sheet(
+            book,
+            chapter.title,
+            &header,
+            &human.render_rows(chapter),
+            false,
+            &evidence_positions,
+        )?;
+    }
+    add_reading_sheet(
+        book,
+        "残課題",
+        &[
+            "状態",
+            "残っていること",
+            "理由",
+            "担当",
+            "次の確認",
+            "照合番号",
+        ],
+        &human.open,
+        false,
+        &evidence_positions,
+    )?;
+    let evidence = scoped
+        .iter()
+        .map(|(citation, row)| {
+            let mut result = vec![human.references[citation.statement_id.as_str()].clone()];
+            result.extend(row.iter().cloned());
+            result
+        })
+        .collect::<Vec<_>>();
+    let mut headings = vec!["照合番号"];
+    headings.extend_from_slice(EVIDENCE);
+    add_sheet(book, "根拠", &headings, &evidence)?;
+    if !human.relationships.is_empty() {
+        add_reading_sheet(
+            book,
+            "関係と根拠",
+            &[
+                "起点",
+                "関係",
+                "相手",
+                "確認区分",
+                "理由",
+                "根拠の位置",
+                "関連する記述",
+            ],
+            &human.relationships,
+            false,
+            &evidence_positions,
+        )?;
+    }
+    add_sheet(book, "版情報", &["項目", "値"], info)?;
+    Ok(())
 }
 
 #[cfg(test)]

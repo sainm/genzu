@@ -31,7 +31,84 @@ const OVERVIEW: &[(&str, &str, usize)] = &[
     ("exceptions", "例外時の対応", 5),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Edition {
+    Legacy,
+    Business,
+    Technical,
+}
+
+impl Edition {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Legacy => "設計書",
+            Self::Business => "業務仕様書",
+            Self::Technical => "システム詳細設計書",
+        }
+    }
+    pub(super) fn overview(self) -> &'static str {
+        if self == Self::Technical {
+            "システム概要"
+        } else {
+            "業務概要"
+        }
+    }
+    fn overview_profile(self) -> &'static str {
+        if self == Self::Technical {
+            "technical_overview"
+        } else {
+            "book_overview"
+        }
+    }
+    fn fields(self) -> &'static [(&'static str, &'static str, usize)] {
+        if self != Self::Technical {
+            return OVERVIEW;
+        }
+        &[
+            ("architecture", "システム構成", 1),
+            ("components", "モジュールと責務", 2),
+            ("sharedServices", "共通処理・外部連携", 3),
+            ("boundaries", "稼働・確認の前提と境界", 4),
+        ]
+    }
+    fn accepts(self, row: &StatementRow) -> bool {
+        let profile = row.profile_id.as_str();
+        match self {
+            Self::Legacy => true,
+            Self::Business => matches!(
+                profile,
+                "book_overview"
+                    | "use_case"
+                    | "business_rule"
+                    | "screen_transition"
+                    | "book_coverage"
+            ),
+            Self::Technical => !matches!(profile, "book_overview" | "business_rule"),
+        }
+    }
+    fn case_field(self, key: &str) -> bool {
+        match self {
+            Self::Legacy => true,
+            Self::Business => matches!(
+                key,
+                "useCaseId" | "businessBasis" | "actors" | "workflow" | "rules" | "exceptions"
+            ),
+            Self::Technical => matches!(
+                key,
+                "useCaseId"
+                    | "entry"
+                    | "processing"
+                    | "data"
+                    | "transaction"
+                    | "failure"
+                    | "regression"
+            ),
+        }
+    }
+}
+
 pub(super) struct Book<'a> {
+    pub edition: Edition,
     pub summary: Vec<Row>,
     pub chapters: Vec<Chapter<'a>>,
     pub references: BTreeMap<&'a str, String>,
@@ -42,14 +119,18 @@ pub(super) struct Book<'a> {
 
 pub(super) struct Chapter<'a> {
     pub title: &'static str,
-    pub fields: &'static [templates::TemplateField],
+    pub fields: Vec<templates::TemplateField>,
     pub rows: Vec<(&'a StatementRow, &'a str)>,
 }
 
 const TEXT_EMPTY: &str = "この項目を説明できる確認済みの記述はありません。";
 
 impl<'a> Book<'a> {
-    pub fn from_package(p: &'a Package, reviews: &BTreeMap<&str, &'a ReviewRow>) -> Result<Self> {
+    pub fn from_package(
+        p: &'a Package,
+        reviews: &BTreeMap<&str, &'a ReviewRow>,
+        edition: Edition,
+    ) -> Result<Self> {
         let mut summary = vec![
             vec!["対象".into(), p.target.clone()],
             vec![
@@ -63,22 +144,39 @@ impl<'a> Book<'a> {
         let approved_overview: Vec<_> = p
             .statements
             .iter()
-            .filter(|s| marker(s) && included(s, reviews.get(s.id.as_str()).copied(), p.kind))
+            .filter(|s| {
+                s.profile_id == edition.overview_profile()
+                    && included(s, reviews.get(s.id.as_str()).copied(), p.kind)
+            })
             .collect();
-        for (key, label, _) in OVERVIEW {
+        for (key, label, _) in edition.fields() {
             let texts = approved_overview
                 .iter()
                 .filter_map(|s| s.fields.get(*key).filter(|x| !x.trim().is_empty()))
                 .map(String::as_str)
                 .collect::<Vec<_>>();
-            summary.push(vec![
+            let mut value = vec![
                 (*label).into(),
                 if texts.is_empty() {
                     TEXT_EMPTY.into()
                 } else {
                     texts.join("\n\n")
                 },
-            ]);
+            ];
+            if edition != Edition::Legacy {
+                let reference = p
+                    .statements
+                    .iter()
+                    .position(|s| {
+                        approved_overview
+                            .first()
+                            .is_some_and(|approved| s.id == approved.id)
+                    })
+                    .map(|index| format!("記述 {:03}", index + 1))
+                    .unwrap_or_default();
+                value.push(reference);
+            }
+            summary.push(value);
         }
 
         let mut chapters: Vec<Chapter<'_>> = Vec::new();
@@ -89,7 +187,7 @@ impl<'a> Book<'a> {
             .enumerate()
             .map(|(i, s)| (s.id.as_str(), format!("記述 {:03}", i + 1)))
             .collect();
-        for s in &p.statements {
+        for s in p.statements.iter().filter(|s| edition.accepts(s)) {
             let review = reviews.get(s.id.as_str()).copied();
             if !included(s, review, p.kind) {
                 let decision = if review.is_none() {
@@ -108,7 +206,15 @@ impl<'a> Book<'a> {
                     } else {
                         decision.into()
                     },
-                    s.text.clone(),
+                    if s.profile_id == "use_case" && edition != Edition::Legacy {
+                        format!(
+                            "{} {}",
+                            s.fields.get("useCaseId").map(String::as_str).unwrap_or(""),
+                            Self::case_title(s)
+                        )
+                    } else {
+                        s.text.clone()
+                    },
                     [issue, disposition]
                         .into_iter()
                         .filter(|v| !v.is_empty())
@@ -122,7 +228,7 @@ impl<'a> Book<'a> {
                 ]);
                 continue;
             }
-            if marker(s) {
+            if s.profile_id == edition.overview_profile() {
                 continue;
             }
             let template = templates::select(&s.profile_id, &s.section_id);
@@ -138,7 +244,12 @@ impl<'a> Book<'a> {
             } else {
                 chapters.push(Chapter {
                     title,
-                    fields: template.map_or(&[], |t| t.fields),
+                    fields: template
+                        .map_or(&[][..], |t| t.fields)
+                        .iter()
+                        .copied()
+                        .filter(|f| s.profile_id != "use_case" || edition.case_field(f.key))
+                        .collect(),
                     rows: Vec::new(),
                 });
                 chapters.len() - 1
@@ -146,6 +257,7 @@ impl<'a> Book<'a> {
             chapters[i].rows.push((s, review_label(review)));
         }
         const ORDER: &[&str] = &[
+            "ユースケース",
             "業務ルール",
             "画面遷移",
             "画面イメージ",
@@ -162,6 +274,11 @@ impl<'a> Book<'a> {
             "実装上の補足",
             "設計上の補足",
         ];
+        for chapter in chapters.iter_mut().filter(|c| c.title == "ユースケース") {
+            chapter.rows.sort_by(|(a, _), (b, _)| {
+                a.fields.get("useCaseId").cmp(&b.fields.get("useCaseId"))
+            });
+        }
         chapters.sort_by_key(|c| ORDER.iter().position(|title| *title == c.title));
         let scope = p.excluded_count.map_or_else(
             || "索引対象外の件数は不明です。".to_owned(),
@@ -194,10 +311,28 @@ impl<'a> Book<'a> {
                     .join("\n"),
             ]);
         }
+        if edition != Edition::Legacy {
+            summary.push(vec![
+                "対応する別冊".into(),
+                format!(
+                    "{}で同じユースケース ID を参照してください。",
+                    if edition == Edition::Business {
+                        "システム詳細設計書"
+                    } else {
+                        "業務仕様書"
+                    }
+                ),
+            ]);
+        }
         let mut result = Self {
+            edition,
             summary,
             chapters,
-            relationships: relationship_rows(p, &references)?,
+            relationships: if edition == Edition::Business {
+                Vec::new()
+            } else {
+                relationship_rows(p, &references)?
+            },
             references,
             open,
             markdown: String::new(),
@@ -211,12 +346,18 @@ impl<'a> Book<'a> {
             .rows
             .iter()
             .map(|(s, review)| {
-                let mut row = vec![s.text.clone()];
+                let mut row = vec![
+                    if s.profile_id == "use_case" && self.edition != Edition::Legacy {
+                        Self::case_title(s).to_owned()
+                    } else {
+                        s.text.clone()
+                    },
+                ];
                 row.extend(
                     chapter
                         .fields
                         .iter()
-                        .map(|f| s.fields.get(f.key).cloned().unwrap_or_default()),
+                        .map(|f| Self::field_value(s, f.key).to_owned()),
                 );
                 row.push((*review).into());
                 row.push(self.references[s.id.as_str()].clone());
@@ -225,8 +366,30 @@ impl<'a> Book<'a> {
             .collect()
     }
 
+    fn case_title(row: &StatementRow) -> &str {
+        row.fields.get("title").map_or("", String::as_str)
+    }
+
+    fn field_value<'b>(row: &'b StatementRow, key: &str) -> &'b str {
+        match (
+            key,
+            row.fields.get(key).map(String::as_str).unwrap_or_default(),
+        ) {
+            ("businessBasis", "documented") => "提供された業務資料あり（根拠付録を参照）",
+            ("businessBasis", "implementation") => "現行実装の観測（正式な業務要件ではない）",
+            (_, value) => value,
+        }
+    }
+
+    pub fn contains_statement(&self, p: &Package, id: &str) -> bool {
+        self.edition == Edition::Legacy
+            || p.statements
+                .iter()
+                .any(|s| s.id == id && self.edition.accepts(s))
+    }
+
     fn render_markdown(&self, p: &Package) -> String {
-        let mut out = String::from("# 設計書\n\n");
+        let mut out = format!("# {}\n\n", self.edition.title());
         // Treat generated strings as prose, never as trusted Markdown or HTML.
         fn literal(s: &str) -> String {
             let mut out = String::new();
@@ -260,8 +423,9 @@ impl<'a> Book<'a> {
             out.push_str("\n\n");
         }
         for (i, row) in self.summary.iter().enumerate() {
-            let title = if i >= 2 && i < 2 + OVERVIEW.len() {
-                format!("{} / {}", OVERVIEW[i - 2].2, row[0])
+            let fields = self.edition.fields();
+            let title = if i >= 2 && i < 2 + fields.len() {
+                format!("{} / {}", fields[i - 2].2, row[0])
             } else {
                 row[0].clone()
             };
@@ -270,15 +434,54 @@ impl<'a> Book<'a> {
             block(&mut out, &row[1]);
         }
         if !self.chapters.is_empty() {
-            out.push_str("## 詳細設計\n\n");
+            out.push_str(if self.edition == Edition::Business {
+                "## 業務詳細\n\n"
+            } else {
+                "## 詳細設計\n\n"
+            });
         }
         for chapter in &self.chapters {
             out.push_str("### ");
             block(&mut out, chapter.title);
             for (s, _review) in &chapter.rows {
-                block(&mut out, &s.text);
-                for f in chapter.fields {
-                    if let Some(v) = s.fields.get(f.key).filter(|v| !v.trim().is_empty()) {
+                if s.profile_id == "use_case" && self.edition != Edition::Legacy {
+                    let id = Self::field_value(s, "useCaseId");
+                    out.push_str("#### ");
+                    block(&mut out, id);
+                    block(&mut out, Self::case_title(s));
+                    let other = if self.edition == Edition::Business {
+                        "technical-design.md"
+                    } else {
+                        "business-spec.md"
+                    };
+                    // Only canonical IDs are written into relative Markdown links.
+                    if id.starts_with("UC-")
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+                    {
+                        out.push_str(&format!(
+                            "[別冊の同じユースケース]({other}#{})\n\n",
+                            id.to_ascii_lowercase()
+                        ));
+                    }
+                } else {
+                    block(&mut out, &s.text);
+                }
+                for f in &chapter.fields {
+                    let v = Self::field_value(s, f.key);
+                    if !v.trim().is_empty()
+                        && !(s.profile_id == "use_case"
+                            && f.key == "useCaseId"
+                            && self.edition != Edition::Legacy)
+                    {
+                        if s.profile_id == "use_case" && self.edition != Edition::Legacy {
+                            out.push_str("**");
+                            out.push_str(&literal(f.label));
+                            out.push_str("**\n\n");
+                            block(&mut out, v);
+                            continue;
+                        }
                         out.push_str("- **");
                         out.push_str(&literal(f.label));
                         out.push_str("**：");
@@ -311,13 +514,31 @@ impl<'a> Book<'a> {
         }
         out.push_str("## 付録：根拠と固定版\n\n");
         out.push_str("資料を照合する場合だけ参照します。引用本文は同梱しません。\n\n");
+        if self.edition != Edition::Legacy {
+            block(
+                &mut out,
+                &format!(
+                    "文書版 {} ／ {} ／ Run ID: {} ／ Snapshot ID: {}",
+                    p.revision,
+                    p.kind.label(),
+                    p.run_id,
+                    p.snapshot_id
+                ),
+            );
+        }
         for row in p.statements.iter().filter(|s| {
-            marker(s) && included(s, p.reviews.iter().find(|r| r.statement_id == s.id), p.kind)
+            s.profile_id == self.edition.overview_profile()
+                && included(s, p.reviews.iter().find(|r| r.statement_id == s.id), p.kind)
         }) {
-            out.push_str("業務概要の根拠：");
+            out.push_str(self.edition.overview());
+            out.push_str("の根拠：");
             block(&mut out, &self.references[row.id.as_str()]);
         }
-        for e in &p.citations {
+        for e in p
+            .citations
+            .iter()
+            .filter(|e| self.contains_statement(p, &e.statement_id))
+        {
             out.push_str("- ");
             out.push_str(&self.references[e.statement_id.as_str()]);
             out.push_str("：");
@@ -344,7 +565,12 @@ impl<'a> Book<'a> {
                 }
             }
         }
-        out.push_str("\n索引資料・固定版・技術 ID の対応は design.xlsx の「根拠」「版情報」と同梱台帳を参照してください。");
+        let workbook = match self.edition {
+            Edition::Legacy => "design.xlsx",
+            Edition::Business => "business-spec.xlsx",
+            Edition::Technical => "technical-design.xlsx",
+        };
+        out.push_str(&format!("\n索引資料・固定版・技術 ID の対応は {workbook} の「根拠」「版情報」と同梱台帳を参照してください。"));
         if p.graph.is_some() {
             out.push_str(" 関係図の固定データは graph.json です。");
         }

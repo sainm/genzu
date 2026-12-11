@@ -41,7 +41,7 @@ const phases: Record<GenerationPhase,string> = {
 };
 
 export const bookNames: Record<string,string> = {
-  book_overview:'業務の全体像',business_rule:'業務ルール',implementation_map:'実装対応',
+  book_overview:'業務の全体像',technical_overview:'システム構成',use_case:'業務・技術の対応',business_rule:'業務ルール',implementation_map:'実装対応',
   screen_spec:'画面詳細設計',api_spec:'API 仕様',database:'DB 定義',screen_transition:'画面遷移',
   er:'ER 関係',report:'帳票定義',event_processing:'イベント処理',data_processing:'データ処理',
   interface:'外部インターフェース',batch:'バッチ処理',other:'その他',
@@ -144,11 +144,12 @@ export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
   const tally = Object.fromEntries(Object.keys(statusNames).map(status=>[status,plan?.units.filter(u=>u.status===status).length ?? 0])) as Record<BatchStatus,number>;
   const profiles = [...new Set(plan?.plannedProfiles ?? plan?.units.map(u=>u.profileId) ?? [])];
   const counts = plan?.scope ?? {indexedCount:scope.files.length,excludedCount:scope.excludedCount,unclassifiedCount:undefined};
-  const blockedOverview = plan?.units.some(unit=>unit.profileId === 'book_overview' && unit.status === 'blocked');
+  const blockedOverview = plan?.units.some(unit=>['book_overview','technical_overview','use_case'].includes(unit.profileId) && unit.status === 'blocked');
   const runLink = new URL(`/?run=${encodeURIComponent(runId)}#book`,window.location.href).href;
   const agentText = `Genzu の一式作成をこの Run で続けてください。Run ID: ${runId}\n`
     + 'genzu_get_generation で保存済み計画を確認し、genzu_claim_generation_unit で担当を取得してください。'
     + '同じ固定版から原文を照合し、章ごとの記述を genzu_complete_generation_unit で提出してください。'
+    + 'Genzu Skill に従い、業務仕様とシステム詳細を同じ useCaseId の use_case 記述としてまとめてください。'
     + '確認できない内容は理由を記録してください。全作業単位を処理後、genzu_assemble_generation で一式の草案に統合してください。'
     + '人の照合・承認・交付は実行しないでください。';
   async function copy() {
@@ -163,7 +164,7 @@ export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
   return <section className="panel pb-panel" id="book" aria-labelledby="book-heading">
     <div className="tag">03 / DESIGN BOOK</div>
     <h2 id="book-heading">設計書を一式にまとめる</h2>
-    <p>一つの調査範囲で、業務の全体像と該当する設計章をまとめて確認します。</p>
+    <p>一つの固定版から、業務仕様書とシステム詳細設計書をまとめて作成します。</p>
     <div className="pb-scope">
       <div><span>対象</span><strong>{scope.target}</strong></div>
       <div><span>使う資料</span><strong>固定版の {counts.indexedCount.toLocaleString('ja-JP')} 件</strong></div>
@@ -180,9 +181,9 @@ export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
         <button type="button" className="secondary" disabled={busy || refreshing} onClick={()=>setRetry(x=>x+1)}>最新の状態を取得</button>
       </div>
       {Boolean(plan.scope?.sourceSetIds.length) && <p><strong>対象の資料群：</strong>{plan.scope!.sourceSetIds.join('、')}</p>}
-      <p><strong>対象の設計書：</strong>{profiles.length ? profiles.map(id=>bookNames[id] ?? id).join('、') : '該当する章を確認できません。'}</p>
+      <p><strong>作成する章：</strong>{profiles.length ? profiles.map(id=>bookNames[id] ?? id).join('、') : '該当する章を確認できません。'}</p>
       {Boolean(counts.unclassifiedCount) && <p className="muted">索引済みのうち {counts.unclassifiedCount?.toLocaleString('ja-JP')} 件は自動分類できませんでした。必要な資料は個別に確認してください。</p>}
-      {blockedOverview && <p className="status error">業務の全体像が未確認のため、まだ一式に統合できません。Agent で担当分を見直してください。</p>}
+      {blockedOverview && <p className="status error">両冊に必要な概要またはユースケースを確認できていません。担当分を再試行に戻してください。</p>}
       <div className="pb-stats" aria-label="作業の進み具合">
         {(Object.keys(statusNames) as BatchStatus[]).map(status=><div key={status}><strong>{tally[status]}</strong><span>{statusNames[status]}</span></div>)}
       </div>

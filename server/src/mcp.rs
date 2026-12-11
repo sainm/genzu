@@ -214,7 +214,7 @@ impl LocalAgent {
     }
 
     #[tool(
-        description = "Lease the next unfinished unit for 20 minutes. Keep leaseId private and submit it with genzu_complete_generation_unit. The final book overview is leased after other units are completed or explicitly blocked."
+        description = "Lease the next unfinished unit for 20 minutes. Keep leaseId private and submit it with genzu_complete_generation_unit. After ordinary discovery, synthesize book_overview, technical_overview, then paired use_case rows using the same frozen scope. Required synthesis cannot be bypassed."
     )]
     async fn genzu_claim_generation_unit(
         &self,
@@ -228,7 +228,7 @@ impl LocalAgent {
     }
 
     #[tool(
-        description = "Read one completed unit's draft statements for cross-checking and whole-book synthesis, eight rows at a time using the returned nextOffset."
+        description = "Read one unit's saved draft statements for cross-checking and whole-book synthesis, eight rows at a time using the returned nextOffset."
     )]
     async fn genzu_read_generation_unit(
         &self,

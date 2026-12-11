@@ -42,6 +42,15 @@ Web の Run ID をローカル Agent に渡し、MCP stdio で同じ Run、固�
 
 `GENZU_DATA_DIR` は引数なしで起動した Web と同じ、既存の絶対パス。Windows の場合は実際の `genzu.exe` パスに置き換える。Copilot の Agent 画面で「Genzu の Run ID … を取得し、出荷条件を検索して根拠 ID と未検索範囲を示して」と指定する。[VS Code の MCP 設定](https://code.visualstudio.com/docs/agent-customization/mcp-servers) · [共通 Skill](../../skills/genzu-source-investigation/SKILL.md)
 
+### 設計書一式を作る場合
+
+1. Web で資料を取り込んで Run を開始し、「設計書一式の作成を始める」を選ぶ。接続確認にはまず公開サンプルを使う。
+2. VS Code Copilot のワークスペースで [共通 Skill](../../skills/genzu-source-investigation/SKILL.md) を利用できるようにし、画面に表示された依頼文を一回渡す。Web を閉じても Agent が別 Run を作らないよう、指示された Run ID と固定版を確認する。
+3. Copilot の実行結果が元の Run に戻ったことを Web で確認する。業務概要・技術概要・同じ用例 ID の両視点の記述を照合する。調査が中断したら、同じ Run の未完了の単位を再開する。
+4. レビューで確認した後、二冊の Excel／Markdown を一つの ZIP で交付する。MCP の作業完了だけで正式交付が済んだとは扱わない。
+
+Copilot の Agent が読む資料は、そのモデル経由での処理が許可されたものに限る。Genzu の Web／MCP がローカルであることだけでは、利用するモデルへのデータ転送がないとは言えない。[現行の一式生成・受入手順](project-design-book-ja.md)
+
 ## 検証と未実装
 
 `tests/workbench-mcp.cjs` は Chromium で二つのフォルダーを取込み、Run を作って開き直し、別プロセスの MCP で同じ Run と引用を検証する。索引外にしかない語の正常 0 件、別版の原文拒否、保存済み原文の取得失敗も区別する。Playwright と Chromium が使用できる開発環境で実行する。

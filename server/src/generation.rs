@@ -1,5 +1,5 @@
 //! Durable orchestration for one project design-book request. It never runs a model.
-use crate::workflow::{State, Statement, Status, Submit, Workflow};
+use crate::workflow::{Side, State, Statement, Status, Submit, Workflow};
 use crate::{Error, FileMeta, Repository, Result, digest, slug};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use schemars::JsonSchema;
@@ -155,11 +155,92 @@ fn db_error(err: rusqlite::Error) -> Error {
     }
 }
 
+pub(crate) const DUAL_PROFILES: [&str; 3] = ["book_overview", "technical_overview", "use_case"];
+
+fn closing_unit(profile: &str) -> Option<usize> {
+    DUAL_PROFILES.iter().position(|p| *p == profile)
+}
+
+pub(crate) fn validate_use_cases(rows: &[Statement]) -> Result<()> {
+    let mut ids = BTreeSet::new();
+    for s in rows.iter().filter(|s| s.profile_id == "use_case") {
+        let fields = s
+            .fields
+            .as_ref()
+            .ok_or(Error::Invalid("ユースケース ID と名称が必要です"))?;
+        let id = fields.get("useCaseId").map(String::as_str).unwrap_or("");
+        if s.section_id != "main"
+            || id.len() > 40
+            || !id.strip_prefix("UC-").is_some_and(|suffix| {
+                suffix.split('-').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                })
+            })
+            || !ids.insert(id)
+            || fields.get("title").is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(Error::Invalid(
+                "ユースケースには重複のない UC- 形式の ID と名称が必要です",
+            ));
+        }
+        if s.status == Status::Observed {
+            let basis = fields.get("businessBasis").map(String::as_str);
+            if !crate::handoff::missing_template_fields("use_case", "main", fields).is_empty()
+                || !s.source_refs.iter().any(|r| r.side == Side::Implementation)
+                || !match basis {
+                    Some("implementation") => true,
+                    Some("documented") => s.source_refs.iter().any(|r| r.side == Side::Business),
+                    _ => false,
+                }
+            {
+                return Err(Error::Invalid(
+                    "観測済みユースケースには両冊の必須項目と根拠区分に対応する原文が必要です",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_dual_draft(rows: &[Statement]) -> Result<()> {
+    validate_use_cases(rows)?;
+    for profile in ["book_overview", "technical_overview"] {
+        let matches = rows
+            .iter()
+            .filter(|row| row.profile_id == profile)
+            .collect::<Vec<_>>();
+        if matches.len() != 1
+            || matches.iter().any(|s| {
+                s.section_id != "main"
+                    || s.status != Status::Observed
+                    || s.fields.as_ref().is_none_or(|f| {
+                        !crate::handoff::missing_template_fields(profile, "main", f).is_empty()
+                    })
+                    || (profile == "technical_overview"
+                        && !s.source_refs.iter().any(|r| r.side == Side::Implementation))
+            })
+        {
+            return Err(Error::Invalid(
+                "業務概要とシステム概要は根拠付きの観測記述が各 1 件必要です",
+            ));
+        }
+    }
+    if !rows.iter().any(|s| s.profile_id == "use_case") {
+        return Err(Error::Invalid(
+            "業務と技術を対応づけたユースケースが必要です",
+        ));
+    }
+    Ok(())
+}
+
 impl Book {
     fn ready(&self) -> bool {
         self.units.iter().all(|u| match u.view.status {
             UnitStatus::Completed => true,
-            UnitStatus::Blocked => u.view.profile_id != "book_overview",
+            UnitStatus::Blocked => closing_unit(&u.view.profile_id).is_none(),
             UnitStatus::Pending | UnitStatus::Leased => false,
         })
     }
@@ -190,7 +271,7 @@ impl Book {
             Phase::Assembled
         } else if units.iter().all(|u| {
             u.status == UnitStatus::Completed
-                || (u.status == UnitStatus::Blocked && u.profile_id != "book_overview")
+                || (u.status == UnitStatus::Blocked && closing_unit(&u.profile_id).is_none())
         }) {
             Phase::ReadyToAssemble
         } else if units.iter().any(|u| u.attempts != 0) {
@@ -340,7 +421,16 @@ fn classify(file: &FileMeta, source: &str) -> Vec<&'static str> {
         if matches!(ext, "jrxml" | "rpt") || source.contains("JasperFillManager") {
             out.push("report");
         }
-        if (path.contains("/external/") || path.contains("/integrations/"))
+        if (path.contains("/external/")
+            || path.contains("/integrations/")
+            || [
+                "@KafkaListener",
+                "@JmsListener",
+                "@RabbitListener",
+                "@EventListener",
+            ]
+            .iter()
+            .any(|attr| source.contains(attr)))
             && matches!(
                 ext,
                 "java" | "kt" | "js" | "ts" | "py" | "go" | "rs" | "yaml" | "yml"
@@ -557,6 +647,17 @@ impl Repository {
             &[],
             overview.title.into(),
         ));
+        for (id, title) in [
+            ("technical_overview", "システム構成と共通処理"),
+            ("use_case", "業務・技術の対応づけ（ユースケース）"),
+        ] {
+            let profile = Profile {
+                id,
+                title,
+                section: "main",
+            };
+            units.push(make_unit(units.len() + 1, &profile, &[], title.into()));
+        }
         if units.len() > MAX_UNITS {
             return Err(Error::Invalid(
                 "作業範囲が上限を超えています。ソース群で範囲を指定してください",
@@ -622,15 +723,26 @@ impl Repository {
         }
         self.check_generation_active(project, &book)?;
         book.expire(time);
-        let pending_ordinary = book.units.iter().any(|u| {
-            u.view.profile_id != "book_overview"
-                && matches!(u.view.status, UnitStatus::Pending | UnitStatus::Leased)
-        });
+        let waiting =
+            |u: &UnitRecord| matches!(u.view.status, UnitStatus::Pending | UnitStatus::Leased);
+        let ordinary_active = book
+            .units
+            .iter()
+            .any(|u| closing_unit(&u.view.profile_id).is_none() && waiting(u));
+        let first_closing = book
+            .units
+            .iter()
+            .find(|u| {
+                closing_unit(&u.view.profile_id).is_some() && u.view.status != UnitStatus::Completed
+            })
+            .map(|u| u.view.unit_id.clone());
         let mut unit = None;
         let mut lease_id = None;
         if let Some(u) = book.units.iter_mut().find(|u| {
             u.view.status == UnitStatus::Pending
-                && (u.view.profile_id != "book_overview" || !pending_ordinary)
+                && (closing_unit(&u.view.profile_id).is_none()
+                    || (!ordinary_active
+                        && first_closing.as_deref() == Some(u.view.unit_id.as_str())))
         }) {
             let secret = Uuid::new_v4().to_string();
             u.view.attempts += 1;
@@ -700,12 +812,16 @@ impl Repository {
                     "作業単位の記述件数が範囲外です。作業不可なら理由を記録してください",
                 ));
             }
-            if unit.view.profile_id == "book_overview"
-                && (input.partial
-                    || input.statements.len() != 1
-                    || input.statements[0].status != Status::Observed)
+            if matches!(
+                unit.view.profile_id.as_str(),
+                "book_overview" | "technical_overview"
+            ) && (input.partial
+                || input.statements.len() != 1
+                || input.statements[0].status != Status::Observed)
             {
-                return Err(Error::Invalid("業務概要は根拠のある記述 1 件が必要です"));
+                return Err(Error::Invalid(
+                    "業務概要・システム概要には根拠のある記述 1 件が必要です",
+                ));
             }
             let snap = self.snapshot(project, &book.snapshot_id)?;
             let eligible: BTreeSet<_> = snap
@@ -736,19 +852,21 @@ impl Repository {
                         "画面設計の章が登録済みテンプレートにありません",
                     ));
                 }
-                if unit.view.profile_id == "book_overview"
-                    || s.status == Status::Observed
-                        && matches!(
-                            s.profile_id.as_str(),
-                            "screen_spec"
-                                | "api_spec"
-                                | "database"
-                                | "er"
-                                | "screen_transition"
-                                | "batch"
-                                | "report"
-                                | "interface"
-                        )
+                if matches!(
+                    unit.view.profile_id.as_str(),
+                    "book_overview" | "technical_overview"
+                ) || s.status == Status::Observed
+                    && matches!(
+                        s.profile_id.as_str(),
+                        "screen_spec"
+                            | "api_spec"
+                            | "database"
+                            | "er"
+                            | "screen_transition"
+                            | "batch"
+                            | "report"
+                            | "interface"
+                    )
                 {
                     let fields = s
                         .fields
@@ -763,21 +881,13 @@ impl Repository {
                     {
                         return Err(Error::Invalid("設計書の必須項目を入力してください"));
                     }
-                    if s.profile_id == "book_overview"
-                        && ["purpose", "actors", "workflow", "rules", "exceptions"]
-                            .iter()
-                            .any(|field| {
-                                fields
-                                    .get(*field)
-                                    .is_none_or(|value| value.trim().is_empty())
-                            })
+                    if s.profile_id == "technical_overview"
+                        && !s.source_refs.iter().any(|r| r.side == Side::Implementation)
                     {
-                        return Err(Error::Invalid(
-                            "業務概要には目的、担当、手順、判断と例外が必要です",
-                        ));
+                        return Err(Error::Invalid("システム概要には実装側の原文が必要です"));
                     }
                 }
-                if unit.view.profile_id != "book_overview"
+                if closing_unit(&unit.view.profile_id).is_none()
                     && s.status == Status::Observed
                     && !s
                         .source_refs
@@ -810,6 +920,9 @@ impl Repository {
         }
         if input.partial && combined.len() == unit.rows.len() {
             return Err(Error::Invalid("続きの記述を少なくとも一件指定してください"));
+        }
+        if unit.view.profile_id == "use_case" {
+            validate_use_cases(&combined)?;
         }
         if !combined.is_empty() {
             self.validate_statements_with_limits(
@@ -956,6 +1069,9 @@ impl Repository {
                 ));
             }
         }
+        if plan.planned_profiles.iter().any(|p| p == "use_case") {
+            return validate_dual_draft(rows);
+        }
         let over: Vec<_> = rows
             .iter()
             .filter(|r| r.profile_id == "book_overview")
@@ -1029,6 +1145,9 @@ impl Repository {
             }
         }
         mark_possible_disagreement(&mut rows);
+        if book.units.iter().any(|u| u.view.profile_id == "use_case") {
+            validate_dual_draft(&rows)?;
+        }
         // The workflow key/content is stable. If the process dies after creating the
         // immutable draft but before recording the book pointer, a retry links it.
         let result = self.submit_generated(

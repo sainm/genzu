@@ -88,15 +88,44 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
     for _ in 0..12 {
         let claim = repo.claim_generation_unit(project, id).unwrap();
         let Some(unit) = claim.unit else { break };
-        let fields = (unit.profile_id == "book_overview").then(|| {
-            BTreeMap::from([
-                ("purpose".into(), "承認対象の文書を公開する。".into()),
-                ("actors".into(), "担当が文書を確認する。".into()),
-                ("workflow".into(), "指摘を閉じてから公開する。".into()),
-                ("rules".into(), "指摘が残る場合は公開しない。".into()),
-                ("exceptions".into(), "指摘が残れば確認担当に戻す。".into()),
-            ])
-        });
+        let pairs: &[(&str, &str)] = match unit.profile_id.as_str() {
+            "book_overview" => &[
+                ("purpose", "承認対象の文書を公開する。"),
+                ("actors", "担当が文書を確認する。"),
+                ("workflow", "指摘を閉じてから公開する。"),
+                ("rules", "指摘が残る場合は公開しない。"),
+                ("exceptions", "指摘が残れば確認担当に戻す。"),
+            ],
+            "technical_overview" => &[
+                ("architecture", "Web と DB"),
+                ("components", "画面・公開サービス"),
+                ("sharedServices", "版管理"),
+                ("boundaries", "稼働時の構成は未確認"),
+            ],
+            "use_case" => &[
+                ("useCaseId", "UC-PUB-01"),
+                ("title", "版の公開"),
+                ("businessBasis", "implementation"),
+                ("actors", "公開担当"),
+                ("workflow", "審査後に公開する。"),
+                ("rules", "未完了の指摘が残ると拒否する。"),
+                ("exceptions", "担当が改修し再試験する。"),
+                ("entry", "POST /release"),
+                ("processing", "判定後に INSERT する。"),
+                ("data", "release テーブル"),
+                ("transaction", "確認が必要"),
+                ("failure", "拒否時は書き込まない。"),
+                ("regression", "指摘が残るケースを再試験する。"),
+            ],
+            _ => &[],
+        };
+        let fields = (!pairs.is_empty())
+            .then(|| BTreeMap::from_iter(pairs.iter().map(|&(k, v)| (k.into(), v.into()))));
+        let side = if matches!(unit.profile_id.as_str(), "technical_overview" | "use_case") {
+            Side::Implementation
+        } else {
+            Side::Business
+        };
         repo.complete_generation_unit(
             project,
             id,
@@ -117,7 +146,7 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
                         source_id: selected.source_id.clone(),
                         start_line: 1,
                         end_line: 1,
-                        side: Side::Business,
+                        side,
                         evidence_id: evidence.evidence_id.clone(),
                     }],
                 }],
@@ -172,7 +201,7 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
     assert!(register.contains("in-scope-hold.bin"));
     assert!(!register.contains("outside-scope"));
     let mut book = String::new();
-    zip.by_name("design-book.md")
+    zip.by_name("business-spec.md")
         .unwrap()
         .read_to_string(&mut book)
         .unwrap();
@@ -181,4 +210,17 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
     assert!(head.contains("自動分類できなかった対象ファイル 0 件。"));
     assert!(!head.contains("chapter.md"));
     assert!(appendix.contains("chapter"));
+    assert!(head.contains("UC\\-PUB\\-01"));
+    assert!(head.contains("technical-design.md#uc-pub-01"));
+    assert!(!head.contains("POST /release"));
+    let mut technical = String::new();
+    zip.by_name("technical-design.md")
+        .unwrap()
+        .read_to_string(&mut technical)
+        .unwrap();
+    let (body, _) = technical.split_once("## 付録：").unwrap();
+    assert!(body.contains("POST /release"));
+    assert!(body.contains("business-spec.md#uc-pub-01"));
+    assert!(!body.contains("担当が文書を確認する。"));
+    assert_eq!(manifest["books"].as_array().unwrap().len(), 2);
 }
