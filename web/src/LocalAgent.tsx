@@ -19,6 +19,7 @@ export function agentPrompt(runId:string, snapshotId:string):string {
     `Run ID: ${runId}`,
     `Snapshot ID: ${snapshotId}`,
     'Genzu MCP の genzu_get_generation_guide と genzu_get_generation に runId を渡し、固定版が一致することを確認してください。',
+    '調査で必要な明細章を発見したらガイドに従って同じ Run に追加し、利用者に再入力を求めず、追加章を含めて草案をまとめてください。',
     'ガイドに従って作業単位を取得し、原文の根拠つきで執筆・提出し、一式の草案まで統合してください。新しい Run や固定版は作らないでください。',
     'Genzu MCP が利用できない場合は接続エラーとして報告し、別のファイルを探したり草案を推測したりしないでください。承認と正式交付は Web で人が行います。',
   ].join('\n');

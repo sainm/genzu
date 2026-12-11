@@ -1,7 +1,7 @@
 use genzu::{
     Error, NewRun, ReadRequest, Repository, SearchRequest,
     business_graph::GraphQuery,
-    generation::{CompleteUnit, StartGeneration},
+    generation::{AddGenerationChapter, CompleteUnit, StartGeneration},
     workflow::{Change, Submit},
 };
 use rmcp::{
@@ -131,6 +131,13 @@ struct GenerateSubmit {
     result: CompleteUnit,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GenerateAddChapter {
+    run_id: String,
+    chapter: AddGenerationChapter,
+}
+
 fn value(v: impl serde::Serialize) -> genzu::Result<Value> {
     serde_json::to_value(v).map_err(|_| Error::Unavailable)
 }
@@ -200,6 +207,20 @@ impl LocalAgent {
     }
 
     #[tool(
+        description = "During a live Genzu managed Run, add a missing supported detail chapter backed by fixed-scope source quotes. Returns the revised plan and queues a unit without requiring a new user request. Do not add guesses or sources already assigned to the same chapter."
+    )]
+    async fn genzu_add_generation_chapter(
+        &self,
+        Parameters(args): Parameters<GenerateAddChapter>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run_query(args.run_id, move |repo, project, run| {
+                value(repo.add_generation_chapter(&project, &run.run_id, args.chapter)?)
+            })
+            .await)
+    }
+
+    #[tool(
         description = "Read the bundled Genzu authoring Skill and template schemas for an existing generation Run. Use this once after handing off from the Web; it does not claim or start work."
     )]
     async fn genzu_get_generation_guide(
@@ -216,6 +237,8 @@ impl LocalAgent {
                     "runId": plan.run_id,
                     "snapshotId": plan.snapshot_id,
                     "plannedProfiles": plan.planned_profiles,
+                    "planRevision": plan.plan_revision,
+                    "planAdditions": plan.plan_additions,
                     "skill": include_str!("../../skills/genzu-source-investigation/SKILL.md"),
                     "templates": genzu::handoff::template_schema(),
                     "restorationPlan": repo.frozen_plan(&project, &run.run_id)?,

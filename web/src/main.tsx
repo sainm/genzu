@@ -490,7 +490,7 @@ function App() {
       {run && <>
         {snap && <div className="rs-workspace" hidden={workspace!=='book'}><ProjectBook key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
           scope={{snapshotId:snap.snapshotId,target:run.input.target,files:snap.files,excludedCount:snap.excluded?.length}}
-          onPlan={plan=>setBookPhase(plan?.phase)}/></div>}
+          onPlan={plan=>setBookPhase(plan?.phase)} onEvidence={openEvidence}/></div>}
         <div className="rs-workspace" hidden={workspace!=='review' && workspace!=='deliver'}>
           <RunReview key={run.runId + "-review"} runId={run.runId} evidence={evidence} onEvidence={openEvidence}
             generationPhase={bookPhase} generationStarting={Boolean(busy && bookRetryRun)} deliveryOnly={workspace==='deliver'}

@@ -16,7 +16,7 @@ description: Genzu の固定 Run でコードと資料を調査し、日本語�
    - `use_case/main`：**一つの用例につき一行**。一意の `useCaseId`（例：`UC-PUB-01`）と `title` を付け、`actors`, `workflow`, `rules`, `exceptions` には業務の説明、`entry`, `processing`, `data`, `transaction`, `failure`, `regression` には技術の説明を書く。一つの行から二冊の章になるため、同じ ID で二行に分けない。トランザクションを追えない場合は明示し、ソースから確認できないロールバックを仮定しない。`businessBasis` は、業務資料を引用できる場合には `documented`、実装から確認した現行動作のみなら `implementation`。どちらも実装の引用を付け、業務資料と挙動が食い違えば一致したことにしない。
 5. `genzu_assemble_generation` で草案をまとめる。未完了、候補、未確認を完成・確認済みと見なさない。返された Web レビューへのリンクを共有する。人による承認と正式交付には進まない。途中で停止しても、同じ Run の未完了単位から再開できる。
 
-旧 Run の計画にない単位を後付けしない。範囲外の作業は新しい Run で始める。個別草案のみを明示された場合は従来の `genzu_claim_run` と `genzu_submit_draft` を使えるが、設計書一式の作成とは別のモードである。
+旧 Run の計画にない単位を後付けしない。復元スタジオの作業だけ、次の条件で明細章を追加できる。範囲外の作業は新しい Run で始める。個別草案のみを明示された場合は従来の `genzu_claim_run` と `genzu_submit_draft` を使えるが、設計書一式の作成とは別のモードである。
 
 
 ## v0.4 の復元案件
@@ -25,5 +25,9 @@ description: Genzu の固定 Run でコードと資料を調査し、日本語�
 
 共通ルールは business_rule / 主処理の `ruleId`（BR- 形式）、`title`、`scope`、`condition`、`outcome`、例外と根拠を記述する。用例から `ruleIds`（カンマ区切り）で同じルールを参照する。似た文言でも実装・適用条件が異なる判断を統合しない。未確認事項には関連用例、原文から分かる範囲、該当する材料を示す。Run の単位がすべて済んでも交付の可否は人とサーバー側の判定による。
 
+
+同じ Run で調査中に、未割当の実装資料から必要な明細章を見つけたら、単位の提出前に `genzu_add_generation_chapter` を使う。入力は `{runId,chapter:{expectedRevision,idempotencyKey,unitId,leaseId,profileId,reason,sourceRefs}}`。現在の `planRevision` と調査中のリースを指定し、`genzu_read_source` で取得した行範囲・根拠 ID（少なくとも一つは `side:implementation`）を渡す。追加可能な種別は `screen_spec`、`screen_transition`、`api_spec`（公開契約に限る）、`database`、`er`、`batch`、`report`、`interface`。同じ資料・同じ章は既存の担当分で扱い、関連資料の引用は執筆時に加える。証拠のない想定や範囲外の資料を理由に追加しない。その場合は未確認と理由を残す。
+
+成功応答には新しい計画版と追加単位が入る。通常の取得ループで追加分も処理する。概要・用例の執筆中に追加した場合は、それらのリースが更新されるので古いリースで提出せず再取得する。競合した場合は `genzu_get_generation` で現状を確認し、必要な場合だけ有効なリースで再提案する。通信の失敗で結果が不明なら同じ入力を同じキーで再送する。利用者に章の選択や再入力を求めない。
 
 差戻し後に `revisionRepair` がある場合は一式生成を再開始せず、`genzu_get_run` から指摘と元の記述を確認する。`genzu_claim_run` で現リビジョンの試行を取得し、`genzu_submit_draft` には `statementIds` に含まれる修正対象だけを送る。元の statement ID、章、UC／BR ID を維持する。記述にない資料を外部から追加せず、不足なら不足として返す。他の正文と判断の保持・再照合は Genzu が管理する。

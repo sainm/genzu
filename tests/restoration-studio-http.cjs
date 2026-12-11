@@ -12,7 +12,7 @@ const bin = path.join(root,'server','target','debug',process.platform==='win32'?
 async function main() {
   const tmp = await mkdtemp(path.join(tmpdir(),'genzu-studio-http-'));
   const opts = {cwd:root,env:{...process.env,GENZU_PORT:'0',GENZU_DATA_DIR:path.join(tmp,'data')}};
-  let server, agent;
+  let server, agent, browser;
   try {
     server=spawn(bin,[],{...opts,stdio:['ignore','pipe','inherit']});
     const [line]=await once(createInterface({input:server.stdout}),'line');
@@ -30,26 +30,28 @@ async function main() {
       make('pom.xml','<project><modelVersion>4.0.0</modelVersion><artifactId>demo</artifactId></project>\n'),
       make('src/main/resources/templates/publication.html','<form th:action="@{/publish}" method="post"></form>\n'),
       make('src/main/java/ReleaseController.java','@Controller\nclass ReleaseController {\n@PostMapping("/publish")\nString publish(){ if (hasOpenFinding()) return "blocked"; return "publication"; }\n}\n'),
-      make('db/schema.sql','CREATE TABLE change_release (id INTEGER);\n')
+      make('db/schema.sql','CREATE TABLE change_release (id INTEGER);\n'),
+      make('src/main/java/NightlyCycle.java','class NightlyCycle { void execute() { releases.archiveClosed(); } }\n'),
+      {relativePath:'archive/OtherTask.java',text:'class OtherTask { void execute() {} }\n',sourceSetId:'outside'}
     ],excluded:[]});
     const profile=await http('/snapshots/'+snap.snapshotId+'/project-profile');
     assert.equal(profile.snapshotId,snap.snapshotId);
-    assert.equal(profile.coverage.indexedCount,4);
+    assert.equal(profile.coverage.indexedCount,6);
     assert(profile.plan.entries.some(x=>x.catalogId==='data'&&x.status==='adopted'));
-    const input={snapshotId:snap.snapshotId,target:'変更の公開',idempotencyKey:'studio-run',studio:{sourceSetIds:[],planRevision:profile.bookPlanRevision}};
+    const input={snapshotId:snap.snapshotId,target:'変更の公開',idempotencyKey:'studio-run',studio:{sourceSetIds:['app']}};
     const started=await http('/runs',input);
-    assert(started.caseId && started.bookPlanRevision===profile.bookPlanRevision);
+    assert(started.caseId && started.bookPlanRevision);
     assert.equal((await http('/runs',input)).runId,started.runId);
     const run='/runs/'+started.runId;
     assert.equal((await http('/cases/'+started.caseId)).runIds[0],started.runId);
     const plan=await http(run+'/book-plan');
-    assert.deepEqual(plan.catalog,profile.plan);
+    assert.deepEqual(plan.sourceSetIds,['app']);
     const gen=await http(run+'/generation',{sourceSetIds:[]});
     assert.ok(gen.plannedProfiles.includes('database'));
     assert.ok(!gen.plannedProfiles.includes('api_spec'));
     assert.equal((await http(run+'/coverage')).formalAllowed,false);
     agent=spawn(bin,['mcp'],{...opts,stdio:['pipe','pipe','inherit']});
-    const reader=createInterface({input:agent.stdout})[Symbol.asyncIterator]();
+    let reader=createInterface({input:agent.stdout})[Symbol.asyncIterator]();
     let id=0;
     async function rpc(method,params={},notify=false) {
       agent.stdin.write(JSON.stringify({jsonrpc:'2.0',method,params,...(notify?{}:{id:++id})})+'\n');
@@ -75,15 +77,101 @@ async function main() {
     const tech=row('technical','technical_overview',{architecture:'Web と DB',components:'画面と Controller',sharedServices:'指摘確認',boundaries:'トランザクションの範囲は未確認'});
     const published=row('release','use_case',{useCaseId:'UC-PUB-01',title:'設計書の公開',businessBasis:'implementation',actors:'公開担当',workflow:'公開操作',rules:'指摘があれば止める',exceptions:'修正後に再試験',entry:'POST /publish',processing:'指摘確認後に公開判定',data:'公開データ',transaction:'原文からは確認できない',failure:'ブロック応答',regression:'指摘がある場合の回帰'});
     const pending={id:'retake',profileId:'use_case',sectionId:'main',text:'再試験条件は不足。',status:'unresolved',reason:'再試験の定義が未取得',sourceRefs:[],fields:{useCaseId:'UC-RETEST',title:'再試験'}};
-    for (const _ of gen.units) {
+    const cycle=snap.files.find(f=>f.relativePath.endsWith('NightlyCycle.java'));
+    const outside=snap.files.find(f=>f.relativePath.endsWith('OtherTask.java'));
+    async function sourceRef(file) {
+      const a={sourceId:file.sourceId,startLine:1,endLine:1};
+      return {...a,side:'implementation',evidenceId:(await tool('genzu_read_source',a)).evidence.evidenceId};
+    }
+    const cycleProof=await sourceRef(cycle);
+    // Quotes can be computed against the whole Snapshot to exercise the explicit
+    // amendment scope check, even if the Run-scoped MCP read filters this source.
+    const outsideRead=await http('/snapshots/'+snap.snapshotId+'/read',{sourceId:outside.sourceId,startLine:1,endLine:1});
+    const outsideProof={sourceId:outside.sourceId,startLine:1,endLine:1,evidenceId:outsideRead.evidenceId,side:'implementation'};
+    const batch={...row('archive','batch',{jobId:'NIGHT-CYCLE',jobName:'公開記録の保管処理'}),text:'公開記録の保管処理を実行する。スケジュールは外部設定の確認が必要。',sourceRefs:[cycleProof]};
+    const reject=async (name,args,code) => {
+      const res=await rpc('tools/call',{name,arguments:{runId:started.runId,...args}});
+      assert.equal(res.isError,true,JSON.stringify(res));
+      assert.equal(res.structuredContent.code,code,JSON.stringify(res));
+    };
+    let amendment;
+    let added;
+    let earlier;
+    const implementation={...row('map','implementation_map',undefined),sectionId:'構成'};
+    for (let i=0; i<gen.units.length+3; ++i) {
       const claim=await tool('genzu_claim_generation_unit');
       const u=claim.unit;
       const core={unitId:u.unitId,leaseId:claim.leaseId};
-      const statements={book_overview:[book],technical_overview:[tech],use_case:[published,pending]}[u.profileId];
+      assert(u);
+      if (!earlier && u.profileId==='implementation_map' && u.sectionId==='構成') earlier=u.unitId;
+      if (!amendment && u.profileId==='technical_overview') {
+        const add='genzu_add_generation_chapter';
+        amendment={...core,expectedRevision:1,idempotencyKey:'discover-archive',profileId:'batch',
+          reason:'定期保管の業務処理が初期計画にありません。',sourceRefs:[cycleProof]};
+        await reject(add,{chapter:{...amendment,leaseId:'wrong-lease'}},'conflict');
+        await reject(add,{chapter:{...amendment,sourceRefs:[{...cycleProof,evidenceId:'not-a-quote'}]}},'invalid_request');
+        await reject(add,{chapter:{...amendment,sourceRefs:[outsideProof]}},'invalid_request');
+        const revised=await tool(add,{chapter:amendment});
+        assert.equal(revised.runId,started.runId);
+        assert.equal(revised.snapshotId,snap.snapshotId);
+        assert.equal(revised.planRevision,2);
+        assert.equal(revised.units.length,gen.units.length+1);
+        assert.equal(revised.units.find(x=>x.unitId===earlier).status,'completed');
+        assert.equal(revised.units.find(x=>x.profileId==='book_overview').status,'pending');
+        added=revised.planAdditions[0];
+        assert.equal(added.discoveredInUnitId,u.unitId);
+        assert.equal(added.profileId,'batch');
+        assert.deepEqual(added.sourceRefs,[cycleProof]);
+        assert.deepEqual((await http(run+'/generation')).planAdditions,[added]);
+        assert.deepEqual((await tool('genzu_get_generation_guide')).planAdditions,[added]);
+        assert.deepEqual(await http(run+'/book-plan'),plan);
+        if (process.env.CHROMIUM_BIN) {
+          const {chromium}=require('playwright');
+          browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN,args:['--no-sandbox']});
+          const page=await browser.newPage();
+          await page.goto(line.replace('Genzu: ','')+'/?run='+started.runId+'#book');
+          await page.getByText('調査中に追加された章（1 件／計画 Rev. 2）',{exact:true}).click();
+          await page.getByText(amendment.reason,{exact:true}).waitFor();
+          await page.getByRole('button',{name:/NightlyCycle.java.*1–1 行を表示/}).click();
+          await page.getByRole('dialog').getByText(/releases.archiveClosed/).waitFor();
+          await browser.close();
+          browser=undefined;
+        }
+        assert.equal((await tool(add,{chapter:amendment})).units.length,gen.units.length+1);
+        await reject(add,{chapter:{...amendment,reason:'変更した同じキー'}},'conflict');
+        await reject('genzu_complete_generation_unit',{result:{...core,statements:[tech]}},'conflict');
+        await reject('genzu_assemble_generation',{},'conflict');
+        const agentExit=once(agent,'exit');
+        agent.kill();
+        await agentExit;
+        agent=spawn(bin,['mcp'],{...opts,stdio:['pipe','pipe','inherit']});
+        reader=createInterface({input:agent.stdout})[Symbol.asyncIterator]();
+        await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'studio-http-resume',version:'1'}});
+        await rpc('notifications/initialized',{},true);
+        assert.equal((await tool('genzu_get_generation')).planRevision,2);
+        continue;
+      }
+      if (u.profileId==='batch') {
+        assert.equal(u.unitId,added.unitId);
+        await reject('genzu_add_generation_chapter',{chapter:{...amendment,...core,idempotencyKey:'stale-revision'}},'conflict');
+        await reject('genzu_add_generation_chapter',{chapter:{...amendment,...core,expectedRevision:2,idempotencyKey:'duplicate-chapter'}},'invalid_request');
+      }
+      const statements={book_overview:[book],technical_overview:[tech],use_case:[published,pending],batch:[batch],
+        implementation_map:u.unitId===earlier?[implementation]:undefined}[u.profileId];
       if (statements) await tool('genzu_complete_generation_unit',{result:{...core,statements}});
       else await tool('genzu_complete_generation_unit',{result:{...core,blockedReason:'テスト上の未確認を残します。'}});
     }
     const {workflow}=await tool('genzu_assemble_generation');
+    assert(workflow.draft.statements.some(s=>s.profileId==='batch'&&s.fields.jobId==='NIGHT-CYCLE'));
+    assert.equal((await tool('genzu_get_generation')).planRevision,2);
+    const draftZip=path.join(tmp,'draft.zip');
+    await writeFile(draftZip,(await http(run+'/export?kind=draft&revision='+workflow.revision)).bytes);
+    const zipRead=(file,name)=>execFileSync('python3',['-c',
+      'import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))',file,name],{encoding:'utf8'});
+    assert.match(zipRead(draftZip,'technical-design.md'),/公開記録の保管処理/);
+    assert(!zipRead(draftZip,'business-spec.md').includes('公開記録の保管処理'));
+    assert.equal(JSON.parse(zipRead(draftZip,'delivery-manifest.json')).generationCoverage.planRevision,2);
+    await reject('genzu_add_generation_chapter',{chapter:{...amendment,expectedRevision:2,idempotencyKey:'after-assemble'}},'conflict');
     const decisions=workflow.draft.statements.filter(s=>['book_overview','technical_overview','use_case'].includes(s.profileId)&&s.status==='observed')
       .map(s=>({statementId:s.id,decision:'confirmed'}));
     assert.equal(decisions.length,3);
@@ -106,6 +194,8 @@ async function main() {
     await writeFile(zip,limited.bytes);
     const manifest=JSON.parse(execFileSync('python3',['-c','import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("delivery-manifest.json"))',zip],{encoding:'utf8'}));
     assert.equal(manifest.outputKind,'limited');
+    assert(!zipRead(zip,'technical-design.md').includes('公開記録の保管処理'));
+    assert(!zipRead(zip,'source-register.csv').includes('NightlyCycle.java'));
     assert.equal((await http(run+'/deliveries'))[0].sha256.length,64);
     const remains=workflow.draft.statements.find(s=>s.fields?.useCaseId==='UC-RETEST');
     const recorded=await http(run+'/review-decisions',{expectedRevision:revis,idempotencyKey:'retake-gap',reviewer:'担当者',decisions:[
@@ -125,8 +215,9 @@ async function main() {
     assert.equal(fixed.workflow.review.decisions.length,3,'unchanged confirmation retained, changed case needs a new review');
     const historic=await http(run+'/deliveries/'+limited.deliveryId+'/download');
     assert.deepEqual(historic.bytes,limited.bytes);
-    console.log('Passed: automatic catalog, managed Run/MCP, partial review, blocked formal handoff, scoped ZIP, durable offline re-download.');
+    console.log('Passed: managed plan amendments, same-Run synthesis, draft chapter, partial review, scoped ZIP, durable re-download.');
   } finally {
+    await browser?.close();
     for (const proc of [agent,server]) if (proc&&proc.exitCode===null&&proc.signalCode===null){
       const exited=once(proc,'exit');proc.kill();await exited;
     }

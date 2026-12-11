@@ -119,6 +119,8 @@ pub struct ResidualScopeRow {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_revision: Option<usize>,
     pub source_set_ids: Vec<String>,
     pub indexed_count: usize,
     pub excluded_count: Option<usize>,
@@ -1306,6 +1308,7 @@ mod tests {
         let mut p = sample();
         p.target = "Shirube 設計変更の品質審査".into();
         p.generation = Some(GenerationSummary {
+            plan_revision: None,
             source_set_ids: vec!["legacy".into()],
             indexed_count: 1,
             excluded_count: Some(1),

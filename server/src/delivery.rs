@@ -180,6 +180,7 @@ impl Repository {
         }
         // Generated drafts and their manual revisions keep the original frozen scope.
         let generation = plan.map(|g| GenerationSummary {
+            plan_revision: (!g.plan_additions.is_empty()).then_some(g.plan_revision),
             source_set_ids: g.scope.source_set_ids,
             indexed_count: g.scope.indexed_count,
             excluded_count: g.scope.excluded_count,

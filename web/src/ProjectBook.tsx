@@ -19,6 +19,10 @@ type Unit = {
 export type Generation = {runId: string; snapshotId: string; phase: GenerationPhase; units: Unit[]; plannedProfiles?: string[];
   scope?: {sourceSetIds: string[]; indexedCount: number; excludedCount?: number | null; unclassifiedCount?: number};
   workflowRevision?: number | null; uncoveredCount?: number;
+  planRevision?: number; planAdditions?: {
+    revision: number; unitId: string; title: string; reason: string;
+    sourceRefs: {sourceId: string; evidenceId: string; startLine: number; endLine: number}[];
+  }[];
 };
 type Scope = {
   snapshotId: string;
@@ -31,6 +35,7 @@ type Props = {
   scope: Scope;
   initial: Generation | null;
   onPlan: (plan: Generation | null) => void;
+  onEvidence?: (sourceId: string, startLine: number, endLine: number) => void;
 };
 
 const statusNames: Record<BatchStatus, string> = {pending:'未着手',leased:'作業中',completed:'提出済み',blocked:'未確認・留保'};
@@ -59,7 +64,7 @@ export async function getGeneration(runId: string, opts: {start?: boolean; sourc
   return data as Generation;
 }
 
-export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
+export default function ProjectBook({runId,scope,initial,onPlan,onEvidence}: Props) {
   const [plan,setPlan] = useState<Generation|null>(initial);
   const [busy,setBusy] = useState(false);
   const mutating = useRef(false);
@@ -175,6 +180,21 @@ export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
       </div>
       {Boolean(plan.scope?.sourceSetIds.length) && <p><strong>対象の資料群：</strong>{plan.scope!.sourceSetIds.join('、')}</p>}
       <p><strong>作成する章：</strong>{profiles.length ? profiles.map(id=>bookNames[id] ?? id).join('、') : '該当する章を確認できません。'}</p>
+      {Boolean(plan.planAdditions?.length) && <details className="pb-units">
+        <summary>調査中に追加された章（{plan.planAdditions!.length} 件／計画 Rev. {plan.planRevision}）</summary>
+        <ul>{plan.planAdditions!.map(addition => <li key={addition.revision}>
+          <div className="pb-unit-head"><strong>{addition.title}</strong><span>Rev. {addition.revision}</span></div>
+          <p>{addition.reason}</p>
+          <ul className="rs-refs" aria-label="追加章の根拠">{addition.sourceRefs.map(ref => {
+            const source = withSource.get(ref.sourceId);
+            const path = source ? `${source.sourceSetId}/${source.relativePath}` : '固定版の原文';
+            return <li key={ref.evidenceId}>{onEvidence
+              ? <button type="button" className="secondary" onClick={()=>onEvidence(ref.sourceId,ref.startLine,ref.endLine)}>
+                <code>{path}</code><span>{ref.startLine}–{ref.endLine} 行を表示</span></button>
+              : <span>{path}: {ref.startLine}–{ref.endLine}</span>}</li>;
+          })}</ul>
+        </li>)}</ul>
+      </details>}
       {Boolean(counts.unclassifiedCount) && <p className="muted">索引済みのうち {counts.unclassifiedCount?.toLocaleString('ja-JP')} 件は自動分類できませんでした。必要な資料は個別に確認してください。</p>}
       {blockedOverview && <p className="status error">両冊に必要な概要またはユースケースを確認できていません。担当分を再試行に戻してください。</p>}
       <div className="pb-stats" aria-label="作業の進み具合">

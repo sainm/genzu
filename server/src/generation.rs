@@ -1,5 +1,5 @@
 //! Durable orchestration for one project design-book request. It never runs a model.
-use crate::workflow::{Side, State, Statement, Status, Submit, Workflow};
+use crate::workflow::{Side, SourceRef, State, Statement, Status, Submit, Workflow};
 use crate::{Error, FileMeta, Repository, Result, digest, slug};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use schemars::JsonSchema;
@@ -38,6 +38,38 @@ pub struct CompleteUnit {
     /// Persist these rows without finishing the unit; the same lease can submit the next page.
     #[serde(default)]
     pub partial: bool,
+}
+
+/// Add a supported detail chapter inside an already authorized managed Run.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddGenerationChapter {
+    pub expected_revision: usize,
+    pub idempotency_key: String,
+    pub unit_id: String,
+    pub lease_id: String,
+    pub profile_id: String,
+    pub reason: String,
+    pub source_refs: Vec<SourceRef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanAddition {
+    pub revision: usize,
+    pub discovered_in_unit_id: String,
+    pub unit_id: String,
+    pub profile_id: String,
+    pub title: String,
+    pub reason: String,
+    pub source_refs: Vec<SourceRef>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AdditionRecord {
+    key: String,
+    digest: String,
+    addition: PlanAddition,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,6 +125,8 @@ pub struct GenerationView {
     pub units: Vec<GenerationUnit>,
     pub scope: Scope,
     pub planned_profiles: Vec<String>,
+    pub plan_revision: usize,
+    pub plan_additions: Vec<PlanAddition>,
     pub workflow_revision: Option<u64>,
     pub uncovered_count: usize,
 }
@@ -128,6 +162,8 @@ struct Book {
     snapshot_id: String,
     scope: Scope,
     units: Vec<UnitRecord>,
+    #[serde(default)]
+    additions: Vec<AdditionRecord>,
     start_revision: u64,
     workflow_revision: Option<u64>,
 }
@@ -363,6 +399,8 @@ impl Book {
             units,
             scope: self.scope.clone(),
             planned_profiles,
+            plan_revision: 1 + self.additions.len(),
+            plan_additions: self.additions.iter().map(|r| r.addition.clone()).collect(),
             workflow_revision: self.workflow_revision,
             uncovered_count,
         }
@@ -806,6 +844,7 @@ impl Repository {
         let next = Book {
             run_id: id.into(),
             snapshot_id: base.snapshot_id,
+            additions: Vec::new(),
             start_revision: base.revision,
             workflow_revision: None,
             scope: Scope {
@@ -845,6 +884,145 @@ impl Repository {
             return Err(Error::Conflict);
         }
         Ok(())
+    }
+
+    pub fn add_generation_chapter(
+        &self,
+        project: &str,
+        id: &str,
+        input: AddGenerationChapter,
+    ) -> Result<GenerationView> {
+        slug(&input.idempotency_key)?;
+        slug(&input.unit_id)?;
+        slug(&input.lease_id)?;
+        let time = now()?;
+        let signature = digest(encode(&input)?);
+        let mut conn = self.generation_db(project, id, false)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let mut book = self.read_book(&tx, project, id)?;
+        // Exact replay does not create another work unit, even if the lease expired.
+        if let Some(prior) = book
+            .additions
+            .iter()
+            .find(|r| r.key == input.idempotency_key)
+        {
+            return if prior.digest == signature {
+                Ok(book.view(time))
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        self.check_generation_active(project, &book)?;
+        let frozen = self.frozen_plan(project, id)?.ok_or(Error::Invalid(
+            "調査中の章追加は復元スタジオの作業でのみ利用できます",
+        ))?;
+        if frozen.source_set_ids != book.scope.source_set_ids
+            || input.expected_revision != 1 + book.additions.len()
+        {
+            return Err(Error::Conflict);
+        }
+        // A live lease proves that the Agent is already investigating this same Run.
+        if !book.units.iter().any(|u| {
+            u.view.unit_id == input.unit_id
+                && u.view.status == UnitStatus::Leased
+                && u.secret.as_deref() == Some(input.lease_id.as_str())
+                && u.view.lease_until.is_some_and(|until| until > time)
+        }) {
+            return Err(Error::Conflict);
+        }
+        let profile = PROFILES
+            .iter()
+            .find(|p| {
+                p.id == input.profile_id && !matches!(p.id, "implementation_map" | "business_rule")
+            })
+            .ok_or(Error::Invalid("追加できるのは登録済みの明細章だけです"))?;
+        let reason = input.reason.trim();
+        if reason.is_empty()
+            || reason.len() > 1200
+            || reason.chars().any(char::is_control)
+            || input.source_refs.is_empty()
+            || input.source_refs.len() > FILES_PER_UNIT
+            || !input
+                .source_refs
+                .iter()
+                .any(|r| r.side == Side::Implementation)
+        {
+            return Err(Error::Invalid(
+                "追加理由と固定版の実装側の根拠を指定してください",
+            ));
+        }
+
+        let snap = self.snapshot(project, &book.snapshot_id)?;
+        let mut files = BTreeMap::new();
+        let mut refs = BTreeSet::new();
+        for reference in &input.source_refs {
+            if !refs.insert(&reference.evidence_id) {
+                return Err(Error::Invalid("同じ根拠を重複して指定できません"));
+            }
+            let f = snap
+                .files
+                .iter()
+                .find(|f| {
+                    f.source_id == reference.source_id
+                        && book.scope.source_set_ids.contains(&f.source_set_id)
+                })
+                .ok_or(Error::Invalid(
+                    "対象資料群に含まれない根拠は章追加に使用できません",
+                ))?;
+            self.verified_quote(project, &book.snapshot_id, reference)?;
+            files.insert(&f.source_id, f);
+        }
+
+        // If this source already has work in the same registered chapter, use that
+        // work instead. Supporting references can still be cited when writing rows.
+        if book.units.iter().any(|u| {
+            u.view.profile_id == profile.id
+                && u.view.source_ids.iter().any(|s| files.contains_key(s))
+        }) {
+            return Err(Error::Invalid("既に同じ章の作業がある根拠は追加できません"));
+        }
+        if book.units.len() >= MAX_UNITS {
+            return Err(Error::Invalid("作業単位の上限に達しました"));
+        }
+        let revision = input.expected_revision + 1;
+        let title = format!("{}（調査中に追加）", profile.title);
+        let selected: Vec<_> = files.into_values().collect();
+        let added = make_unit(book.units.len() + 1, profile, &selected, title.clone());
+        let addition = PlanAddition {
+            revision,
+            discovered_in_unit_id: input.unit_id,
+            unit_id: added.view.unit_id.clone(),
+            profile_id: profile.id.into(),
+            title,
+            reason: reason.into(),
+            source_refs: input.source_refs,
+        };
+        // Detail units are immutable here. Only summaries depend on the complete
+        // detail set, so invalidate their old rows and leases if synthesis began.
+        for u in &mut book.units {
+            if closing_unit(&u.view.profile_id).is_some() && u.view.attempts > 0 {
+                u.view.status = UnitStatus::Pending;
+                u.view.reason = Some("追加章を反映して概要・用例を再作成します。".into());
+                u.view.attempts = 0;
+                u.view.statement_count = 0;
+                u.view.lease_until = None;
+                u.rows.clear();
+                u.secret = None;
+                u.accepted_digest = None;
+                u.partial_receipts.clear();
+            }
+        }
+        book.units.push(added);
+        book.additions.push(AdditionRecord {
+            key: input.idempotency_key,
+            digest: signature,
+            addition,
+        });
+        Self::write_book(&tx, &book)?;
+        tx.commit().map_err(db_error)?;
+        Ok(book.view(time))
     }
 
     pub fn claim_generation_unit(&self, project: &str, id: &str) -> Result<UnitClaim> {
