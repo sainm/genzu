@@ -23,33 +23,20 @@ Web の Run ID をローカル Agent に渡し、MCP stdio で同じ Run、固�
 - `excluded` がない従来の `genzu.snapshot.v1` は ID と Evidence ID を維持する。取込範囲は不明であり、除外なしとは見なさない。
 - `no_match` は索引対象内の正常 0 件。除外資料は未検索。固定版の保存済み本文を読み出せない場合は `source_unavailable`。いずれも資料全体の不存在を示さない。
 
-## VS Code から試す
+## Web → デスクトップ Agent → Web
 
-まず Web を起動して資料を保存し、Run を作る。VS Code の MCP 設定にローカル stdio サーバーを追加する。以下の絶対パスは利用者の環境に合わせる。
+1. 取り込み前でも「ローカル Agent で実行」を確認できる。「初回だけ」からこの Web と同じ `GENZU_DATA_DIR` と実行ファイルを含む設定を表示し、選んだクライアントに登録する。Web はクライアントの設定ファイルを変更しない。
+2. ソースを取り込んで「設計書一式の作成を始める」を選ぶ。作成済みの Run で「Copilot でこの Run を開く」または「Codex でこの Run を開く」をクリックする。外部アプリを開く確認が出た場合は、表示されたアプリを確認する。
+3. ローカル Agent に同じ Run・Snapshot の依頼文が入る。内容を確認して一度だけ送信する。Agent は MCP の `genzu_get_generation_guide` から、同梱 Skill とテンプレート定義を読むため、この連携に別の Skill インストールは不要。
+4. Web は作業の取得と草案の返却を表示する。アプリを開いただけでは「作業を取得済み」にならない。返却後は Web で両冊を照合・交付する。
 
-```json
-{
-  "servers": {
-    "genzu": {
-      "type": "stdio",
-      "command": "/absolute/path/to/genzu/server/target/debug/genzu",
-      "args": ["mcp"],
-      "env": {"GENZU_DATA_DIR": "/absolute/path/to/genzu/.genzu"}
-    }
-  }
-}
-```
+### 初回の接続先と動作条件
 
-`GENZU_DATA_DIR` は引数なしで起動した Web と同じ、既存の絶対パス。Windows の場合は実際の `genzu.exe` パスに置き換える。Copilot の Agent 画面で「Genzu の Run ID … を取得し、出荷条件を検索して根拠 ID と未検索範囲を示して」と指定する。[VS Code の MCP 設定](https://code.visualstudio.com/docs/agent-customization/mcp-servers) · [共通 Skill](../../skills/genzu-source-investigation/SKILL.md)
-
-### 設計書一式を作る場合
-
-1. Web で資料を取り込んで Run を開始し、「設計書一式の作成を始める」を選ぶ。接続確認にはまず公開サンプルを使う。
-2. VS Code Copilot のワークスペースで [共通 Skill](../../skills/genzu-source-investigation/SKILL.md) を利用できるようにし、画面に表示された依頼文を一回渡す。Web を閉じても Agent が別 Run を作らないよう、指示された Run ID と固定版を確認する。
-3. Copilot の実行結果が元の Run に戻ったことを Web で確認する。業務概要・技術概要・同じ用例 ID の両視点の記述を照合する。調査が中断したら、同じ Run の未完了の単位を再開する。
-4. レビューで確認した後、二冊の Excel／Markdown を一つの ZIP で交付する。MCP の作業完了だけで正式交付が済んだとは扱わない。
-
-Copilot の Agent が読む資料は、そのモデル経由での処理が許可されたものに限る。Genzu の Web／MCP がローカルであることだけでは、利用するモデルへのデータ転送がないとは言えない。[現行の一式生成・受入手順](project-design-book-ja.md)
+- **GitHub Copilot**: [VS Code Agents ウィンドウのディープリンク](https://code.visualstudio.com/docs/configure/command-line#_prepare-a-new-agent-session-draft)に対応した VS Code（1.140 以降）が必要。登録は [Copilot Global の構成](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)を優先し、`~/.copilot/mcp-config.json`（`COPILOT_HOME` を設定した場合はその下）の `mcpServers.genzu` に表示された内容をマージする。既存の VS Code 管理設定向けの追加リンクは別に設けている。リモート環境ではなく同じ PC のローカルセッションを選ぶ。
+- **Codex**: [ChatGPT デスクトップの Codex ディープリンク](https://learn.chatgpt.com/docs/reference/commands#deep-links)を使う。Web の設定を `~/.codex/config.toml` の `[mcp_servers.genzu]` と `[mcp_servers.genzu.env]` に登録し、新しいローカルチャットを開く。既に同名があれば重複登録せず更新する。
+- 連携ボタンはクライアントの入力欄を準備するもので、自動送信はしない。開けない場合、古いクライアント、既存の入力がある場合は、同じ Run の指示をコピーして渡せる。URL には固定の依頼文と ID のみを入れ、資料、ローカルパス、認証情報は入れない。
+- 「受付待ち」は作業の取得がまだ観測されていない状態で、MCP 未登録を意味しない。「取得済み」は有効な作業割当を示し、クライアントの生存やオンライン状態を保証しない。期限切れや一時停止時は同じ Run で続けられる。画面からネットワーク状態を取得できない場合は最終取得結果として表示する。
+- Genzu の Web／MCP がローカルでもモデルへのデータ転送がないとは言えない。資料は利用するモデルでの処理が許可されたものに限る。初回は公開サンプルを使う。[現行の一式生成・受入手順](project-design-book-ja.md)
 
 ## 検証と未実装
 

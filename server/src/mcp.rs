@@ -200,6 +200,27 @@ impl LocalAgent {
     }
 
     #[tool(
+        description = "Read the bundled Genzu authoring Skill and template schemas for an existing generation Run. Use this once after handing off from the Web; it does not claim or start work."
+    )]
+    async fn genzu_get_generation_guide(
+        &self,
+        Parameters(args): Parameters<RunKey>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self
+            .run_query(args.run_id, |repo, project, run| {
+                let plan = repo.generation(&project, &run.run_id)?;
+                Ok(json!({
+                    "runId": plan.run_id,
+                    "snapshotId": plan.snapshot_id,
+                    "plannedProfiles": plan.planned_profiles,
+                    "skill": include_str!("../../skills/genzu-source-investigation/SKILL.md"),
+                    "templates": genzu::handoff::template_schema(),
+                }))
+            })
+            .await)
+    }
+
+    #[tool(
         description = "Read progress, selected source sets, plan and uncovered work of this whole-book Run. No lease keys are returned."
     )]
     async fn genzu_get_generation(

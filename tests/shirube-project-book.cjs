@@ -97,6 +97,14 @@ async function main(){
    graphRevision=graph.revision;
    assert(graph.edges.some(x=>x.structureCandidateId===edge.candidateId&&x.status==='candidate'));
   }
+  const promptURL=new URL(await page.getByRole('link',{name:'Copilot でこの Run を開く',exact:true}).getAttribute('href'));
+  assert(promptURL.searchParams.get('prompt').includes(runId));
+  await page.getByText('Agent の受付待ち',{exact:true}).waitFor();
+  const bundled=await tool('genzu_get_generation_guide');
+  assert.equal(bundled.runId,runId);
+  assert.equal(bundled.snapshotId,snapshotId);
+  assert(bundled.skill.includes('genzu_assemble_generation'));
+  assert(bundled.templates.profiles.some(p=>p.profileId==='use_case'));
   const find=(suffix)=>{const f=snapshot.files.find(x=>x.relativePath.endsWith(suffix));assert(f,suffix);return f;};
   async function evidence(f,start,end=start,side='implementation'){
    const args={sourceId:f.sourceId,startLine:start,endLine:end};
@@ -120,6 +128,7 @@ async function main(){
    const u=claimed.unit;
    if(!u)break;
    unitCount++;
+   if(unitCount===1)await page.getByText('Agent が作業を取得済み',{exact:true}).waitFor();
    const rows=[];
    const make=(text,fields,refs,section=u.sectionId)=>rows.push({id:'row-'+(rows.length+1),profileId:u.profileId,sectionId:section,text,
      ...(fields?{fields}:{}),status:'observed',sourceRefs:refs});
@@ -232,6 +241,7 @@ async function main(){
   assert.equal(unitCount,plan.units.length);
   assert(partialObserved,'real DDL should span a partial submission');
   const merged=await tool('genzu_assemble_generation');
+  await page.getByText('草案が Web に戻りました',{exact:true}).waitFor();
   assert.equal(merged.workflow.draft.origin,'generated');
   const draft=merged.workflow.draft;
   assert(draft.statements.length>=75);

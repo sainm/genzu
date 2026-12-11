@@ -1,0 +1,19 @@
+.la-setup,.la-handoff{background:#f2f8f5;border:1px solid #c8ded4;border-radius:12px;padding:1rem;margin:.85rem 0}
+.la-kicker{font-size:.72rem;font-weight:800;letter-spacing:.1em;color:#14634d}
+.la-setup h3,.la-handoff h3,.la-config h4{margin:.2rem 0 .35rem;color:#15363d}
+.la-clients,.la-config-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.65rem;margin:.7rem 0}
+.la-clients>div,.la-config-grid>section{display:grid;align-content:start;gap:.2rem;border:1px solid #d4e1df;border-radius:8px;padding:.7rem;background:#fff;min-width:0}
+.la-clients span{color:#516970;font-size:.83rem}
+.la-config button,.la-handoff details button{margin-top:.65rem}
+.la-handoff pre,.la-config pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;padding:.65rem;border-radius:6px;max-width:100%;font-size:.78rem;margin:.6rem 0}
+.la-steps{list-style:none;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.45rem;padding:0;margin:.7rem 0;font-size:.83rem}
+.la-steps li{display:flex;gap:.4rem;align-items:center;border:1px solid #d4e1df;background:#fff;border-radius:8px;padding:.48rem;color:#516970}
+.la-steps li[aria-current=step]{background:#d6eee3;border-color:#69a48c;color:#153d30;font-weight:750}
+.la-steps .la-done{color:#14634d}
+.la-steps span{display:inline-grid;place-items:center;min-width:1.35rem;height:1.35rem;background:#eef5f2;border-radius:50%;font-weight:800}
+.la-status{margin:.8rem 0;padding:.65rem .8rem;border-left:3px solid #408875;background:#fff;border-radius:6px}
+.la-status strong{color:#184f41}.la-launch{display:flex;flex-wrap:wrap;gap:.6rem;margin:.8rem 0 .35rem}
+.la-action{display:inline-flex;align-items:center;min-height:42px;padding:.5rem .8rem;border:1px solid #14634d;border-radius:7px;background:#14634d;color:white;font-weight:750;text-decoration:none;font-size:.88rem;justify-self:start}
+.la-action:hover{background:#104b3b;color:#fff}.la-secondary{color:#14634d;background:white}
+.la-help{margin:.25rem 0 .75rem}
+@media(max-width:620px){.la-clients,.la-config-grid,.la-steps{grid-template-columns:1fr}.la-launch>.la-action{width:100%}}

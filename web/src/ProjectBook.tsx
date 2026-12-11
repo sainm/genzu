@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import './project-book.css';
+import {LocalAgentHandoff, type AgentStage} from './LocalAgent';
 
 export type GenerationPhase = 'planned' | 'in_progress' | 'ready_to_assemble' | 'assembled';
 type BatchStatus = 'pending' | 'leased' | 'completed' | 'blocked';
@@ -33,12 +34,7 @@ type Props = {
 };
 
 const statusNames: Record<BatchStatus, string> = {pending:'未着手',leased:'作業中',completed:'提出済み',blocked:'未確認・留保'};
-const phases: Record<GenerationPhase,string> = {
-  planned:'計画済み · Agent の接続待ち',
-  in_progress:'調査・執筆中',
-  ready_to_assemble:'全担当分を受領 · 統合待ち',
-  assembled:'一式の草案を作成済み',
-};
+const phases: ReadonlySet<string> = new Set(['planned','in_progress','ready_to_assemble','assembled']);
 
 export const bookNames: Record<string,string> = {
   book_overview:'業務の全体像',technical_overview:'システム構成',use_case:'業務・技術の対応',business_rule:'業務ルール',implementation_map:'実装対応',
@@ -57,7 +53,7 @@ export async function getGeneration(runId: string, opts: {start?: boolean; sourc
   if (res.status === 404 && !opts.start) return null;
   const data = await res.json().catch(() => null);
   if (!res.ok) throw Error(data?.message ?? `計画を取得できませんでした（HTTP ${res.status}）。`);
-  if (!data || data.runId !== runId || !Array.isArray(data.units) || !Object.hasOwn(phases, data.phase)) {
+  if (!data || data.runId !== runId || !Array.isArray(data.units) || !phases.has(data.phase)) {
     throw Error('一式作成の状態を確認できませんでした。');
   }
   return data as Generation;
@@ -70,7 +66,7 @@ export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
   const [refreshing,setRefreshing] = useState(false);
   const [loaded,setLoaded] = useState(Boolean(initial));
   const [error,setError] = useState('');
-  const [notice,setNotice] = useState('');
+  const [pollFailed,setPollFailed] = useState(false);
   const [retry,setRetry] = useState(0);
   const version = useRef(0);
   const mounted = useRef(false);
@@ -82,6 +78,7 @@ export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
     setPlan(next);
     setLoaded(true);
     setError('');
+    setPollFailed(false);
     output.current(next);
   };
 
@@ -107,7 +104,10 @@ export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
           complete = next?.phase === 'assembled';
         }
       } catch (e) {
-        if (!controller.signal.aborted && seq === version.current) setError(e instanceof Error ? e.message : '状態を読み込めません。');
+        if (!controller.signal.aborted && seq === version.current) {
+          setError(e instanceof Error ? e.message : '状態を読み込めません。');
+          setPollFailed(true);
+        }
       } finally {
         if (!controller.signal.aborted && seq === version.current) setRefreshing(false);
       }
@@ -120,7 +120,7 @@ export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
   async function mutate(action: () => Promise<Generation|null>) {
     if (mutating.current) return;
     mutating.current=true;
-    setBusy(true); setRefreshing(false); setError(''); setNotice('');
+    setBusy(true); setRefreshing(false); setError('');
     ++version.current;
     try {
       const next = await action();
@@ -146,20 +146,12 @@ export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
   const counts = plan?.scope ?? {indexedCount:scope.files.length,excludedCount:scope.excludedCount,unclassifiedCount:undefined};
   const blockedOverview = plan?.units.some(unit=>['book_overview','technical_overview','use_case'].includes(unit.profileId) && unit.status === 'blocked');
   const runLink = new URL(`/?run=${encodeURIComponent(runId)}#book`,window.location.href).href;
-  const agentText = `Genzu の一式作成をこの Run で続けてください。Run ID: ${runId}\n`
-    + 'genzu_get_generation で保存済み計画を確認し、genzu_claim_generation_unit で担当を取得してください。'
-    + '同じ固定版から原文を照合し、章ごとの記述を genzu_complete_generation_unit で提出してください。'
-    + 'Genzu Skill に従い、業務仕様とシステム詳細を同じ useCaseId の use_case 記述としてまとめてください。'
-    + '確認できない内容は理由を記録してください。全作業単位を処理後、genzu_assemble_generation で一式の草案に統合してください。'
-    + '人の照合・承認・交付は実行しないでください。';
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(agentText);
-      setNotice('Agent への指示をコピーしました。');
-    } catch {
-      setNotice('コピーできませんでした。下の指示を選択してコピーしてください。');
-    }
-  }
+  const agentStage: AgentStage = pollFailed ? 'stale'
+    : plan?.phase === 'assembled' ? 'review'
+    : plan?.phase === 'ready_to_assemble' ? 'assemble'
+    : tally.leased ? 'claimed'
+    : plan?.phase === 'in_progress' ? 'paused'
+    : 'waiting';
 
   return <section className="panel pb-panel" id="book" aria-labelledby="book-heading">
     <div className="tag">03 / DESIGN BOOK</div>
@@ -176,8 +168,9 @@ export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
       <button type="button" disabled={busy || !loaded} onClick={()=>void mutate(()=>getGeneration(runId,{start:true}))}>{busy ? '計画を準備中…' : 'この範囲で一式作成を開始'}</button>
     </div>}
     {plan && <>
+      <LocalAgentHandoff runId={runId} snapshotId={scope.snapshotId} stage={agentStage}/>
       <div className="pb-phase">
-        <div><span className="pb-kicker">現在の状態</span><strong role="status">{phases[plan.phase]}</strong></div>
+        <strong>章ごとの作成状況</strong>
         <button type="button" className="secondary" disabled={busy || refreshing} onClick={()=>setRetry(x=>x+1)}>最新の状態を取得</button>
       </div>
       {Boolean(plan.scope?.sourceSetIds.length) && <p><strong>対象の資料群：</strong>{plan.scope!.sourceSetIds.join('、')}</p>}
@@ -204,11 +197,7 @@ export default function ProjectBook({runId,scope,initial,onPlan}: Props) {
       {plan.phase === 'assembled'
         ? <p className="pb-next"><strong>次：人が読み、記述と留保を照合します。</strong><br/><a className="pb-review-link" href={`/?run=${encodeURIComponent(runId)}#review`}>一式の草案を開く</a></p>
         : <div className="pb-next">
-          <strong>{plan.phase === 'ready_to_assemble' ? '次：Agent で全章を統合してください。' : '次：この Run の指示を MCP 接続済みの Agent に渡してください。'}</strong>
-          <p>この画面はモデルを起動しません。すでに作業中なら同じ Agent を使い、別の調査を作る必要はありません。</p>
-          <div className="actions"><button type="button" className="secondary" onClick={()=>void copy()}>Agent への指示をコピー</button><a href={runLink}>再開用の Run リンク</a></div>
-          {notice && <p role="status">{notice}</p>}
-          <details><summary>Agent への指示を表示</summary><pre>{agentText}</pre></details>
+          <a href={runLink}>再開用の Run リンク</a>
           {plan.phase === 'ready_to_assemble' && <details><summary>Agent が統合前に停止した場合</summary>
             <p>提出済みの担当分と留保を一つにまとめます。AI による追加の処理は行いません。</p>
             <button type="button" className="secondary" disabled={busy} onClick={()=>void mutate(()=>action('/assemble'))}>提出済みの章を統合する</button>

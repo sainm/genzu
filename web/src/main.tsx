@@ -6,6 +6,7 @@ import BusinessGraph from './BusinessGraph';
 import SourceStructure from './SourceStructure';
 import IndexedSearch from './IndexedSearch';
 import { ArchiveImport } from './ArchiveImport';
+import {AgentSetup} from './LocalAgent';
 import ProjectBook, {getGeneration, type Generation, type GenerationPhase} from './ProjectBook';
 
 type Source = { sourceId: string; sourceSetId: string; relativePath: string; bytes: number; lines: number; contentHash: string };
@@ -168,7 +169,7 @@ function App() {
       const plan = await getGeneration(next.runId, {start:true,sourceSetIds:bookGroups});
       if (!plan || plan.snapshotId !== fixed.snapshotId) throw Error('固定版の一式作成計画を確認できません。');
       setBookInitial(plan); setBookPhase(plan.phase); setBookRetryRun(null);
-      setMessage('一式作成の計画を固定しました。次は同じ Run を Agent へ渡します。');
+      setMessage('一式作成の計画を固定しました。下の連携欄から、同じ Run を Copilot または Codex で開けます。');
     });
   }
   useEffect(() => {
@@ -196,7 +197,7 @@ function App() {
   return <div className="shell">
     <aside className="rail">
       <div className="logo"><span>源</span><div><strong>Genzu</strong><small>復元・引継ぎ</small></div></div>
-      <nav aria-label="ワークフロー"><a href="#intake">01　ソース取込</a><a href="#run">02　一式作成を開始</a>{run && <a href="#book">03　作成の進み具合</a>}{run && <a href="#review">04　草案・レビュー</a>}<a href="#evidence">原文と根拠</a>{run && <a href="#graph">業務関係図</a>}{run && <a href="#source-structure">実装構造</a>}</nav>
+      <nav aria-label="ワークフロー"><a href="#intake">01　ソース取込</a><a href="#run">02　一式作成を開始</a><a href="#agent-setup">Agent 連携</a>{run && <a href="#book">03　作成の進み具合</a>}{run && <a href="#review">04　草案・レビュー</a>}<a href="#evidence">原文と根拠</a>{run && <a href="#graph">業務関係図</a>}{run && <a href="#source-structure">実装構造</a>}</nav>
       <footer>ローカル開発版<br/>ローカル Agent 対応</footer>
     </aside>
     <main>
@@ -242,6 +243,7 @@ function App() {
 
       <section className="panel" id="run">
         <div className="tag">02 / RUN</div><h2>調査範囲を固定する</h2>
+        <AgentSetup/>
         <div className="pb-entry"><strong>設計書一式の作成</strong>
           <p>選んだ固定版の資料を対象に、一つの作業として計画します。AI による調査・執筆は接続したローカル Agent が行います。</p>
           {sourceGroups.length > 1 && (!run || bookRetryRun) && <details className="pb-groups">

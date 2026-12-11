@@ -18,7 +18,7 @@ cargo run --locked --manifest-path server/Cargo.toml
 
 1. Git のないフォルダー、ファイル、または ZIP を取り込みます。Excel・Word/RTF・テキスト PDF は対応範囲で原文位置付きで取り込めます。索引外の資料と理由は固定版に残ります。
 2. 「設計書一式の作成を始める」を選ぶと、一つの Run に固定範囲、文書種別と作業単位の候補を保存します。
-3. 接続した Agent に画面の指示を一回渡します。Agent が同じ Run の作業を順に取り、根拠付き記述を提出し、同じ用例 ID で業務仕様書とシステム詳細設計書を対応づけます。単独の手入力草案は別モードです。
+3. Web の「Copilot でこの Run を開く」か「Codex でこの Run を開く」を選び、開いた依頼文を確認して送信します。Agent が同じ Run の作業を順に取り、根拠付き記述を提出し、同じ用例 ID で業務仕様書とシステム詳細設計書を対応づけます。単独の手入力草案は別モードです。
 4. 業務と技術の草案を人が照合します。未確認は理由を残します。正式交付は、二冊の日本語 Markdown・編集用 XLSX・根拠・残課題・照合情報を持つ一つの ZIP です。
 
 テキストは UTF-8、ZIP は利用者が明示した場合に Windows-31J にも対応します。固定版は 8,000 ファイル・索引本文合計 64 MiB・1 ファイルの索引本文 1 MiB まで。ZIP 送信は 16 MiB、直接送信する設計資料は 1 MiB まで。PDF と旧バイナリ Word の本文抽出は任意のローカル変換器に依存し、読み取れない資料は確認済みとして扱いません。実企業ソースでの性能、VS Code Copilot 実機、各社テンプレートの忠実出力は未検証または範囲外です。保存先は既定で `.genzu/`。ローカル単一利用者用でネットワークに公開しないでください。
@@ -35,7 +35,7 @@ bash tests/shirube-release-runtime.sh
 
 ## ローカル Agent と同じ Run を参照・提出
 
-Web で Run を作り、表示された ID をローカル Agent に渡します。MCP は `genzu mcp` で起動し、Web と同じ既存の `GENZU_DATA_DIR` を絶対パスで指定します。検索範囲と除外資料は区別され、Agent の引用は Web と同じ Evidence ID になります。
+Web の「ローカル Agent で実行」から、初回だけ MCP の設定を登録します。一式作成を始めた後、Copilot または Codex のボタンが同じ Run の依頼文をデスクトップに渡します。Web の受付待ち・作業取得・草案返却は、実際の Run の状態に基づきます。検索範囲と除外資料は区別され、Agent の引用は Web と同じ Evidence ID になります。
 
 - [VS Code の設定・実装ノート](docs/design/implementation-stdio-mcp-v0.3-ja.md)
 - [Agent 用共通 Skill](skills/genzu-source-investigation/SKILL.md)

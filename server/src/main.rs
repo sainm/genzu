@@ -30,6 +30,7 @@ struct App {
     repo: Repository,
     web: PathBuf,
     authority: String,
+    agent_setup: Option<serde_json::Value>,
 }
 struct ApiError(Error);
 type Api<T> = Result<Json<T>, ApiError>;
@@ -93,6 +94,12 @@ async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
         result.headers_mut().insert(k, HeaderValue::from_static(v));
     }
     result
+}
+
+async fn local_agent_setup(State(a): State<App>) -> Api<serde_json::Value> {
+    // Only advertised through the existing loopback/origin/custom-header guard.
+    // This describes the currently running binary; the Web server launches nothing.
+    a.agent_setup.map(Json).ok_or(ApiError(Error::Unavailable))
 }
 
 async fn imports(
@@ -389,13 +396,17 @@ async fn main() -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "GENZU_PORT must be a u16"))?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
+    let data_dir = std::path::absolute(
+        env::var_os("GENZU_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| ".genzu".into()),
+    )?;
     let app = App {
-        repo: Repository::open(
-            env::var_os("GENZU_DATA_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| ".genzu".into()),
-        )
-        .map_err(|_| io::Error::other("Cannot create data directory"))?,
+        repo: Repository::open(data_dir.clone())
+            .map_err(|_| io::Error::other("Cannot create data directory"))?,
+        agent_setup: env::current_exe().ok().zip(data_dir.to_str()).and_then(|(command, data)| {
+            Some(json!({"command":command.to_str()?, "args":["mcp"], "env":{"GENZU_DATA_DIR":data}}))
+        }),
         web: env::var_os("GENZU_WEB_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| "web/dist".into()),
@@ -404,6 +415,7 @@ async fn main() -> io::Result<()> {
     let router = Router::new()
         .route("/", get(index))
         .route("/assets/{name}", get(asset))
+        .route("/api/v1/local-agent/setup", get(local_agent_setup))
         .route(
             "/api/v1/health",
             get(|| async { Json(json!({"status":"ok","stage":"non_ai_workbench"})) }),
