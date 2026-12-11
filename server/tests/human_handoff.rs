@@ -24,11 +24,13 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
             Import {
                 vcs_origins: vec![
                     VcsOrigin {
+                        resolved_from: None,
                         source_set_id: "chosen".into(),
                         system: VcsSystem::Git,
                         revision: "a".repeat(40),
                     },
                     VcsOrigin {
+                        resolved_from: None,
                         source_set_id: "other".into(),
                         system: VcsSystem::Svn,
                         revision: "999".into(),

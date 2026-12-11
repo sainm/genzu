@@ -424,7 +424,8 @@ impl LocalAgent {
                     "workflow":repo.workflow(&project, &run.run_id)?,
                     "indexedCount":snapshot.files.len(),
                     "excludedCount":snapshot.excluded.as_ref().map(Vec::len),
-                    "declaredVcsOrigins":snapshot.vcs_origins,
+                    "declaredVcsOrigins":snapshot.vcs_origins.iter().filter(|v| v.resolved_from.is_none()).collect::<Vec<_>>(),
+                    "resolvedVcsOrigins":snapshot.vcs_origins.iter().filter_map(genzu::VcsOrigin::resolved_receipt).collect::<Vec<_>>(),
                     "runPath":format!("/?run={}#run", run.run_id),
                 }))
             })

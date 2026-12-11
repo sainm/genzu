@@ -21,3 +21,6 @@ calamine = "0.31"
 quick-xml = "0.38"
 cfb = "0.10"
 rusqlite = { version = "0.38", features = ["bundled"] }
+url = "2"
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -75,6 +75,7 @@ fn versions_are_optional_validated_canonical_and_immutable_per_source_set() {
         }],
     };
     let git = |revision: String| VcsOrigin {
+        resolved_from: None,
         source_set_id: "app".into(),
         system: VcsSystem::Git,
         revision,
@@ -102,6 +103,7 @@ fn versions_are_optional_validated_canonical_and_immutable_per_source_set() {
         input(
             "db",
             vec![VcsOrigin {
+                resolved_from: None,
                 source_set_id: "db".into(),
                 system: VcsSystem::Svn,
                 revision: "9223372036854775808".into(),
@@ -118,6 +120,7 @@ fn versions_are_optional_validated_canonical_and_immutable_per_source_set() {
             input(
                 "db",
                 vec![VcsOrigin {
+                    resolved_from: None,
                     source_set_id: "db".into(),
                     system: VcsSystem::Svn,
                     revision: "00123".into(),

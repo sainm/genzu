@@ -61,6 +61,8 @@ pub struct Package {
     pub excluded_count: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub declared_vcs_origins: Vec<crate::VcsOrigin>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resolved_vcs_origins: Vec<serde_json::Value>,
     pub sources: Vec<SourceRow>,
     pub statements: Vec<StatementRow>,
     pub citations: Vec<CitationRow>,
@@ -800,6 +802,9 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
     if !p.declared_vcs_origins.is_empty() {
         manifest["scope"]["declaredVcsOrigins"] = json!(p.declared_vcs_origins);
     }
+    if !p.resolved_vcs_origins.is_empty() {
+        manifest["scope"]["resolvedVcsOrigins"] = json!(p.resolved_vcs_origins);
+    }
     if dual {
         manifest["books"] = json!([
             {"title":"業務仕様書","markdown":"business-spec.md","workbook":"business-spec.xlsx"},
@@ -943,6 +948,7 @@ mod tests {
             reviewer: Some("確認担当".into()),
             excluded_count: Some(1),
             declared_vcs_origins: Vec::new(),
+            resolved_vcs_origins: Vec::new(),
             graph: None,
             generation: None,
             sources: vec![

@@ -47,6 +47,7 @@ async function main(){
   await page.goto(base);
   await page.getByText('ZIP から固定版を作る',{exact:true}).click();
   const zipForm=page.locator('form').filter({has:page.getByLabel('ZIP ファイル',{exact:true})});
+  await zipForm.getByText('取得済み ZIP の版を手入力する（任意）',{exact:true}).click();
   await zipForm.getByLabel('バージョン管理').selectOption('git');
   await zipForm.getByLabel('Git コミット ID').fill(pin);
   await page.getByLabel('ZIP ファイル',{exact:true}).setInputFiles(archive);
@@ -57,6 +58,7 @@ async function main(){
   assert.equal(snapshot.files.length,115);
   const expectedOrigins=[{sourceSetId:'archive-01',system:'git',revision:pin}];
   assert.deepEqual(snapshot.vcsOrigins,expectedOrigins);
+  await page.getByText('バージョン詳細',{exact:true}).click();
   await page.getByText(pin,{exact:true}).waitFor();
   await page.getByLabel('調査対象').fill('Shirube 設計変更の品質審査');
   const planned=page.waitForResponse(r=>r.url().endsWith('/generation')&&r.request().method()==='POST'&&r.ok());

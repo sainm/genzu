@@ -8,3 +8,19 @@
 .vcs-source small { display: block; margin-top: .5rem; }
 .vcs-origins { margin: .75rem 0; }
 .vcs-origins ul { margin: .4rem 0; padding-left: 1.4rem; overflow-wrap: anywhere; }
+
+.repo-import { background: #f5f8ff; border: 1px solid #d6e3fa; border-radius: .8rem; padding: .75rem .9rem; margin: .75rem 0 1rem; }
+.repo-import fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.repo-import legend { font-weight: 700; }
+.repo-import input[type=url] { width: 100%; }
+.repo-types { display: flex; flex-wrap: wrap; gap: .5rem; padding: .65rem 0; }
+.repo-types label { background: #fff; border: 1px solid #d6e3fa; border-radius: .55rem; padding: .45rem .75rem; display: flex; align-items: center; gap: .4rem; margin: 0; }
+.repo-types input { margin: 0; }
+.repo-import details { margin: .5rem 0 .75rem; }
+.repo-import small { color: #52627a; }
+
+/* Radio and checkbox controls must not inherit the full-width text-field box. */
+.panel input[type=radio], .panel input[type=checkbox] {
+  width: 1rem; min-height: 1rem; height: 1rem; padding: 0; flex: 0 0 auto; accent-color: var(--pine);
+}
+.repo-types label { white-space: nowrap; }

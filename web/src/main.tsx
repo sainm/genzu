@@ -6,6 +6,7 @@ import BusinessGraph from './BusinessGraph';
 import SourceStructure from './SourceStructure';
 import IndexedSearch from './IndexedSearch';
 import { ArchiveImport } from './ArchiveImport';
+import { RepositoryImport } from './RepositoryImport';
 import { blankVcs, readVcs, VcsOrigins, VcsSource, type VcsOrigin } from './VcsSource';
 import {AgentSetup} from './LocalAgent';
 import ProjectBook, {getGeneration, type Generation, type GenerationPhase} from './ProjectBook';
@@ -216,8 +217,18 @@ function App() {
       <div className="grid">
         <section className="panel" id="intake" aria-labelledby="intake-title">
           <div className="tag">01 / INTAKE</div><h2 id="intake-title">ソースを取り込む</h2>
-          <p>手元のフォルダー・ファイル・ZIP を取り込みます。Git や SVN の版は必要に応じて記録できます。</p>
-          <VcsSource value={vcs} change={setVcs} disabled={busy}/>
+          <RepositoryImport busy={busy} run={async request=>{
+            setBusy(true); setError(''); setMessage('');
+            try {return await api<Snapshot>('/vcs-import',request);}
+            finally {setBusy(false);}
+          }} onImported={s=>{
+            showSnapshot(s); setRoots(previous=>[...new Set([...previous,s.snapshotId])]);
+            setMessage('リポジトリを取り込み、取得した版を固定しました。');
+          }}/>
+          <p>または、手元のフォルダー・ファイル・ZIP を使います。VCS は不要です。</p>
+          <details><summary>取得済みファイルの版を手入力する（任意）</summary>
+            <VcsSource value={vcs} change={setVcs} disabled={busy}/>
+          </details>
           <label>ソース群 ID<input value={sourceSet} disabled={busy} onChange={e => setSourceSet(e.target.value)}/></label>
           <div className="actions">
             <label className="upload">フォルダーを追加<input type="file" multiple {...folderAttributes} disabled={busy} onChange={e => {

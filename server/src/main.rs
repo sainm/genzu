@@ -107,12 +107,24 @@ async fn imports(
     Path(p): Path<String>,
     Json(x): Json<Import>,
 ) -> Api<Snapshot> {
+    if x.vcs_origins.iter().any(|v| v.resolved_from.is_some()) {
+        return Err(ApiError(Error::Invalid(
+            "取得元の確認はリポジトリ取込で行います",
+        )));
+    }
     if x.files.iter().any(|f| f.archive_origin.is_some()) {
         return Err(ApiError(Error::Invalid(
             "ZIP の原本情報はサーバーが計算します",
         )));
     }
     work(move || a.repo.import(&p, x)).await
+}
+async fn fetch_vcs(
+    State(a): State<App>,
+    Path(p): Path<String>,
+    Json(input): Json<genzu::vcs::Fetch>,
+) -> Api<Snapshot> {
+    work(move || genzu::vcs::import(&a.repo, &p, input)).await
 }
 async fn list(State(a): State<App>, Path(p): Path<String>) -> Api<Vec<String>> {
     work(move || a.repo.snapshots(&p)).await
@@ -195,6 +207,7 @@ async fn archive(
         let origin = match (q.vcs_system, q.vcs_revision) {
             (None, None) => None,
             (Some(system), Some(revision)) => Some(genzu::VcsOrigin {
+                resolved_from: None,
                 source_set_id: group.clone(),
                 system,
                 revision,
@@ -429,6 +442,10 @@ async fn main() -> io::Result<()> {
         .route("/", get(index))
         .route("/assets/{name}", get(asset))
         .route("/api/v1/local-agent/setup", get(local_agent_setup))
+        .route(
+            "/api/v1/projects/{project}/vcs-import",
+            post(fetch_vcs).layer(DefaultBodyLimit::max(8192)),
+        )
         .route(
             "/api/v1/health",
             get(|| async { Json(json!({"status":"ok","stage":"non_ai_workbench"})) }),

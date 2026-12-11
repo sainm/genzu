@@ -6,6 +6,7 @@ pub mod generation;
 pub mod handoff;
 pub mod search_index;
 pub mod structure;
+pub mod vcs;
 pub mod workflow;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -52,6 +53,8 @@ pub struct VcsOrigin {
     pub source_set_id: String,
     pub system: VcsSystem,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_from: Option<vcs::ResolvedFrom>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,7 +65,17 @@ pub enum VcsSystem {
 }
 
 impl VcsOrigin {
-    fn normalize(&mut self) -> Result<()> {
+    /// Branch and revision can be exported; the repository URL stays local.
+    pub fn resolved_receipt(&self) -> Option<serde_json::Value> {
+        self.resolved_from.as_ref().map(|origin| {
+            serde_json::json!({
+                "sourceSetId":self.source_set_id, "system":self.system,
+                "revision":self.revision, "branch":origin.branch,
+            })
+        })
+    }
+
+    pub(crate) fn normalize(&mut self) -> Result<()> {
         slug(&self.source_set_id)?;
         match self.system {
             VcsSystem::Git

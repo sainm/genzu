@@ -38,7 +38,7 @@ async function main() {
     await page.goto(url);
     await page.getByText('ZIP から固定版を作る', { exact: true }).click();
     const file = page.getByLabel('ZIP ファイル', { exact: true });
-    const encoding = page.getByLabel('Windows-31J（CP932）を許可');
+    const encoding = page.locator('form').filter({has: file}).getByLabel('Windows-31J（CP932）を許可');
     const button = page.getByRole('button', { name: 'ZIP を取り込む' });
     await file.setInputFiles(zip);
     await button.click();
@@ -64,6 +64,7 @@ async function main() {
     assert.equal(await merge.isChecked(), false);
 
     const folderScope=page.getByRole('region',{name:'ソースを取り込む'});
+    await folderScope.getByText('取得済みファイルの版を手入力する（任意）',{exact:true}).click();
     await folderScope.getByLabel('バージョン管理',{exact:true}).first().selectOption('svn');
     await folderScope.getByLabel('SVN リビジョン',{exact:true}).fill('000123');
     const exportDir=path.join(tmp,'svn-export');
@@ -74,7 +75,8 @@ async function main() {
     await folderScope.getByText('1 件を準備中',{exact:true}).waitFor();
     await folderScope.getByRole('button',{name:'固定版として保存'}).click();
     await page.getByRole('status').getByText('固定版を保存しました。',{exact:true}).waitFor();
-    await page.getByText('source-01 / SVN 123',{exact:true}).waitFor();
+    await page.locator('.vcs-origins li').filter({hasText:'source-01 / SVN'}).waitFor();
+    await page.getByText('バージョン詳細',{exact:true}).click();
     await page.getByText('123',{exact:true}).waitFor();
     await page.reload();
     const saved=page.getByLabel('保存済みスナップショット');
@@ -87,6 +89,7 @@ async function main() {
     }
     assert.ok(svnId);
     await saved.selectOption(svnId);
+    await page.getByText('バージョン詳細',{exact:true}).click();
     await page.getByText('123',{exact:true}).waitFor();
     assert.deepEqual(pageErrors, []);
     console.log('Passed: Chromium ZIP upload, visible exclusions, explicit CP932 and search of the normalized source.');

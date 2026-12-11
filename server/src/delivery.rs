@@ -241,8 +241,15 @@ impl Repository {
             excluded_count,
             declared_vcs_origins: snapshot
                 .vcs_origins
-                .into_iter()
+                .iter()
+                .filter(|v| v.resolved_from.is_none() && in_scope(&v.source_set_id))
+                .cloned()
+                .collect(),
+            resolved_vcs_origins: snapshot
+                .vcs_origins
+                .iter()
                 .filter(|v| in_scope(&v.source_set_id))
+                .filter_map(crate::VcsOrigin::resolved_receipt)
                 .collect(),
             sources,
             statements,

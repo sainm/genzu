@@ -1,6 +1,6 @@
 export type VcsSystem = 'git' | 'svn';
 export type VcsSelection = { system: '' | VcsSystem; revision: string };
-export type VcsOrigin = { sourceSetId: string; system: VcsSystem; revision: string };
+export type VcsOrigin = { sourceSetId: string; system: VcsSystem; revision: string; resolvedFrom?: { url: string; branch?: string } };
 export const blankVcs: VcsSelection = { system: '', revision: '' };
 const name = (system: VcsSystem) => system === 'git' ? 'Git' : 'SVN';
 
@@ -30,13 +30,20 @@ export function VcsSource({ value, change, disabled }: {
         <input value={value.revision} onChange={e=>change({...value,revision:e.target.value})}
           required maxLength={value.system==='git'?64:19} spellCheck={false} autoComplete="off"
           inputMode={value.system==='svn'?'numeric':'text'}/></label>
-      <small>入力された版を記録します。Genzu はリポジトリ接続や原本との照合を行いません。</small>
+      <small>入力された版を申告として記録します。手入力ではリポジトリと照合しません。</small>
     </>}
   </fieldset>;
 }
 
 export function VcsOrigins({ list }: { list?: VcsOrigin[] }) {
-  return list?.length ? <div className="vcs-origins"><strong>取得元の版（申告）</strong>
-    <ul>{list.map(item=><li key={item.sourceSetId}>{item.sourceSetId} / {name(item.system)} <code>{item.revision}</code></li>)}</ul>
+  return list?.length ? <div className="vcs-origins"><strong>ソースの取得元</strong>
+    <ul>{list.map(item=><li key={item.sourceSetId+":"+item.revision}>
+      {item.sourceSetId} / {name(item.system)} {item.resolvedFrom ? '（URL から取得）' : '（版の申告）'}
+      {item.resolvedFrom?.branch && <span> · {item.resolvedFrom.branch}</span>}
+      {item.resolvedFrom && <div className="muted">{item.resolvedFrom.url}</div>}
+      <details><summary>バージョン詳細</summary>
+        <code>{item.revision}</code>
+      </details>
+    </li>)}</ul>
   </div> : null;
 }
