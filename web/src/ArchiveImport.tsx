@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { blankVcs, readVcs, VcsSource, type VcsOrigin } from './VcsSource';
 
 export type ArchiveSnapshot = {
   snapshotId: string;
@@ -11,6 +12,7 @@ export type ArchiveSnapshot = {
     contentHash: string;
     archiveOrigin?: { encoding: string; originalSha256: string };
   }[];
+  vcsOrigins?: VcsOrigin[];
   excluded?: {
     sourceSetId: string;
     relativePath: string;
@@ -23,6 +25,7 @@ type Props = { busy: boolean; onImported: (snapshot: ArchiveSnapshot) => void; b
 export function ArchiveImport({ busy, onImported, baseSnapshotId }: Props) {
   const [archive, setArchive] = useState<File | null>(null);
   const [sourceGroup, setSourceGroup] = useState('archive-01');
+  const [vcs, setVcs] = useState(blankVcs);
   const [cp932, setCp932] = useState(false);
   const [mergeBaseId, setMergeBaseId] = useState<string>();
   const merge = Boolean(baseSnapshotId && mergeBaseId === baseSnapshotId);
@@ -51,6 +54,8 @@ export function ArchiveImport({ busy, onImported, baseSnapshotId }: Props) {
     setPending(true);
     try {
       const query = new URLSearchParams({ cp932: String(cp932) });
+      const origin = readVcs(vcs, group);
+      if (origin) { query.set('vcsSystem', origin.system); query.set('vcsRevision', origin.revision); }
       if (merge && baseSnapshotId) query.set('baseSnapshotId', baseSnapshotId);
       const response = await fetch(`/api/v1/projects/workspace/archive/${encodeURIComponent(group)}?${query}`, {
         method: 'POST',
@@ -67,6 +72,7 @@ export function ArchiveImport({ busy, onImported, baseSnapshotId }: Props) {
       const fileInput = form.querySelector<HTMLInputElement>('input[type="file"]');
       if (fileInput) fileInput.value = '';
       setArchive(null);
+      setVcs(blankVcs);
       setMergeBaseId(undefined);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ZIP の取込に失敗しました。');
@@ -80,6 +86,7 @@ export function ArchiveImport({ busy, onImported, baseSnapshotId }: Props) {
     <p>通常の ZIP を解凍せずに取り込みます。新しい固定版を作ります。保存済み資料に追加する場合は取込記録のある固定版を選び、別のソース群 ID を指定してください。取込待ちリストとは合流しません。暗号化 ZIP・分割 ZIP・ZIP64 は対象外です。</p>
     <form onSubmit={submit} className="filter">
       <label>ZIP のソース群 ID<input value={sourceGroup} disabled={disabled} onChange={e => setSourceGroup(e.target.value)} required maxLength={64}/></label>
+      <VcsSource value={vcs} change={setVcs} disabled={disabled}/>
       <label className="upload">ZIP ファイル<input type="file" accept=".zip,application/zip" disabled={disabled} required onChange={e => setArchive(e.currentTarget.files?.[0] ?? null)}/></label>
       <label>Windows-31J（CP932）を許可 <input type="checkbox" checked={cp932} disabled={disabled} onChange={e => setCp932(e.target.checked)}/></label>
       {baseSnapshotId && <label>選択中の固定版に資料群を加える（新しい固定版） <input type="checkbox" checked={merge} disabled={disabled} onChange={e => setMergeBaseId(e.target.checked ? baseSnapshotId : undefined)}/></label>}

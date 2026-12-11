@@ -59,6 +59,8 @@ pub struct Package {
     pub kind: OutputKind,
     pub reviewer: Option<String>,
     pub excluded_count: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub declared_vcs_origins: Vec<crate::VcsOrigin>,
     pub sources: Vec<SourceRow>,
     pub statements: Vec<StatementRow>,
     pub citations: Vec<CitationRow>,
@@ -795,6 +797,9 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         "reviewSummary":{"confirmed":p.reviews.iter().filter(|r|r.decision=="confirmed").count(),"open":open_rows.len(),"total":p.statements.len()},
         "files":file_info
     });
+    if !p.declared_vcs_origins.is_empty() {
+        manifest["scope"]["declaredVcsOrigins"] = json!(p.declared_vcs_origins);
+    }
     if dual {
         manifest["books"] = json!([
             {"title":"業務仕様書","markdown":"business-spec.md","workbook":"business-spec.xlsx"},
@@ -937,6 +942,7 @@ mod tests {
             kind: OutputKind::Handoff,
             reviewer: Some("確認担当".into()),
             excluded_count: Some(1),
+            declared_vcs_origins: Vec::new(),
             graph: None,
             generation: None,
             sources: vec![

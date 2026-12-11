@@ -310,6 +310,7 @@ pub fn decode_zip(source_set_id: &str, bytes: &[u8], cp932: bool) -> Result<Impo
     Ok(Import {
         files,
         excluded: Some(excluded),
+        vcs_origins: Vec::new(),
     })
 }
 

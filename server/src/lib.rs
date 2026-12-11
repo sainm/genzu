@@ -42,6 +42,54 @@ pub struct Import {
     pub files: Vec<InputFile>,
     #[serde(default)]
     pub excluded: Option<Vec<ExcludedFile>>,
+    #[serde(default)]
+    pub vcs_origins: Vec<VcsOrigin>,
+}
+/// A user-declared revision of the imported files, not a remote attestation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VcsOrigin {
+    pub source_set_id: String,
+    pub system: VcsSystem,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VcsSystem {
+    Git,
+    Svn,
+}
+
+impl VcsOrigin {
+    fn normalize(&mut self) -> Result<()> {
+        slug(&self.source_set_id)?;
+        match self.system {
+            VcsSystem::Git
+                if matches!(self.revision.len(), 40 | 64)
+                    && self.revision.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                self.revision.make_ascii_lowercase();
+            }
+            VcsSystem::Svn
+                if self.revision.len() <= 19
+                    && !self.revision.is_empty()
+                    && self.revision.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                self.revision = self
+                    .revision
+                    .parse::<i64>()
+                    .map_err(|_| Error::Invalid("SVN リビジョンが範囲外です"))?
+                    .to_string();
+            }
+            _ => {
+                return Err(Error::Invalid(
+                    "Git の完全なコミット ID、または SVN の数値リビジョンを指定してください",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -94,9 +142,22 @@ pub struct Snapshot {
     // Absent for pre-receipt imports, not evidence that every selection was indexed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excluded: Option<Vec<ExcludedFile>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vcs_origins: Vec<VcsOrigin>,
 }
 impl Snapshot {
     fn manifest_hash(&self) -> Result<String> {
+        if !self.vcs_origins.is_empty() {
+            let canonical = serde_json::to_vec(&(
+                "genzu.snapshot.v3",
+                &self.project_id,
+                &self.files,
+                &self.excluded,
+                &self.vcs_origins,
+            ))
+            .map_err(|_| Error::Unavailable)?;
+            return Ok(digest(canonical));
+        }
         let canonical = match &self.excluded {
             None => serde_json::to_vec(&("genzu.snapshot.v1", &self.project_id, &self.files)),
             Some(excluded) => {
@@ -216,8 +277,8 @@ impl Repository {
         prior: Option<Snapshot>,
     ) -> Result<Snapshot> {
         let root = self.project(project)?;
-        let (mut files, mut prior_excluded) =
-            prior.map_or((Vec::new(), None), |s| (s.files, s.excluded));
+        let (mut files, mut prior_excluded, mut vcs_origins) =
+            prior.map_or_else(Default::default, |s| (s.files, s.excluded, s.vcs_origins));
         if input.files.is_empty() || input.files.len().saturating_add(files.len()) > MAX_FILES {
             return Err(Error::Invalid("ファイル数が範囲外です"));
         }
@@ -270,6 +331,29 @@ impl Repository {
             };
             inventory.push((meta, f.text));
         }
+        let added_groups: BTreeSet<_> = inventory
+            .iter()
+            .map(|(f, _)| f.source_set_id.as_str())
+            .collect();
+        let mut tagged: BTreeSet<_> = vcs_origins
+            .iter()
+            .map(|v| v.source_set_id.clone())
+            .collect();
+        if input.vcs_origins.len() > added_groups.len() {
+            return Err(Error::Invalid("バージョン管理情報が取込対象と一致しません"));
+        }
+        for mut origin in input.vcs_origins {
+            origin.normalize()?;
+            if !added_groups.contains(origin.source_set_id.as_str())
+                || !tagged.insert(origin.source_set_id.clone())
+            {
+                return Err(Error::Invalid(
+                    "バージョン管理情報のソース群が重複、または未取込です",
+                ));
+            }
+            vcs_origins.push(origin);
+        }
+        vcs_origins.sort_unstable_by(|a, b| a.source_set_id.cmp(&b.source_set_id));
         files.extend(inventory.iter().map(|(f, _)| f.clone()));
         files.sort_unstable_by(|a, b| {
             (&a.source_set_id, &a.relative_path).cmp(&(&b.source_set_id, &b.relative_path))
@@ -303,6 +387,7 @@ impl Repository {
             project_id: project.to_owned(),
             files,
             excluded,
+            vcs_origins,
         };
         snapshot.snapshot_id = snapshot.manifest_hash()?;
         // A snapshot is visible only after every content blob has been committed.

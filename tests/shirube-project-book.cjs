@@ -46,12 +46,18 @@ async function main(){
   const page=await browser.newPage();
   await page.goto(base);
   await page.getByText('ZIP から固定版を作る',{exact:true}).click();
+  const zipForm=page.locator('form').filter({has:page.getByLabel('ZIP ファイル',{exact:true})});
+  await zipForm.getByLabel('バージョン管理').selectOption('git');
+  await zipForm.getByLabel('Git コミット ID').fill(pin);
   await page.getByLabel('ZIP ファイル',{exact:true}).setInputFiles(archive);
   await page.getByRole('button',{name:'ZIP を取り込む'}).click();
   await page.getByText(/ZIP を固定版として保存しました/).waitFor();
   const [snapshotId]=await call('/snapshots');
   const snapshot=await call('/snapshots/'+snapshotId);
   assert.equal(snapshot.files.length,115);
+  const expectedOrigins=[{sourceSetId:'archive-01',system:'git',revision:pin}];
+  assert.deepEqual(snapshot.vcsOrigins,expectedOrigins);
+  await page.getByText(pin,{exact:true}).waitFor();
   await page.getByLabel('調査対象').fill('Shirube 設計変更の品質審査');
   const planned=page.waitForResponse(r=>r.url().endsWith('/generation')&&r.request().method()==='POST'&&r.ok());
   await page.getByRole('button',{name:'設計書一式の作成を始める'}).click();
@@ -81,6 +87,7 @@ async function main(){
    assert(r.result&&!r.result.isError,JSON.stringify(r));
    return r.result.structuredContent;
   }
+  assert.deepEqual((await tool('genzu_get_run')).declaredVcsOrigins,expectedOrigins);
   const structure=await tool('genzu_read_structure');
   const indexed=Object.fromEntries(structure.anchors.map(x=>[x.anchorId,x]));
   const links=structure.links.map(l=>({...l,from:indexed[l.fromAnchorId],to:indexed[l.toAnchorId]}));
@@ -260,6 +267,11 @@ async function main(){
   assert.equal(reviewed.state,'reviewed');
   const output=await call(runPath+'/export?kind=handoff&revision='+reviewed.revision+'&graphRevision='+graphRevision);
   assert.equal(output.subarray(0,4).toString('hex'),'504b0304');
+  const outputPath=path.join(tmp,'delivery.zip');
+  await writeFile(outputPath,output);
+  const manifest=JSON.parse(execFileSync('python3',['-c',
+    'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("delivery-manifest.json"))',outputPath],{encoding:'utf8'}));
+  assert.deepEqual(manifest.scope.declaredVcsOrigins,expectedOrigins);
   if(process.env.GENZU_BOOK_OUTPUT)await writeFile(process.env.GENZU_BOOK_OUTPUT,output);
   console.log(JSON.stringify({sources:snapshot.files.length,units:unitCount,statements:draft.statements.length,
     confirmed:decisions.filter(x=>x.decision==='confirmed').length,retained:decisions.filter(x=>x.decision==='deferred').length,

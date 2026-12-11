@@ -239,6 +239,11 @@ impl Repository {
             target: run.input.target,
             kind,
             excluded_count,
+            declared_vcs_origins: snapshot
+                .vcs_origins
+                .into_iter()
+                .filter(|v| in_scope(&v.source_set_id))
+                .collect(),
             sources,
             statements,
             citations,

@@ -1,5 +1,6 @@
 use genzu::{
-    ExcludedFile, ExclusionReason, Import, InputFile, NewRun, ReadRequest, Repository,
+    ExcludedFile, ExclusionReason, Import, InputFile, NewRun, ReadRequest, Repository, VcsOrigin,
+    VcsSystem,
     generation::{CompleteUnit, StartGeneration},
     handoff::OutputKind,
     workflow::{Decision, DecisionKind, ReviewInput, Side, SourceRef, Statement, Status},
@@ -21,6 +22,18 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
         .import(
             project,
             Import {
+                vcs_origins: vec![
+                    VcsOrigin {
+                        source_set_id: "chosen".into(),
+                        system: VcsSystem::Git,
+                        revision: "a".repeat(40),
+                    },
+                    VcsOrigin {
+                        source_set_id: "other".into(),
+                        system: VcsSystem::Svn,
+                        revision: "999".into(),
+                    },
+                ],
                 files: vec![
                     InputFile {
                         source_set_id: "chosen".into(),
@@ -186,6 +199,12 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
     let manifest: serde_json::Value =
         serde_json::from_reader(zip.by_name("delivery-manifest.json").unwrap()).unwrap();
     assert_eq!(manifest["scope"]["indexedCount"], 1);
+    assert_eq!(
+        manifest["scope"]["declaredVcsOrigins"],
+        serde_json::json!([
+            {"sourceSetId":"chosen", "system":"git", "revision":"a".repeat(40)}
+        ])
+    );
     assert_eq!(manifest["scope"]["excludedCount"], 1);
     assert_eq!(
         manifest["generationCoverage"]["sourceSetIds"],

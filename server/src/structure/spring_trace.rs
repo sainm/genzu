@@ -1123,6 +1123,7 @@ mod tests {
             archive_origin: None,
         };
         let (_d, repo, out) = inventory(Import {
+            vcs_origins: Vec::new(),
             excluded: Some(vec![]),
             files: vec![
                 file(

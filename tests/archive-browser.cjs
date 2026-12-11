@@ -32,6 +32,7 @@ async function main() {
     assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || undefined });
     const page = await browser.newPage();
+    page.setDefaultTimeout(10000);
     const pageErrors = [];
     page.on('pageerror', error => pageErrors.push(error.message));
     await page.goto(url);
@@ -61,6 +62,32 @@ async function main() {
     await button.click();
     await page.getByText('ZIP を固定版として保存しました。索引 4 件、除外 0 件。').waitFor();
     assert.equal(await merge.isChecked(), false);
+
+    const folderScope=page.getByRole('region',{name:'ソースを取り込む'});
+    await folderScope.getByLabel('バージョン管理',{exact:true}).first().selectOption('svn');
+    await folderScope.getByLabel('SVN リビジョン',{exact:true}).fill('000123');
+    const exportDir=path.join(tmp,'svn-export');
+    const {mkdir,writeFile}=require('node:fs/promises');
+    await mkdir(exportDir);
+    await writeFile(path.join(exportDir,'main.java'),'class Main {}\n');
+    await folderScope.getByLabel('フォルダーを追加',{exact:true}).setInputFiles(exportDir);
+    await folderScope.getByText('1 件を準備中',{exact:true}).waitFor();
+    await folderScope.getByRole('button',{name:'固定版として保存'}).click();
+    await page.getByRole('status').getByText('固定版を保存しました。',{exact:true}).waitFor();
+    await page.getByText('source-01 / SVN 123',{exact:true}).waitFor();
+    await page.getByText('123',{exact:true}).waitFor();
+    await page.reload();
+    const saved=page.getByLabel('保存済みスナップショット');
+    await saved.locator('option').nth(4).waitFor({state:'attached'});
+    const ids=await saved.locator('option').evaluateAll(opts=>opts.slice(1).map(o=>o.value));
+    let svnId;
+    for (const id of ids) {
+      const snap=await page.request.get(url+'/api/v1/projects/workspace/snapshots/'+id,{headers:{'X-Genzu-Local':'1'}});
+      if ((await snap.json()).vcsOrigins?.[0]?.system==='svn') svnId=id;
+    }
+    assert.ok(svnId);
+    await saved.selectOption(svnId);
+    await page.getByText('123',{exact:true}).waitFor();
     assert.deepEqual(pageErrors, []);
     console.log('Passed: Chromium ZIP upload, visible exclusions, explicit CP932 and search of the normalized source.');
   } finally {

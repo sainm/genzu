@@ -21,7 +21,7 @@ fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
         text: text.into(),
         archive_origin: None,
     };
-    let snap=repo.import(project,Import{files:vec![
+    let snap=repo.import(project,Import{vcs_origins:vec![],files:vec![
         input("subject","docs/rules.md","承認済みで指摘がない版だけ公開する"),
         input("subject","web/templates/release.html","<form method=\"post\" th:action=\"@{/release}\"><button>公開</button></form>"),
         input("subject","app/ReleaseController.java","@Controller\nclass ReleaseController { @PostMapping(\"/release\") public String publish() { return \"release\"; } }"),

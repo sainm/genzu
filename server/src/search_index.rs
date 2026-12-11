@@ -514,6 +514,7 @@ mod tests {
             .import(
                 "project",
                 Import {
+                    vcs_origins: Vec::new(),
                     files: vec![
                         f(
                             "app",
@@ -635,6 +636,7 @@ mod tests {
             .import(
                 "project",
                 Import {
+                    vcs_origins: Vec::new(),
                     files: vec![f("app", "src/a.java", "新しい内容")],
                     excluded: None,
                 },
@@ -663,6 +665,7 @@ mod tests {
             .import(
                 "project",
                 Import {
+                    vcs_origins: Vec::new(),
                     files: vec![f("source", "a.txt", "既存"), f("source", "b.txt", "別件")],
                     excluded: Some(vec![]),
                 },
@@ -725,6 +728,7 @@ mod tests {
             .import(
                 "project",
                 Import {
+                    vcs_origins: Vec::new(),
                     files: vec![projected],
                     excluded: Some(vec![]),
                 },
@@ -763,6 +767,7 @@ mod tests {
             .import(
                 "project",
                 Import {
+                    vcs_origins: Vec::new(),
                     files,
                     excluded: Some(vec![]),
                 },

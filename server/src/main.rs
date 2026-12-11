@@ -182,6 +182,8 @@ struct ArchiveQuery {
     #[serde(default)]
     cp932: bool,
     base_snapshot_id: Option<String>,
+    vcs_system: Option<genzu::VcsSystem>,
+    vcs_revision: Option<String>,
 }
 async fn archive(
     State(a): State<App>,
@@ -190,7 +192,17 @@ async fn archive(
     bytes: Bytes,
 ) -> Api<Snapshot> {
     work(move || {
-        let added = genzu::archive::decode_zip(&group, &bytes, q.cp932)?;
+        let origin = match (q.vcs_system, q.vcs_revision) {
+            (None, None) => None,
+            (Some(system), Some(revision)) => Some(genzu::VcsOrigin {
+                source_set_id: group.clone(),
+                system,
+                revision,
+            }),
+            _ => return Err(Error::Invalid("バージョン管理の種類と版を指定してください")),
+        };
+        let mut added = genzu::archive::decode_zip(&group, &bytes, q.cp932)?;
+        added.vcs_origins.extend(origin);
         match q.base_snapshot_id {
             Some(id) => a.repo.extend_snapshot(&p, &id, &group, added),
             None => a.repo.import(&p, added),
@@ -218,6 +230,7 @@ async fn add_document(
         let input = Import {
             files: vec![file],
             excluded: Some(Vec::new()),
+            vcs_origins: Vec::new(),
         };
         match q.base_snapshot_id {
             Some(id) => a.repo.extend_snapshot(&p, &id, &group, input),

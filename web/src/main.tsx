@@ -6,11 +6,12 @@ import BusinessGraph from './BusinessGraph';
 import SourceStructure from './SourceStructure';
 import IndexedSearch from './IndexedSearch';
 import { ArchiveImport } from './ArchiveImport';
+import { blankVcs, readVcs, VcsOrigins, VcsSource, type VcsOrigin } from './VcsSource';
 import {AgentSetup} from './LocalAgent';
 import ProjectBook, {getGeneration, type Generation, type GenerationPhase} from './ProjectBook';
 
 type Source = { sourceId: string; sourceSetId: string; relativePath: string; bytes: number; lines: number; contentHash: string };
-type Snapshot = { snapshotId: string; files: Source[]; excluded?: Excluded[] };
+type Snapshot = { snapshotId: string; files: Source[]; excluded?: Excluded[]; vcsOrigins?: VcsOrigin[] };
 type Excluded = { sourceSetId: string; relativePath: string; reason: keyof typeof exclusionLabels };
 const exclusionLabels = { unsupported: '対象外', non_utf8_or_unreadable: 'UTF-8 ではない、または読取不可', too_large: '1 MiB 超', binary: 'バイナリ' };
 type Input = { sourceSetId: string; relativePath: string; text: string };
@@ -40,6 +41,8 @@ const fileKey = (f: Pick<Input, 'sourceSetId' | 'relativePath'>) => `${f.sourceS
 function App() {
   const [queued, setQueued] = useState<Input[]>([]);
   const [sourceSet, setSourceSet] = useState('source-01');
+  const [vcs, setVcs] = useState(blankVcs);
+  const [queuedOrigins, setQueuedOrigins] = useState<VcsOrigin[]>([]);
   const [skipped, setSkipped] = useState<Excluded[]>([]);
   const [lookupId, setLookupId] = useState(() => new URLSearchParams(location.search).get('run') ?? '');
   const [roots, setRoots] = useState<string[]>([]);
@@ -79,6 +82,11 @@ function App() {
   }
   async function collect(files: File[]) {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(sourceSet)) throw Error('ソース群 ID は英数字、_、- の 1～64 文字です。');
+    const origin = readVcs(vcs, sourceSet);
+    if (queuedOrigins.some(x=>x.sourceSetId===sourceSet) ||
+        (origin && [...queued,...skipped].some(x=>x.sourceSetId===sourceSet))) {
+      throw Error('版を付けるソース群は一度に選択してください。別のソース群 ID を使うか、選択をクリアしてください。');
+    }
     if (files.length > 20_000) throw Error('選んだフォルダーが大きすぎます。対象を絞ってください。');
     const keys = new Set(queued.map(fileKey)), next: Input[] = [];
     const rejected = new Map(skipped.map(x => [fileKey(x), x]));
@@ -102,12 +110,14 @@ function App() {
       bytes += file.size; keys.add(k); rejected.delete(k); next.push({ ...entry, text });
     }
     if (rejected.size > MAX_FILES) throw Error('除外ファイル数の上限（8,000 件）を超えます。この選択は追加していません。');
+    if (origin && !next.length) throw Error('選択した版に索引できるファイルがありません。');
+    if (origin) setQueuedOrigins([...queuedOrigins,origin]);
     setQueued([...queued, ...next]); setSkipped([...rejected.values()]);
     setMessage(`${next.length} 件追加 · 除外は全選択で ${rejected.size} 件`);
   }
   async function importNow() {
-    const s = await api<Snapshot>('/snapshots', { files: queued, excluded: skipped });
-    showSnapshot(s); setQueued([]); setSkipped([]);
+    const s = await api<Snapshot>('/snapshots', { files: queued, excluded: skipped, vcsOrigins: queuedOrigins });
+    showSnapshot(s); setQueued([]); setSkipped([]); setQueuedOrigins([]); setVcs(blankVcs);
     setRoots(previous => [...new Set([...previous, s.snapshotId])]);
     setMessage('固定版を保存しました。');
   }
@@ -206,7 +216,8 @@ function App() {
       <div className="grid">
         <section className="panel" id="intake" aria-labelledby="intake-title">
           <div className="tag">01 / INTAKE</div><h2 id="intake-title">ソースを取り込む</h2>
-          <p>フォルダー、ファイル、ZIP を取込めます。複数のソース群は一つの固定版にまとめられます。</p>
+          <p>手元のフォルダー・ファイル・ZIP を取り込みます。Git や SVN の版は必要に応じて記録できます。</p>
+          <VcsSource value={vcs} change={setVcs} disabled={busy}/>
           <label>ソース群 ID<input value={sourceSet} disabled={busy} onChange={e => setSourceSet(e.target.value)}/></label>
           <div className="actions">
             <label className="upload">フォルダーを追加<input type="file" multiple {...folderAttributes} disabled={busy} onChange={e => {
@@ -218,7 +229,8 @@ function App() {
               if(files.length) void handling(() => collect(files));
             }}/></label>
           </div>
-          <div className="actions"><span>{queued.length} 件を準備中</span><button disabled={busy || !queued.length} onClick={() => void handling(importNow)}>固定版として保存</button><button className="secondary" disabled={busy || (!queued.length && !skipped.length)} onClick={() => {setQueued([]); setSkipped([]);}}>選択をクリア</button></div>
+          <div className="actions"><span>{queued.length} 件を準備中</span><button disabled={busy || !queued.length} onClick={() => void handling(importNow)}>固定版として保存</button><button className="secondary" disabled={busy || (!queued.length && !skipped.length)} onClick={() => {setQueued([]); setSkipped([]); setQueuedOrigins([]);}}>選択をクリア</button></div>
+          <VcsOrigins list={queuedOrigins}/>
           {skipped.length > 0 && <Exclusions list={skipped} />}
           <div className="actions">
             <label className="upload">設計資料を直接取り込む<input type="file" accept=".xls,.xlsx,.doc,.docx,.rtf,.pdf" disabled={busy} onChange={e=>{
@@ -235,7 +247,7 @@ function App() {
             const id = e.target.value;
             if(id) void handling(async () => showSnapshot(await api<Snapshot>(`/snapshots/${id}`)));
           }}><option value="" disabled>固定版を選択</option>{roots.map(x => <option key={x} value={x}>{short(x)}</option>)}</select></label>
-          {snap && <><p>{snap.files.length} 件を索引済み · Snapshot <code>{short(snap.snapshotId)}</code></p>{snap.excluded ? <Exclusions list={snap.excluded}/> : <p>取込記録なし：除外の有無は未確認</p>}<label>原文ファイル<select disabled={busy} value={selection?.sourceId ?? ''} onChange={e => {
+          {snap && <><p>{snap.files.length} 件を索引済み · Snapshot <code>{short(snap.snapshotId)}</code></p><VcsOrigins list={snap.vcsOrigins}/>{snap.excluded ? <Exclusions list={snap.excluded}/> : <p>取込記録なし：除外の有無は未確認</p>}<label>原文ファイル<select disabled={busy} value={selection?.sourceId ?? ''} onChange={e => {
             const f = snap.files.find(x => x.sourceId === e.target.value); if (f) selectFile(f);
           }}><option value="" disabled>ファイルを選択</option>{snap.files.map(f => <option key={f.sourceId} value={f.sourceId}>{f.sourceSetId} / {f.relativePath}</option>)}</select></label></>}
         </section>

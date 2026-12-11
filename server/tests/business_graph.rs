@@ -23,6 +23,7 @@ fn graph_checks_fixed_evidence_types_revision_and_query() {
         .import(
             p,
             Import {
+                vcs_origins: Vec::new(),
                 files: vec![
                     InputFile {
                         archive_origin: None,

@@ -424,6 +424,7 @@ impl LocalAgent {
                     "workflow":repo.workflow(&project, &run.run_id)?,
                     "indexedCount":snapshot.files.len(),
                     "excludedCount":snapshot.excluded.as_ref().map(Vec::len),
+                    "declaredVcsOrigins":snapshot.vcs_origins,
                     "runPath":format!("/?run={}#run", run.run_id),
                 }))
             })
