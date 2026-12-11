@@ -1,6 +1,7 @@
 import { StrictMode, useEffect, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
+import './studio.css';
 import RunReview from './RunReview';
 import BusinessGraph from './BusinessGraph';
 import SourceStructure from './SourceStructure';
@@ -36,10 +37,13 @@ async function api<T>(path: string, body?: object): Promise<T> {
   return data as T;
 }
 const short = (id: string) => id.slice(0, 12);
+const sources = [{id:'repository',title:'リポジトリ URL'},{id:'local',title:'フォルダー・ファイル'},{id:'archive',title:'ZIP'}] as const;
+type SourceEntry = typeof sources[number]['id'];
 const folderAttributes = { webkitdirectory: '', directory: '' };
 const fileKey = (f: Pick<Input, 'sourceSetId' | 'relativePath'>) => `${f.sourceSetId}\0${f.relativePath}`;
 
 function App() {
+  const [sourceEntry,setSourceEntry]=useState<SourceEntry>('repository');
   const [queued, setQueued] = useState<Input[]>([]);
   const [sourceSet, setSourceSet] = useState('source-01');
   const [vcs, setVcs] = useState(blankVcs);
@@ -205,18 +209,57 @@ function App() {
 
   const sourceGroups = [...new Set(snap?.files.map(file=>file.sourceSetId) ?? [])].sort();
 
-  return <div className="shell">
+  const step = bookPhase==='assembled' ? 2 : run && !bookRetryRun ? 1 : 0;
+  const progress = [
+    { title:'資料準備', status:snap?'資料を固定済み':'資料を未選択', href:'#intake' },
+    { title:'AI 調査', status:bookPhase==='assembled'?'草案作成済み':run?'作業を確認':'未開始', href:run?'#book':'#run' },
+    { title:'人のレビュー', status:bookPhase==='assembled'?'草案を確認':'草案待ち', href:run?'#review':'#run' },
+    { title:'文書交付', status:'レビューから交付', href:run?'#review':'#run' },
+  ];
+  return <div className="shell studio">
     <aside className="rail">
-      <div className="logo"><span>源</span><div><strong>Genzu</strong><small>復元・引継ぎ</small></div></div>
-      <nav aria-label="ワークフロー"><a href="#intake">01　ソース取込</a><a href="#run">02　一式作成を開始</a><a href="#agent-setup">Agent 連携</a>{run && <a href="#book">03　作成の進み具合</a>}{run && <a href="#review">04　草案・レビュー</a>}<a href="#evidence">原文と根拠</a>{run && <a href="#graph">業務関係図</a>}{run && <a href="#source-structure">実装構造</a>}</nav>
-      <footer>ローカル開発版<br/>ローカル Agent 対応</footer>
+      <div className="logo"><span>源</span><div><strong>Genzu</strong><small>復元・引継ぎスタジオ</small></div></div>
+      <div className="rail-caption">ワークフロー</div>
+      <nav aria-label="ワークフロー">
+        <a className="rail-home" href="#overview"><span aria-hidden="true">▦</span>復元と引継ぎ</a>
+        <a href="#intake"><span aria-hidden="true">□</span>資料・生成範囲</a>
+        <a href={run?'#book':'#run'}><span aria-hidden="true">∿</span>AI 調査</a>
+        {run && <a href="#graph"><span aria-hidden="true">⬡</span>業務関係図</a>}
+        {run && <a href="#source-structure"><span aria-hidden="true">⊞</span>実装構造</a>}
+        {run && <a href="#review"><span aria-hidden="true">◇</span>文書レビュー・交付</a>}
+        <a href="#evidence"><span aria-hidden="true">⌕</span>原文と根拠</a>
+        <a href="#agent-setup"><span aria-hidden="true">⌘</span>Agent 連携</a>
+      </nav>
+      <footer><strong>ローカルワークスペース</strong><br/>ソース・草案はこの端末で管理</footer>
     </aside>
-    <main>
-      <header className="hero"><div className="eyebrow">GENZU / SOURCE WORKSPACE</div><h1>設計書を一式に復元する</h1><p>固定した資料から業務と実装を整理し、読み合わせて引き継ぎます。</p></header>
+    <main id="overview">
+      <div className="studio-topline"><span>GENZU</span><span aria-hidden="true">/</span><strong>復元と引継ぎ</strong><span className="studio-local">● ローカル</span></div>
+      <header className="hero studio-hero"><div className="eyebrow">GENZU / ONE-TIME RECONSTRUCTION</div>
+        <h1>一度復元し、引き継ぐ。</h1>
+        <p>既存システムから、次の担当者が読める業務仕様書とシステム詳細設計書を作ります。</p>
+      </header>
+      <ol className="studio-progress" aria-label="復元作業の段階">
+        {progress.map((item,i)=><li key={item.title} data-current={i===step}>
+          <a href={item.href} aria-current={i===step?'step':undefined}><span className="studio-step">{i<step?'✓':i+1}</span><span><strong>{item.title}</strong><small>{item.status}</small></span></a>
+        </li>)}
+      </ol>
       {(error || message) && <div className={error ? 'status error' : 'status'} role={error ? 'alert' : 'status'}>{error || message}</div>}
-      <div className="grid">
-        <section className="panel" id="intake" aria-labelledby="intake-title">
-          <div className="tag">01 / INTAKE</div><h2 id="intake-title">ソースを取り込む</h2>
+      <div className="grid studio-work">
+        <section className="panel studio-intake" id="intake" aria-labelledby="intake-title">
+          <div className="tag">01 / 資料準備</div><h2 id="intake-title">ソースを取り込む</h2>
+          <p>使う入口をひとつ選びます。版は取込時に固定されます。</p>
+          <div className="studio-source-tabs" role="tablist" aria-label="ソースの取り込み方法">
+            {sources.map((entry,index)=><button key={entry.id} id={'tab-'+entry.id} role="tab" type="button"
+              aria-selected={sourceEntry===entry.id} aria-controls={'source-'+entry.id} tabIndex={sourceEntry===entry.id?0:-1}
+              onClick={()=>setSourceEntry(entry.id)} onKeyDown={event=>{
+                const key=event.key;
+                if(!['ArrowLeft','ArrowRight','Home','End'].includes(key))return;
+                event.preventDefault();
+                const next=sources[key==='Home'?0:key==='End'?sources.length-1:(index+(key==='ArrowLeft'?-1:1)+sources.length)%sources.length];
+                setSourceEntry(next.id); document.getElementById('tab-'+next.id)?.focus();
+              }}>{entry.title}</button>)}
+          </div>
+          <div className="studio-source-content" id="source-repository" role="tabpanel" aria-labelledby="tab-repository" hidden={sourceEntry!=='repository'}>
           <RepositoryImport busy={busy} run={async request=>{
             setBusy(true); setError(''); setMessage('');
             try {return await api<Snapshot>('/vcs-import',request);}
@@ -225,11 +268,13 @@ function App() {
             showSnapshot(s); setRoots(previous=>[...new Set([...previous,s.snapshotId])]);
             setMessage('リポジトリを取り込み、取得した版を固定しました。');
           }}/>
-          <p>または、手元のフォルダー・ファイル・ZIP を使います。VCS は不要です。</p>
+          </div>
+          <div className="studio-source-content" id="source-local" role="tabpanel" aria-labelledby="tab-local" hidden={sourceEntry!=='local'}>
+            <p>取得済みのフォルダーやファイルを選択して、ひとつの固定版にまとめます。</p>
           <details><summary>取得済みファイルの版を手入力する（任意）</summary>
             <VcsSource value={vcs} change={setVcs} disabled={busy}/>
+            <label>ソース群 ID<input value={sourceSet} disabled={busy} onChange={e => setSourceSet(e.target.value)}/></label>
           </details>
-          <label>ソース群 ID<input value={sourceSet} disabled={busy} onChange={e => setSourceSet(e.target.value)}/></label>
           <div className="actions">
             <label className="upload">フォルダーを追加<input type="file" multiple {...folderAttributes} disabled={busy} onChange={e => {
               const files = Array.from(e.currentTarget.files ?? []); e.currentTarget.value = '';
@@ -240,35 +285,26 @@ function App() {
               if(files.length) void handling(() => collect(files));
             }}/></label>
           </div>
-          <div className="actions"><span>{queued.length} 件を準備中</span><button disabled={busy || !queued.length} onClick={() => void handling(importNow)}>固定版として保存</button><button className="secondary" disabled={busy || (!queued.length && !skipped.length)} onClick={() => {setQueued([]); setSkipped([]); setQueuedOrigins([]);}}>選択をクリア</button></div>
+          {queued.length > 0 && <div className="actions"><span>{queued.length} 件を準備中</span><button disabled={busy || !queued.length} onClick={() => void handling(importNow)}>固定版として保存</button><button className="secondary" disabled={busy || (!queued.length && !skipped.length)} onClick={() => {setQueued([]); setSkipped([]); setQueuedOrigins([]);}}>選択をクリア</button></div>}
           <VcsOrigins list={queuedOrigins}/>
-          {skipped.length > 0 && <Exclusions list={skipped} />}
+          {skipped.length > 0 && <Exclusions list={skipped} />}          </div>
+          <div className="studio-source-content" id="source-archive" role="tabpanel" aria-labelledby="tab-archive" hidden={sourceEntry!=='archive'}>
+            <ArchiveImport busy={busy} onImported={imported} baseSnapshotId={snap?.excluded ? snap.snapshotId : undefined}/>
+          </div>
+          <details className="studio-extra"><summary>既存の設計資料も使う（任意）</summary>
           <div className="actions">
             <label className="upload">設計資料を直接取り込む<input type="file" accept=".xls,.xlsx,.doc,.docx,.rtf,.pdf" disabled={busy} onChange={e=>{
               const file=e.currentTarget.files?.[0]; e.currentTarget.value='';
               if(file) void handling(()=>importDocument(file));
             }}/></label>
-            {snap?.excluded && <label><input type="checkbox" checked={extendDocument} disabled={busy} onChange={e=>setExtendDocument(e.target.checked)}/>選択中の固定版に設計資料を追加</label>}
+            {snap?.excluded && <label className="inline-check"><input type="checkbox" checked={extendDocument} disabled={busy} onChange={e=>setExtendDocument(e.target.checked)}/>選択中の固定版に設計資料を追加</label>}
           </div>
-          <ArchiveImport busy={busy} onImported={imported} baseSnapshotId={snap?.excluded ? snap.snapshotId : undefined}/>
+          </details>
         </section>
-        <section className="panel">
-          <div className="tag">SNAPSHOT</div><h2>固定済みの資料</h2>
-          <label>保存済みスナップショット<select disabled={busy} value={snap?.snapshotId ?? ''} onChange={e => {
-            const id = e.target.value;
-            if(id) void handling(async () => showSnapshot(await api<Snapshot>(`/snapshots/${id}`)));
-          }}><option value="" disabled>固定版を選択</option>{roots.map(x => <option key={x} value={x}>{short(x)}</option>)}</select></label>
-          {snap && <><p>{snap.files.length} 件を索引済み · Snapshot <code>{short(snap.snapshotId)}</code></p><VcsOrigins list={snap.vcsOrigins}/>{snap.excluded ? <Exclusions list={snap.excluded}/> : <p>取込記録なし：除外の有無は未確認</p>}<label>原文ファイル<select disabled={busy} value={selection?.sourceId ?? ''} onChange={e => {
-            const f = snap.files.find(x => x.sourceId === e.target.value); if (f) selectFile(f);
-          }}><option value="" disabled>ファイルを選択</option>{snap.files.map(f => <option key={f.sourceId} value={f.sourceId}>{f.sourceSetId} / {f.relativePath}</option>)}</select></label></>}
-        </section>
-      </div>
-
-      <section className="panel" id="run">
-        <div className="tag">02 / RUN</div><h2>調査範囲を固定する</h2>
-        <AgentSetup/>
-        <div className="pb-entry"><strong>設計書一式の作成</strong>
-          <p>選んだ固定版の資料を対象に、一つの作業として計画します。AI による調査・執筆は接続したローカル Agent が行います。</p>
+        <section className="panel studio-next" id="run" aria-labelledby="next-title">
+          <div className="tag">02 / 次に進む</div><h2 id="next-title">{snap?'設計書一式の作成':'資料を取り込むと作成できます'}</h2>
+          {snap ? <><div className="studio-ready"><span aria-hidden="true">✓</span><p><strong>資料を固定済み</strong><small>{snap.files.length} 件を索引済み{snap.excluded?.length ? ' · 索引外 '+snap.excluded.length+' 件' : ''}</small></p></div>
+            <p>固定した資料から両冊を作成します。ローカル Agent で送信する指示は一度だけです。</p>
           {sourceGroups.length > 1 && (!run || bookRetryRun) && <details className="pb-groups">
             <summary>資料群を絞る（指定なしは全体）</summary>
             <fieldset disabled={busy || Boolean(bookRetryRun)}><legend>対象の資料群</legend>
@@ -278,11 +314,25 @@ function App() {
           </details>}
           {run && !bookRetryRun ? <a className="pb-review-link" href="#book">現在の作成状況を開く</a> :
             <button type="button" disabled={!snap || busy} onClick={()=>void startBook()}>{bookRetryRun ? '同じ Run で一式作成を再試行' : '設計書一式の作成を始める'}</button>}
-        </div>
+            <VcsOrigins list={snap.vcsOrigins}/>
+            <details className="studio-extra"><summary>取込記録・固定版 ID</summary>
+              <p>固定版 <code>{short(snap.snapshotId)}</code></p>{snap.excluded ? <Exclusions list={snap.excluded}/> : <p>取込記録なし：除外の有無は未確認</p>}
+            </details>
+          </> : <p>新しく取り込むか、保存済みの固定版を開いて再開します。</p>}
+          {roots.length>0 && <details className="studio-extra"><summary>保存済みの固定版を開く</summary>
+          <label>保存済みスナップショット<select disabled={busy} value={snap?.snapshotId ?? ''} onChange={e => {
+            const id = e.target.value;
+            if(id) void handling(async () => showSnapshot(await api<Snapshot>(`/snapshots/${id}`)));
+          }}><option value="" disabled>固定版を選択</option>{roots.map(x => <option key={x} value={x}>{short(x)}</option>)}</select></label>
+          </details>}
+          <details className="studio-extra"><summary>調査範囲の指定・Run の手動操作</summary>
         <form onSubmit={freeze} className="filter"><label>調査対象<input value={target} onChange={e=>setTarget(e.target.value)} maxLength={160} required/></label><button disabled={!snap || busy}>Run を作成</button></form>
         <form className="filter" onSubmit={e => { e.preventDefault(); void handling(() => openRun(lookupId.trim())); }}><label>Run ID で開く<input value={lookupId} onChange={e=>setLookupId(e.target.value)} required/></label><button className="secondary" disabled={busy}>開く</button></form>
-        {run && <div className="muted"><p>Run <code>{run.runId}</code> · {run.state}</p><p>{run.input.target}</p><a href={`/?run=${run.runId}#run`}>この Run のリンク</a></div>}
-      </section>
+          </details>
+          {run && <p className="muted"><a href={`/?run=${run.runId}#run`}>この Run のリンク</a></p>}
+        </section>
+      </div>
+      <AgentSetup/>
       {run && <>
         {snap && <ProjectBook key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
           scope={{snapshotId:snap.snapshotId,target:run.input.target,files:snap.files,excludedCount:snap.excluded?.length}}
@@ -292,6 +342,9 @@ function App() {
       <section className="panel" id="evidence">
         <div className="tag">付録 / EVIDENCE</div><h2>固定版の検索と引用</h2>
         {!snap ? <p>上の画面から固定版を保存または選択してください。</p> : <>
+          <details className="studio-extra"><summary>ファイルを指定して開く</summary><label>原文ファイル<select disabled={busy} value={selection?.sourceId ?? ''} onChange={e => {
+            const f = snap.files.find(x => x.sourceId === e.target.value); if (f) selectFile(f);
+          }}><option value="" disabled>ファイルを選択</option>{snap.files.map(f => <option key={f.sourceId} value={f.sourceId}>{f.sourceSetId} / {f.relativePath}</option>)}</select></label></details>
           <IndexedSearch key={snap.snapshotId} snapshotId={snap.snapshotId} busy={busy}
             onHit={(sourceId,line)=>{const f=snap.files.find(x=>x.sourceId===sourceId);if(f) selectFile(f,line);}}/>
           {selection && <form onSubmit={read} className="filter"><p>{selection.sourceSetId} / {selection.relativePath}（{selection.lines} 行）</p>

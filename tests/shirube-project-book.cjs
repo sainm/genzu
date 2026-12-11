@@ -45,7 +45,8 @@ async function main(){
   browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN||undefined,args:['--no-sandbox']});
   const page=await browser.newPage();
   await page.goto(base);
-  await page.getByText('ZIP から固定版を作る',{exact:true}).click();
+  await page.getByRole('tab',{name:'ZIP',exact:true}).click();
+  await page.getByText('文字コード・版・資料群の設定（任意）',{exact:true}).click();
   const zipForm=page.locator('form').filter({has:page.getByLabel('ZIP ファイル',{exact:true})});
   await zipForm.getByText('取得済み ZIP の版を手入力する（任意）',{exact:true}).click();
   await zipForm.getByLabel('バージョン管理').selectOption('git');
@@ -60,6 +61,7 @@ async function main(){
   assert.deepEqual(snapshot.vcsOrigins,expectedOrigins);
   await page.getByText('バージョン詳細',{exact:true}).click();
   await page.getByText(pin,{exact:true}).waitFor();
+  await page.getByText('調査範囲の指定・Run の手動操作',{exact:true}).click();
   await page.getByLabel('調査対象').fill('Shirube 設計変更の品質審査');
   const planned=page.waitForResponse(r=>r.url().endsWith('/generation')&&r.request().method()==='POST'&&r.ok());
   await page.getByRole('button',{name:'設計書一式の作成を始める'}).click();

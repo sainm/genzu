@@ -81,6 +81,8 @@ async function main() {
     assert.equal((await page.request.get(setupEndpoint)).status(),403);
     assert.equal((await page.request.get(setupEndpoint,{headers:{'X-Genzu-Local':'1','Origin':'https://outside.invalid'}})).status(),403);
     await setup.getByText('初回だけ：この PC の Genzu MCP を登録',{exact:true}).click();
+    await page.getByRole('tab',{name:'フォルダー・ファイル',exact:true}).click();
+    await page.getByText('取得済みファイルの版を手入力する（任意）',{exact:true}).click();
     await page.getByLabel('ファイルを追加',{exact:true}).setInputFiles({name:'業務ルール.md',mimeType:'text/plain',buffer:Buffer.from('業務を記録する。\n')});
     await page.getByText('1 件を準備中',{exact:true}).waitFor();
     await page.getByLabel('ソース群 ID',{exact:true}).fill('source-02');

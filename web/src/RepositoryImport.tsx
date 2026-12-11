@@ -51,7 +51,7 @@ export function RepositoryImport<T>({busy, run, onImported}: Props<T>) {
             <input value={revision} onChange={e=>setRevision(e.target.value)} autoComplete="off"
               spellCheck={false} maxLength={isGit?64:19} inputMode={isGit?'text':'numeric'}/>
           </label>
-          <label><input type="checkbox" checked={cp932} onChange={e=>setCp932(e.target.checked)}/> Windows-31J（CP932）を許可</label>
+          <label className="inline-check"><input type="checkbox" checked={cp932} onChange={e=>setCp932(e.target.checked)}/> Windows-31J（CP932）を許可</label>
         </details>
         <div className="actions">
           <button disabled={disabled || !url.trim()}>{pending ? '取得・固定中…' : 'URL から取り込む'}</button>

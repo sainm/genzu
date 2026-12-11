@@ -34,6 +34,8 @@ async function main() {
     const pageErrors = [];
     page.on('pageerror', err => pageErrors.push(err.message));
     await page.goto(url);
+    await page.getByRole('tab',{name:'フォルダー・ファイル',exact:true}).click();
+    await page.getByText('取得済みファイルの版を手入力する（任意）',{exact:true}).click();
     await page.locator('input[webkitdirectory]').setInputFiles(groupA);
     await page.getByText('1 件を準備中').waitFor();
     await page.getByLabel('ソース群 ID', {exact:true}).fill('source-02');
@@ -44,8 +46,10 @@ async function main() {
     const snap = await (await saved).json();
     assert.equal(snap.files.length, 2);
     assert.deepEqual(snap.excluded, [{sourceSetId: 'source-01', relativePath: 'legacy/old.java', reason: 'non_utf8_or_unreadable'}]);
+    await page.getByText('取込記録・固定版 ID',{exact:true}).click();
     await page.getByText('索引対象外の資料 1 件').click();
     await page.getByText('source-01 / legacy/old.java', {exact: false}).waitFor();
+    await page.getByText('調査範囲の指定・Run の手動操作',{exact:true}).click();
     await page.getByLabel('調査対象').fill('出荷条件');
     const created = page.waitForResponse(r => r.url().endsWith(api + '/runs') && r.request().method() === 'POST' && r.ok());
     await page.getByRole('button', {name: 'Run を作成'}).click();
@@ -57,6 +61,7 @@ async function main() {
     await page.getByLabel('検索語').fill('RULE_ONLY_IN_EXCLUDED');
     await page.getByRole('button', {name: '検索', exact: true}).click();
     await page.getByText('索引済みの資料内で該当 0 件 · 除外 1 件は未検索').waitFor();
+    await page.getByText('ファイルを指定して開く',{exact:true}).click();
     await page.getByLabel('原文ファイル').selectOption(snap.files[0].sourceId);
     await page.getByLabel('開始行').fill('2');
     await page.getByLabel('終了行').fill('2');
@@ -83,7 +88,7 @@ async function main() {
     assert.ok(init.result.capabilities.tools);
     await rpc('notifications/initialized', {}, true);
     const list = (await rpc('tools/list')).result.tools;
-    assert.deepEqual(list.map(x => x.name).sort(), ['genzu_assemble_generation', 'genzu_claim_generation_unit', 'genzu_claim_run', 'genzu_complete_generation_unit', 'genzu_create_run', 'genzu_get_generation', 'genzu_get_run', 'genzu_indexed_search', 'genzu_list_snapshots', 'genzu_list_sources', 'genzu_query_graph', 'genzu_read_generation_unit', 'genzu_read_source', 'genzu_read_structure', 'genzu_retry_generation_unit', 'genzu_search_source', 'genzu_start_generation', 'genzu_submit_draft']);
+    assert.deepEqual(list.map(x => x.name).sort(), ['genzu_assemble_generation', 'genzu_claim_generation_unit', 'genzu_claim_run', 'genzu_complete_generation_unit', 'genzu_create_run', 'genzu_get_generation', 'genzu_get_generation_guide', 'genzu_get_run', 'genzu_indexed_search', 'genzu_list_snapshots', 'genzu_list_sources', 'genzu_query_graph', 'genzu_read_generation_unit', 'genzu_read_source', 'genzu_read_structure', 'genzu_retry_generation_unit', 'genzu_search_source', 'genzu_start_generation', 'genzu_submit_draft']);
     const ctx = page.request;
     const http = async (suffix, payload, expected = 200) => {
       const res = await ctx.fetch(url + api + '/runs/' + run.runId + suffix, {

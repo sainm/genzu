@@ -36,13 +36,15 @@ async function main() {
     const pageErrors = [];
     page.on('pageerror', error => pageErrors.push(error.message));
     await page.goto(url);
-    await page.getByText('ZIP から固定版を作る', { exact: true }).click();
+    await page.getByRole('tab',{name:'ZIP',exact:true}).click();
+    await page.getByText('文字コード・版・資料群の設定（任意）',{exact:true}).click();
     const file = page.getByLabel('ZIP ファイル', { exact: true });
     const encoding = page.locator('form').filter({has: file}).getByLabel('Windows-31J（CP932）を許可');
     const button = page.getByRole('button', { name: 'ZIP を取り込む' });
     await file.setInputFiles(zip);
     await button.click();
     await page.getByText('ZIP を固定版として保存しました。索引 1 件、除外 1 件。').waitFor();
+    await page.getByText('取込記録・固定版 ID',{exact:true}).click();
     await page.getByText('索引対象外の資料 1 件', { exact: true }).click();
     await page.getByText('archive-01 / 設計/発送.txt', { exact: false }).waitFor();
 
@@ -63,6 +65,7 @@ async function main() {
     await page.getByText('ZIP を固定版として保存しました。索引 4 件、除外 0 件。').waitFor();
     assert.equal(await merge.isChecked(), false);
 
+    await page.getByRole('tab',{name:'フォルダー・ファイル',exact:true}).click();
     const folderScope=page.getByRole('region',{name:'ソースを取り込む'});
     await folderScope.getByText('取得済みファイルの版を手入力する（任意）',{exact:true}).click();
     await folderScope.getByLabel('バージョン管理',{exact:true}).first().selectOption('svn');
@@ -79,6 +82,7 @@ async function main() {
     await page.getByText('バージョン詳細',{exact:true}).click();
     await page.getByText('123',{exact:true}).waitFor();
     await page.reload();
+    await page.getByText('保存済みの固定版を開く',{exact:true}).click();
     const saved=page.getByLabel('保存済みスナップショット');
     await saved.locator('option').nth(4).waitFor({state:'attached'});
     const ids=await saved.locator('option').evaluateAll(opts=>opts.slice(1).map(o=>o.value));

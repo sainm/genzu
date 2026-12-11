@@ -23,6 +23,7 @@ async function main() {
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(url);
+    await page.getByText('既存の設計資料も使う（任意）',{exact:true}).click();
     const base64 = await readFile(path.join(__dirname,'fixtures/docs_legacy_xls.b64'),'utf8');
     await page.getByLabel('設計資料を直接取り込む', {exact:true}).setInputFiles({name:'旧設計.xls',mimeType:'application/vnd.ms-excel',buffer:Buffer.from(base64,'base64')});
     await page.getByText('設計資料を固定版に保存しました。抽出位置から根拠を確認できます。', {exact:true}).waitFor();

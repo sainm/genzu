@@ -23,6 +23,7 @@ async function main() {
     const errors = [];
     page.on('pageerror', e=>errors.push(e.message));
     await page.goto(url);
+    await page.getByText('既存の設計資料も使う（任意）',{exact:true}).click();
     const xls = Buffer.from(await readFile(path.join(root,'tests/fixtures/docs_legacy_xls.b64'),'utf8'),'base64');
     const importRequest = page.waitForResponse(r=>r.url().includes('/document/') && r.ok());
     await page.getByLabel('設計資料を直接取り込む').setInputFiles({name:'旧設計書.xls',mimeType:'application/vnd.ms-excel',buffer:xls});
@@ -37,6 +38,7 @@ async function main() {
     assert.deepEqual(proof.documentLines[0].locator,{kind:'cell',sheet:'出荷画面',cell:'D5'});
     assert.equal(proof.snapshotId,snapshot.snapshotId);
     await page.getByText('出荷画面!D5',{exact:true}).waitFor();
+    await page.getByText('調査範囲の指定・Run の手動操作',{exact:true}).click();
     await page.getByLabel('調査対象').fill('出荷画面設計');
     await page.getByRole('button',{name:'Run を作成'}).click();
     await page.getByRole('button',{name:"手入力で草案を作成"}).click();

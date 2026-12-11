@@ -81,19 +81,20 @@ export function ArchiveImport({ busy, onImported, baseSnapshotId }: Props) {
     }
   }
 
-  return <details>
-    <summary>ZIP から固定版を作る</summary>
-    <p>通常の ZIP を解凍せずに取り込みます。新しい固定版を作ります。保存済み資料に追加する場合は取込記録のある固定版を選び、別のソース群 ID を指定してください。取込待ちリストとは合流しません。暗号化 ZIP・分割 ZIP・ZIP64 は対象外です。</p>
-    <form onSubmit={submit} className="filter">
-      <label>ZIP のソース群 ID<input value={sourceGroup} disabled={disabled} onChange={e => setSourceGroup(e.target.value)} required maxLength={64}/></label>
-      <details><summary>取得済み ZIP の版を手入力する（任意）</summary><VcsSource value={vcs} change={setVcs} disabled={disabled}/></details>
+  return <div className="studio-archive">
+    <p>ZIP を解凍せずに取り込みます。暗号化 ZIP・分割 ZIP・ZIP64 は対象外です。</p>
+    <form onSubmit={submit}>
+      <div className="actions">
       <label className="upload">ZIP ファイル<input type="file" accept=".zip,application/zip" disabled={disabled} required onChange={e => setArchive(e.currentTarget.files?.[0] ?? null)}/></label>
-      <label>Windows-31J（CP932）を許可 <input type="checkbox" checked={cp932} disabled={disabled} onChange={e => setCp932(e.target.checked)}/></label>
+      <button disabled={!archive || disabled}>{pending ? '確認中…' : 'ZIP を取り込む'}</button></div>
+      <details className="studio-extra"><summary>文字コード・版・資料群の設定（任意）</summary><label>ZIP のソース群 ID<input value={sourceGroup} disabled={disabled} onChange={e => setSourceGroup(e.target.value)} required maxLength={64}/></label>
+      <details><summary>取得済み ZIP の版を手入力する（任意）</summary><VcsSource value={vcs} change={setVcs} disabled={disabled}/></details>
+      <label className="inline-check"><input type="checkbox" checked={cp932} disabled={disabled} onChange={e => setCp932(e.target.checked)}/> Windows-31J（CP932）を許可</label>
       {baseSnapshotId && <label>選択中の固定版に資料群を加える（新しい固定版） <input type="checkbox" checked={merge} disabled={disabled} onChange={e => setMergeBaseId(e.target.checked ? baseSnapshotId : undefined)}/></label>}
-      <button disabled={!archive || disabled}>{pending ? '確認中…' : 'ZIP を取り込む'}</button>
+      </details>
     </form>
     {archive && <p className="muted">{archive.name} · {archive.size.toLocaleString('ja-JP')} バイト</p>}
     {error && <p className="status error" role="alert">{error}</p>}
     {receipt && <p className="muted" role="status">{receipt}</p>}
-  </details>;
+  </div>;
 }
