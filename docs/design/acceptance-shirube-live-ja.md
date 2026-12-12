@@ -7,20 +7,20 @@
 ```sh
 # genzu リポジトリー直下で実行。生成物は開発リポジトリーの外に置く。
 python3 tests/shirube-live.py prepare ../genzu-samples /tmp/Shirube-source-only.zip
-unzip -q /tmp/Shirube-source-only.zip -d /tmp/genzu-shirube-blind
 npm --prefix web ci && npm --prefix web run build
 GENZU_DATA_DIR="$(mktemp -d)" cargo run --locked --manifest-path server/Cargo.toml
 ```
 
-対象は production Java、Thymeleaf、静的ファイル、設定、Maven、DDL・初期データのみ。旧設計書・README・テスト・Git 履歴を除外する。固定対象は 109 ファイル。Copilot には展開した `samples/shirube` フォルダーだけを開く。設計・受入表のある Genzu ルートを同じ VS Code ワークスペースに追加しない。既存セッションや追加ワークスペースは使用しない。Copilot の外部検索・外部リポジトリー参照ツールを無効にし、固定版以外を読ませない。
+対象は production Java、Thymeleaf、静的ファイル、設定、Maven、DDL・初期データのみ。旧設計書・README・テスト・Git 履歴を除外する。固定対象は 109 ファイル。標準の実機試験では ZIP を Genzu だけに取り込む。Copilot の新規セッションは No Workspace とし、原文は MCP からだけ読む。設計・受入表のある Genzu ルート、既存セッション、外部検索・外部リポジトリー参照ツールを使わない。
 
 ## 実行担当の手順
 
-1. VS Code で GitHub Copilot にログインし、Shirube だけのローカルワークスペースにする。別のモデル、Web 版、Cloud Agent、テスト用の脚本は代替にしない。
-2. Genzu の `http://127.0.0.1:4318` で Agent の設定画面を開く。同じ PC 上の Genzu 実行ファイルと同じ絶対パスの `GENZU_DATA_DIR` を設定する。VS Code 管理の MCP を使用する場合は、検証用ワークスペースの `.vscode/mcp.json` の `servers.genzu` に Genzu の表示値（`type: "stdio"`、`command`、`args: ["mcp"]`、`env`）を設定する。[VS Code MCP マニュアル](https://code.visualstudio.com/docs/agent-customization/mcp-servers) と [Genzu の設定ノート](implementation-stdio-mcp-v0.3-ja.md) を参照。既存設定を上書きせず、Genzu ツールが有効なことを確認する。
-3. ZIP を読み込み、鳥瞰で Maven／Spring Boot／Thymeleaf／DDL を確認。バージョンの入力欄が任意のままであることを確認する。Run は一度だけ作り、「Copilot でこの Run を開く」から依頼文を一度送る。非対応バージョンでリンクだけが動かなければ、同じ依頼文を既に開いているローカル Copilot に一度貼り、代替起動と記録する。Copilot が他のフォルダーを開いた場合は送信前に停止する。
-4. Genzu に草案が戻るまで章名・答え・原文の位置は教えない。モデルの追加指示が必要なら回数・理由を記録して「一回で完了」は不合格。ツール登録・個別のツール承認は追加入力とは別に記録する。Run／Snapshot ID、製品・版、モデル、章数、生成分数、障害、再開、証拠件数を記録する。
-5. 再開は別試行。作業を一部提出後に Agent を中断し、**同じ Run** を再開する。すでに完了した明細が再割当されないかを確認する。自然完走と中断試験の計測を別に残す。
+1. VS Code で GitHub Copilot にログインし、Agents ウィンドウのローカルセッションを選ぶ。Genzu の「Copilot でこの Run を開く」はフォルダー URI を渡さないため、リンク先は No Workspace になる（[VS Code のディープリンク仕様](https://code.visualstudio.com/docs/configure/command-line#_prepare-a-new-agent-session-draft)）。ワークスペースが違う場合は送信前に止める。
+2. Genzu の `http://127.0.0.1:4318` で Agent の設定を開き、同じ PC 上の実行ファイルと同じ絶対パスの `GENZU_DATA_DIR` を使う。[Copilot Global](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) の `~/.copilot/mcp-config.json`（`COPILOT_HOME` があればその配下）に `mcpServers.genzu` を追記し、既存設定は残す。No Workspace では、ワークスペースの `.vscode/mcp.json` だけに頼らない。Skill は MCP の `genzu_get_generation_guide` が返すため、この経路では別途インストールしない。
+3. ZIP を読み込み、鳥瞰で Maven／Spring Boot／Thymeleaf／DDL と版入力が任意であることを確認し、Run を一度だけ作る。計測前に、別の診断用セッションで `genzu_get_run` にその Run ID を渡し、期待する Snapshot ID が返ることを確認する。診断セッションは生成に再利用しない。
+4. 新規セッションで「Copilot でこの Run を開く」から通常の依頼文を一度だけ送る。リンクが動かない場合は、No Workspace の新規ローカルセッションに同じ依頼文を一度貼り、起動経路を『手動』と記録する。エディター管理で試す場合は展開した Shirube だけを開いて別経路として記録し、ディープリンクの合格に数えない。
+5. Genzu に草案が戻るまで章名・答え・原文の位置は教えない。モデルの追加指示が必要なら回数・理由を記録して「一回で完了」は不合格。ツール登録・個別のツール承認は追加入力とは別に記録する。Run／Snapshot ID、製品・版、モデル、章数、生成分数、障害、再開、証拠件数を記録する。
+6. 再開は別試行。作業を一部提出後に Agent を中断し、**同じ Run** を再開する。すでに完了した明細が再割当されないかを確認する。自然完走と中断試験の計測を別に残す。
 
 | 走行記録 | 記入 |
 |---|---|
