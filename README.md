@@ -46,6 +46,7 @@ Web の「ローカル Agent で実行」から、初回だけ MCP の設定を�
 
 - [復元・引継ぎスタジオ 詳細設計書 v0.4](docs/design/reconstruction-studio-v0.4-ja.md)：システム鳥瞰、自動選書、用例レビュー、交付判定の設計・受入基準。
 - [v0.4 の実装と確認方法](docs/design/implementation-restoration-studio-v0.4-ja.md)：現行の画面・API・受入試験と適用限界。
+- [Shirube のソースのみを使う Copilot 双冊受入](docs/design/acceptance-shirube-live-ja.md)：入力 ZIP、操作手順、根拠の機械照合、業務／技術の判定表。
 
 ## 現行設計
 

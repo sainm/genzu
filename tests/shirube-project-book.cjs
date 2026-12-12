@@ -13,6 +13,7 @@ const {chromium}=require('playwright');
 const root=path.resolve(__dirname,'..');
 const source=process.env.GENZU_SHIRUBE_DIR||path.resolve(root,'../genzu-samples');
 const pin='d38a623de7ee6dfa9e052cd9c8de5a34613c77fd';
+const sourceOnly=process.env.GENZU_SHIRUBE_SOURCE_ONLY==="1";
 const project='/api/v1/projects/workspace';
 const exe=path.join(root,'server/target/debug',process.platform==='win32'?'genzu.exe':'genzu');
 const sourceCache=new Map();
@@ -29,7 +30,8 @@ async function main(){
  const data=path.join(tmp,'data');
  const env={...process.env,GENZU_DATA_DIR:data,GENZU_PORT:'0'};
  const archive=path.join(tmp,'shirube.zip');
- execFileSync('git',['archive','--format=zip','-o',archive,pin,'samples/shirube'],{cwd:source});
+ if(sourceOnly)execFileSync('python3',[path.join(root,'tests/shirube-live.py'),'prepare',source,archive]);
+ else execFileSync('git',['archive','--format=zip','-o',archive,pin,'samples/shirube'],{cwd:source});
  let server,agent,browser;
  try{
   server=spawn(exe,[],{cwd:root,env,stdio:['ignore','pipe','inherit']});
@@ -57,7 +59,8 @@ async function main(){
   await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
   const [snapshotId]=await call('/snapshots');
   const snapshot=await call('/snapshots/'+snapshotId);
-  assert.equal(snapshot.files.length,115);
+  assert.equal(snapshot.files.length,sourceOnly?109:115);
+  if(sourceOnly)assert(!snapshot.files.some(f=>/\/(?:docs|test)\/|readme/i.test(f.relativePath)));
   const expectedOrigins=[{sourceSetId:'archive-01',system:'git',revision:pin}];
   assert.deepEqual(snapshot.vcsOrigins,expectedOrigins);
   await page.getByText('バージョン詳細',{exact:true}).click();
@@ -75,7 +78,7 @@ async function main(){
   assert.equal(frozenPlan.snapshotId,snapshotId);
   assert.match(frozenPlan.planRevision,/^[a-f0-9]{64}$/);
   assert.equal(plan.snapshotId,snapshotId);
-  assert.equal(plan.scope.indexedCount,115);
+  assert.equal(plan.scope.indexedCount,snapshot.files.length);
   assert(plan.plannedProfiles.includes('screen_spec')&&plan.plannedProfiles.includes('database'));
   await call(runPath+'/generation/assemble',{},409);
 
@@ -134,10 +137,10 @@ async function main(){
   const files=Object.fromEntries(snapshot.files.map(x=>[x.sourceId,x]));
   const release=find('/publication.html'), controller=find('/ChangeReleaseController.java'),
     service=find('/ChangeReleaseService.java'), rules=find('/ReleasePolicy.java'), ddl=find('/db/h2/ddl.sql'),
-    design=find('/docs/design-change-ja.md'), fix=find('/ChangeRemediationService.java');
+    design=sourceOnly?null:find('/docs/design-change-ja.md'), fix=find('/ChangeRemediationService.java');
   const rp=await matching(release,'この版を公開'), ct=await matching(controller,'@RequestMapping("/changes/{id}/publication")'),
     sv=await matching(service,'changes.publish('), rule=await matching(rules,'OPEN_FINDING'),
-    spec=await matching(design,'公開には、確定済み','business'), fs=await matching(fix,'FindingStatus.CLOSED');
+    spec=design?[await matching(design,'公開には、確定済み','business')]:[], fs=await matching(fix,'FindingStatus.CLOSED');
   let partialObserved=false,unitCount=0;
   for(;;){
    const claimed=await tool('genzu_claim_generation_unit');
@@ -158,7 +161,7 @@ async function main(){
      workflow:'修訂を登録して版を確定する。必須チェックを実施し、不合格は担当者を割り当てて対応・再試験する。版別レビュー後、公開判定を実行する。',
      rules:'版が確定しており、必須チェックと同じ版の承認が揃い、未完了の指摘がないときだけ公開する。',
      exceptions:'必須チェックが不合格、未処理の指摘が残る、基準版が古い場合は公開を止める。外部配付の運用はこの資料から確定できない。',
-    },[spec,rule,fs,sv]);
+    },[...spec,rule,fs,sv]);
    }else if(u.profileId==='technical_overview'){
     make('Web の画面と変更領域のサービスが設計書の公開を処理する。',{
      architecture:'Thymeleaf と Spring MVC の Web モジュールから、変更管理ドメインを呼び出す。',
@@ -171,7 +174,7 @@ async function main(){
     const serviceRange=await evidence(service,lineAt(service,'@Transactional'),lineAt(service,'changes.publish(')+1);
     const dbRange=await evidence(ddl,lineAt(ddl,'CREATE TABLE change_release'),lineAt(ddl,'CREATE TABLE change_release')+11);
     const sampleData={useCaseId:'UC-PUB-01',title:'承認済みの修訂版を公開する',
-     businessBasis:'documented',actors:'確認担当がチェックし、修正担当が指摘へ対応し、公開担当が公開する。',
+     businessBasis:sourceOnly?'implementation':'documented',actors:'確認担当がチェックし、修正担当が指摘へ対応し、公開担当が公開する。',
      workflow:'版を確定し、必須チェックと現行版の承認を揃え、指摘を解消してから公開する。',
      rules:'任意チェックでも不合格に伴う未完了指摘があれば公開できない。',
      exceptions:'修正だけでは不十分。再試験に合格して指摘を完了にしてから公開をやり直す。',
@@ -182,10 +185,10 @@ async function main(){
      failure:'公開 POST のエラーは RELEASE_BLOCKED。最初の阻止理由のメッセージを返し、INSERT は実行しない。',
      regression:'必須 PASS と現行版承認を固定し、任意チェックの指摘 OPEN と READY は公開不可、再試験 PASS 後の CLOSED では 1 行追加を確認。'
     };
-    make('公開の判定・対応を両冊で照合する。',sampleData,[spec,ct,policyRange,serviceRange,dbRange,fs]);
+    make('公開の判定・対応を両冊で照合する。',sampleData,[...spec,ct,policyRange,serviceRange,dbRange,fs]);
     make('外部配付の設定を確認できない。',{useCaseId:'UC-EXT-01',title:'公開後の外部配付'},[],u.sectionId);
     rows.at(-1).status='unresolved';
-    rows.at(-1).reason='この固定版には外部配付の実装資料が含まれない。設計記載上は対象外。';
+    rows.at(-1).reason=sourceOnly?'この固定版から外部配付の実装を確認できない。':'この固定版には外部配付の実装資料が含まれない。設計記載上は対象外。';
    }else if(u.profileId==='screen_spec'){
     for(const f of take){
      const ls=getText(f);const h=ls.findIndex(x=>/<h1[ >]/.test(x));if(h<0)continue;
@@ -231,9 +234,9 @@ async function main(){
    }else if(u.profileId==='er'&&belongs(ddl)){
     make('公開記録は変更の修訂版を参照する。',{fromEntity:'change_release',toEntity:'change_revision',cardinality:'複数対 1',joinKey:'change_id, rev'},
      [await evidence(ddl,lineAt(ddl,'CREATE TABLE change_release'),lineAt(ddl,'CREATE TABLE change_release')+11)]);
-   }else if(u.profileId==='business_rule'&&belongs(design)){
-    make('承認済みでも未完了の指摘があれば公開できない。',null,[spec,rule]);
-    make('不合格の指摘は実際の再試験に合格するまで完了にしない。',null,[spec,fs]);
+   }else if(u.profileId==='business_rule'&&design&&belongs(design)){
+    make('承認済みでも未完了の指摘があれば公開できない。',null,[...spec,rule]);
+    make('不合格の指摘は実際の再試験に合格するまで完了にしない。',null,[...spec,fs]);
    }else if(u.profileId==='implementation_map'&&u.sectionId!=='対象範囲'){
     for(const f of take){
      const lines=getText(f);
@@ -299,10 +302,17 @@ async function main(){
   assert.deepEqual(manifest.scope.declaredVcsOrigins,expectedOrigins);
   assert.equal(manifest.outputKind,'limited');
   assert.deepEqual(manifest.deliveryScope.useCaseIds,['UC-PUB-01']);
+  if(sourceOnly){
+   const verified=JSON.parse(execFileSync('python3',[path.join(root,'tests/shirube-live.py'),'verify',
+    archive,outputPath,'--run-id',runId,'--snapshot-id',snapshotId],{encoding:'utf8'}));
+   assert.equal(verified.semanticAcceptance,'not_assessed');
+   assert(verified.verifiedEvidenceRows>0);
+   console.log(JSON.stringify(verified));
+  }
   if(process.env.GENZU_BOOK_OUTPUT)await writeFile(process.env.GENZU_BOOK_OUTPUT,output);
   console.log(JSON.stringify({sources:snapshot.files.length,units:unitCount,statements:draft.statements.length,
     confirmed:decisions.filter(x=>x.decision==='confirmed').length,retained:decisions.filter(x=>x.decision==='deferred').length,
-    structureLinks:links.length,partialObserved,role:'scripted Agent + test reviewer; no AI configured'}));
+    structureLinks:links.length,partialObserved,input:sourceOnly?'source-only':'documents-and-source',role:'scripted Agent + test reviewer; no AI configured'}));
  }finally{
   await browser?.close();await waitExit(agent);await waitExit(server);await rm(tmp,{recursive:true,force:true});
  }
