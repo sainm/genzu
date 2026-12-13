@@ -32,6 +32,7 @@ type Props = {
   deliveryOnly?: boolean;
   focusStatement?: string;
   onFocusStatement?: (id:string)=>void;
+  onProgress?:(progress:{runId:string;draft:boolean;formal:boolean;limited:boolean})=>void;
   onOpenGraph?:()=>void;
   onOpenEvidenceWorkspace?:()=>void;
   evidence?: Evidence | null;
@@ -124,7 +125,7 @@ function DecisionsView({ decisions }: { decisions: Decision[] }) {
   </ul>;
 }
 
-export default function RunReview({ runId, evidence, onEvidence, generationPhase, generationStarting, studioRun=false, deliveryOnly=false, focusStatement='', onFocusStatement, onOpenGraph, onOpenEvidenceWorkspace }: Props) {
+export default function RunReview({ onProgress, runId, evidence, onEvidence, generationPhase, generationStarting, studioRun=false, deliveryOnly=false, focusStatement='', onFocusStatement, onOpenGraph, onOpenEvidenceWorkspace }: Props) {
   const root = `/api/v1/projects/workspace/runs/${encodeURIComponent(runId)}`;
   const [templates, setTemplates] = useState<TemplateProfile[]>([]);
   const [graphRevision, setGraphRevision] = useState('');
@@ -156,6 +157,8 @@ export default function RunReview({ runId, evidence, onEvidence, generationPhase
   }
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
   const [bookSide,setBookSide]=useState<'business'|'technical'>('business');
+  const [gapPage,setGapPage]=useState(0);
+  const [search,setSearch]=useState('');
   const [reviewFilter,setReviewFilter]=useState<'all'|'attention'|'cases'>('all');
   const [selectedLimited,setSelectedLimited]=useState<string[]>([]);
   const [limitedQuery,setLimitedQuery]=useState('');
@@ -453,14 +456,26 @@ export default function RunReview({ runId, evidence, onEvidence, generationPhase
   const staleReview = reviewBase !== null && (reviewBase !== workflow?.revision || workflow.state !== 'review_ready');
   const hasReturned = workflow?.review?.decisions.some(x => x.decision === 'rejected') ?? false;
   const canDeliver = studioRun ? coverage.value?.formalAllowed===true : deliverable(workflow);
+  const limited=Boolean(coverage.value?.limitedAllowed);
+  const hasDraft=Boolean(workflow?.draft && workflow.state!=='scope_frozen');
+  useEffect(()=>{
+    onProgress?.({runId,draft:hasDraft,formal:canDeliver,limited});
+  },[runId,hasDraft,canDeliver,limited,onProgress]);
   const reviewed = new Map(workflow?.review?.decisions.map(d=>[d.statementId,d.decision]));
   const limitedCases=(coverage.value?.rows??[]).filter(r=>r.useCaseId && (r.profileId==null||r.profileId==='use_case') && r.status==='confirmed')
     .map(r=>({...r,useCaseId:r.useCaseId!}));
   const foundFocus=statements.find(s=>s.id===focusStatement);
+  const term=search.trim().toLocaleLowerCase();
   const visibleStatements=statements.map((row,i)=>({row,i})).filter(({row})=>foundFocus ? row.id===foundFocus.id :
     reviewFilter==='cases' ? row.profileId==='use_case' :
-    reviewFilter==='attention' ? (row.status!=='observed' && reviewed.get(row.id)!=='deferred') || (reviewBase!==null && !decisions[row.id]?.decision) : true);
+    reviewFilter==='attention' ? (row.status!=='observed' && reviewed.get(row.id)!=='deferred') || (reviewBase!==null && !decisions[row.id]?.decision) : true)
+    .filter(({row})=>foundFocus || !term || [row.id,row.text,...Object.values(row.fields??{})]
+      .some(value=>value.toLocaleLowerCase().includes(term)));
   const reviewGaps=coverage.value?.gaps??[];
+  const pageSize=12;
+  const pageCount=Math.ceil(reviewGaps.length/pageSize);
+  const page=Math.max(0,Math.min(gapPage,pageCount-1));
+  const statementIds=new Set(statements.map(s=>s.id));
   const focusCases=statements.filter(r=>r.profileId==='use_case');
   const dual = wholeBook && statements.some(row => row.profileId === 'use_case');
   const allowReopen = workflow?.state === 'review_ready' || workflow?.state === 'reviewed' || workflow?.state === 'cancelled';
@@ -583,27 +598,31 @@ export default function RunReview({ runId, evidence, onEvidence, generationPhase
             <p className="rr-statement">{overview.text}</p>
             <dl>{overviewFields.map(([id,label]) => overview.fields?.[id] && <div key={id}><dt>{label}</dt><dd>{overview.fields[id]}</dd></div>)}</dl>
           </section>}
-          <nav aria-label="設計書一式の目次"><strong>章の目次</strong><ul>{outline.map(chapter=><li key={chapter.id}><a href={`#rr-chapter-${chapter.index}`} onClick={()=>{onFocusStatement?.('');setReviewFilter('all');requestAnimationFrame(()=>document.getElementById(`rr-chapter-${chapter.index}`)?.scrollIntoView());}}>{profileName(chapter.id)}</a></li>)}</ul></nav>
+          <nav aria-label="設計書一式の目次"><strong>章の目次</strong><ul>{outline.map(chapter=><li key={chapter.id}><a href={`#rr-chapter-${chapter.index}`} onClick={()=>{onFocusStatement?.('');setSearch('');setReviewFilter('all');requestAnimationFrame(()=>document.getElementById(`rr-chapter-${chapter.index}`)?.scrollIntoView());}}>{profileName(chapter.id)}</a></li>)}</ul></nav>
         </div>}
         {studioRun && <div className="rs-review-tool">
-          <div className="rs-heading"><div><h4>用例別の復元・照合状況</h4><p>生成の作業数とは別に、用例で確認します。</p></div>
+          <div className="rs-heading"><div><h4>用例別の復元・照合状況</h4><p>検出された用例を表示します。未検出の業務がないか、原資料と照合してください。</p></div>
             <button type="button" className="secondary" disabled={!foundFocus} onClick={()=>onFocusStatement?.('')}>用例の選択を解除</button></div>
           {coverage.value && coverage.value.rows.length>0 ? <div className="rs-coverage-scroll"><table><thead><tr><th scope="col">用例</th><th scope="col">状態</th><th scope="col">業務・例外</th><th scope="col">入口</th><th scope="col">実装</th><th scope="col">データ・失敗</th><th scope="col">根拠</th></tr></thead>
             <tbody>{coverage.value.rows.filter(r=>r.useCaseId).map(r=><tr key={r.statementId}>
-              <th scope="row">{r.statementId && statements.some(x=>x.id===r.statementId) ? <button type="button" className="secondary" aria-pressed={focusStatement===r.statementId} onClick={()=>onFocusStatement?.(r.statementId)}>{r.useCaseId} · {r.title}</button> : <>{r.useCaseId} · {r.title}</>}</th>
+              <th scope="row">{r.statementId && statementIds.has(r.statementId) ? <button type="button" className="secondary" aria-pressed={focusStatement===r.statementId} onClick={()=>onFocusStatement?.(r.statementId)}>{r.useCaseId} · {r.title}</button> : <>{r.useCaseId} · {r.title}</>}</th>
               <td><RestorationStatus code={r.status}/></td>{['business','entry','implementation','dataFailure'].map(key=>
                 <td key={key}>{r.facets?.[key]==='written'?'記述あり':r.facets?.[key]==='open'?'要確認':r.facets?.[key]==='missing'?'未記述':'—'}</td>)}
               <td>{r.evidenceCount}</td>
             </tr>)}</tbody></table></div> : <p className="muted">{coverage.status==='pending'?'照合状況を確認しています。':'確認できる用例の照合状況がありません。草案の記述は下で確認できます。'}</p>}
           {reviewGaps.length>0 && <details className="studio-extra"><summary>根拠不足と次の確認（{reviewGaps.length} 件）</summary>
-            <ul>{reviewGaps.slice(0,12).map(gap=><li key={gap.gapId}>
+            <ul>{reviewGaps.slice(page*pageSize,(page+1)*pageSize).map(gap=><li key={gap.gapId}>
               {gap.blocking && <RestorationStatus code="blocked"/>} <strong>{gap.reason}</strong>
               {gap.nextAction && <p>次の確認：{gap.nextAction}</p>}
               {gap.useCaseIds.length>0 && <p>影響：{gap.useCaseIds.join('、')}</p>}
-              {gap.statementIds.some(id=>statements.some(s=>s.id===id)) && <button type="button" className="secondary"
-                onClick={()=>onFocusStatement?.(gap.statementIds.find(id=>statements.some(s=>s.id===id))??'')}>関連する記述を開く</button>}
+              {gap.statementIds.some(id=>statementIds.has(id)) && <button type="button" className="secondary"
+                onClick={()=>onFocusStatement?.(gap.statementIds.find(id=>statementIds.has(id))??'')}>関連する記述を開く</button>}
             </li>)}</ul>
-            {reviewGaps.length>12 && <p className="muted">先頭の 12 件を表示します。個別の留保は対象の記述または出力に含まれます。</p>}
+            {pageCount>1 && <div className="rr-actions">
+              <button type="button" className="secondary" disabled={!page} onClick={()=>setGapPage(page-1)}>前の課題</button>
+              <output>{page+1} / {pageCount} ページ</output>
+              <button type="button" className="secondary" disabled={page+1>=pageCount} onClick={()=>setGapPage(page+1)}>次の課題</button>
+            </div>}
           </details>}
           {focusCases.length>0 && <label className="rs-select">表示する用例<select value={foundFocus?.profileId==='use_case'?foundFocus.id:''} onChange={e=>onFocusStatement?.(e.target.value)}>
             <option value="">選択なし</option>{focusCases.map(c=><option key={c.id} value={c.id}>{c.fields?.useCaseId ?? ''} · {c.fields?.title ?? c.text}</option>)}
@@ -617,9 +636,14 @@ export default function RunReview({ runId, evidence, onEvidence, generationPhase
         }}>照合を開始</button>}
         {staleReview && <p className="rr-band rr-warning" role="status">別の操作で草案が更新されました。現在の照合は保存できません。再開する場合は最初から照合してください。</p>}
         <form className="rr-editor" noValidate={studioRun} onSubmit={saveReview}>
-          {studioRun && !foundFocus && <label className="rs-select">記述の絞り込み<select value={reviewFilter} onChange={e=>setReviewFilter(e.target.value as typeof reviewFilter)}>
+          {studioRun && !foundFocus && <div className="review-tools">
+            <label>記述を検索<input type="search" value={search} placeholder="用例 ID・タイトル・本文" onChange={e=>setSearch(e.target.value)}/></label>
+            <label className="rs-select">記述の絞り込み<select value={reviewFilter} onChange={e=>setReviewFilter(e.target.value as typeof reviewFilter)}>
             <option value="all">すべての記述</option><option value="cases">用例のみ</option><option value="attention">要確認の記述</option>
-          </select></label>}
+          </select></label>
+            <output>{visibleStatements.length} / {statements.length} 件</output>
+            <button type="button" className="secondary" onClick={()=>{setSearch('');setReviewFilter('all');}}>絞り込みを解除</button>
+          </div>}
           {!visibleStatements.length && <p>表示対象の記述がありません。絞り込みを解除してください。</p>}
           {foundFocus?.profileId==='use_case' && <div className="rr-actions">
             <button type="button" className="secondary" aria-pressed={bookSide==='business'} onClick={()=>setBookSide('business')}>業務仕様書を表示</button>

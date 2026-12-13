@@ -77,7 +77,17 @@ function ProofExcerpt({evidence}:{evidence:Evidence}) {
   </div>;
 }
 
+// Only a change of resource requires reloading. Keep unsaved edits across tabs.
+function resourceKey() {
+  const params=new URLSearchParams(location.search);
+  return JSON.stringify(['run','snapshot','case'].map(key=>params.get(key)));
+}
 function App() {
+  const resource=useRef(resourceKey());
+  const [caseQuery,setCaseQuery]=useState('');
+  const [caseError,setCaseError]=useState(false);
+  const [caseRefresh,setCaseRefresh]=useState(0);
+  const [review,setReview]=useState<{runId:string;draft:boolean;formal:boolean;limited:boolean}>();
   const [workspace,setWorkspace]=useState<Workspace>(()=>workspaceFor(location.hash));
   const [focusStatement,setFocusStatement]=useState(focusFromURL);
   const [caseId,setCaseId]=useState<string>();
@@ -85,9 +95,13 @@ function App() {
   const [caseHistory,setCaseHistory]=useState<CaseView>();
   useEffect(()=>{
     let active=true;
-    api<CaseHeader[]>('/cases').then(list=>{if(active && Array.isArray(list))setCaseList(list);}).catch(()=>{});
+    setCaseError(false);
+    api<CaseHeader[]>('/cases').then(list=>{
+      if(!Array.isArray(list))throw Error();
+      if(active)setCaseList(list);
+    }).catch(()=>{if(active)setCaseError(true);});
     return()=>{active=false;};
-  },[caseId]);
+  },[caseId,caseRefresh]);
   const [previewRevision,setPreviewRevision]=useState<string>();
   const [peek,setPeek]=useState(false);
   const [peekError,setPeekError]=useState('');
@@ -99,7 +113,9 @@ function App() {
   const previousFocus=useRef<HTMLElement|null>(null);
   const navHeading=useRef<HTMLHeadingElement>(null);
   useEffect(()=>{
-    function hashChanged() {setWorkspace(workspaceFor(location.hash));setFocusStatement(focusFromURL());}
+    function hashChanged() {
+      if(resource.current!==resourceKey()){location.reload();return;}
+      setWorkspace(workspaceFor(location.hash));setFocusStatement(focusFromURL());}
     window.addEventListener('hashchange',hashChanged);
     window.addEventListener('popstate',hashChanged);
     return ()=>{window.removeEventListener('hashchange',hashChanged);window.removeEventListener('popstate',hashChanged);};
@@ -108,6 +124,7 @@ function App() {
     const url=new URL(location.href);url.hash=hash;
     if(replace)history.replaceState(history.state,'',url);
     else if(url.href!==location.href)history.pushState(history.state,'',url);
+    resource.current=resourceKey();
     setWorkspace(next);
     window.scrollTo(0,0);
     requestAnimationFrame(()=>navHeading.current?.focus({preventScroll:true}));
@@ -168,7 +185,8 @@ function App() {
     if(navigate){
       const url=new URL(location.href);
       url.searchParams.delete('run');url.searchParams.delete('focus');
-      if(!keepCase)url.searchParams.delete('case');
+      if(keepCase && caseId)url.searchParams.set('case',caseId);
+      else if(!keepCase)url.searchParams.delete('case');
       url.searchParams.set('snapshot',s.snapshotId);url.hash='profile';
       history.pushState(history.state,'',url);
       setFocusStatement('');go('profile', 'profile', true);
@@ -265,12 +283,14 @@ function App() {
     await handling(async () => {
       const next = await api<Run>('/runs', { snapshotId: snap.snapshotId, target, idempotencyKey: crypto.randomUUID() });
       setRun(next); setLookupId(next.runId); setBookRetryRun(null); setBookInitial(null); setBookPhase(undefined);
-      const url=new URL(location.href);url.searchParams.set('run',next.runId);url.searchParams.delete('snapshot');
+      const url=new URL(location.href);url.searchParams.set('run',next.runId);url.searchParams.delete('snapshot');url.searchParams.delete('case');setCaseId(undefined);setCaseHistory(undefined);
       history.replaceState(history.state,'',url);
+      resource.current=resourceKey();
       setMessage('調査範囲を固定しました。Run ID をローカル Agent に渡せます。');
     });
   }
 
+  const needsRegistration=Boolean(caseId && snap && !run && !caseHistory?.snapshotIds.includes(snap.snapshotId));
   async function startBook() {
     if (!snap || busy || startingBook.current) return;
     startingBook.current=true;
@@ -282,6 +302,16 @@ function App() {
     }};
     const body=priorStart.current.body;
     await handling(async () => {
+      if(caseId && needsRegistration){
+        // Re-read before retrying in case the previous response was lost.
+        let record=await api<CaseView>(`/cases/${caseId}`);
+        if(!record.snapshotIds.includes(fixed.snapshotId)){
+          record=await api<CaseView>(`/cases/${caseId}/snapshots`,{snapshotId:fixed.snapshotId});
+        }
+        if(record.caseId!==caseId || !record.snapshotIds.includes(fixed.snapshotId))
+          throw Error('固定版の案件登録を確認できません。もう一度お試しください。');
+        setCaseHistory(record);
+      }
       const next=bookRetryRun?.input.snapshotId===fixed.snapshotId?bookRetryRun:await api<Run>('/runs',body);
       setRun(next); setLookupId(next.runId); setBookRetryRun(next); setBookInitial(null); setBookPhase(undefined);
       const plan = await getGeneration(next.runId, {start:true,sourceSetIds:bookGroups});
@@ -294,13 +324,20 @@ function App() {
     });
     startingBook.current=false;
   }
+  function showCaseOnly(){
+    setRun(null);setSnap(null);setCaseId(undefined);setBookPhase(undefined);
+    setBookInitial(null);setBookRetryRun(null);setPreviewRevision(undefined);
+    setSelection(null);setEvidence(null);setPeek(false);++proofRequest.current;
+    setLookupId('');setFocusStatement('');setTarget('');
+  }
   async function openCase(id:string,navigate=true) {
     if(!/^[a-f0-9]{64}$/.test(id))throw Error('復元案件 ID を確認してください。');
     const record=await api<CaseView>(`/cases/${id}`);
     if(record.caseId!==id || !Array.isArray(record.snapshotIds)||!Array.isArray(record.runIds))throw Error('対象の復元案件を確認できません。');
     setCaseHistory(record);
     if(navigate){
-      const url=new URL(location.href);url.searchParams.set('case',id);url.hash='overview';
+      showCaseOnly();
+      const url=new URL('/',location.href);url.searchParams.set('case',id);url.hash='overview';
       history.replaceState(history.state,'',url);go('overview','overview',true);
     }
   }
@@ -316,9 +353,13 @@ function App() {
   useEffect(() => {
     const params=new URLSearchParams(location.search);
     const id=params.get('run'), snapshot=params.get('snapshot'), existingCase=params.get('case');
-    if(existingCase && location.hash==='#overview')void handling(()=>openCase(existingCase,false));
-    else if(id)void handling(()=>openRun(id,false));
-    else if(snapshot && /^[a-f0-9]{64}$/.test(snapshot))void handling(async()=>showSnapshot(await api<Snapshot>(`/snapshots/${snapshot}`),false));
+    if(id)void handling(()=>openRun(id,false));
+    else if(snapshot && /^[a-f0-9]{64}$/.test(snapshot))void handling(async()=>{
+      const saved=await api<Snapshot>(`/snapshots/${snapshot}`);
+      if(existingCase)await openCase(existingCase,false);
+      showSnapshot(saved,false,Boolean(existingCase));
+      if(existingCase)setCaseId(existingCase);
+    });
     else if(existingCase)void handling(()=>openCase(existingCase,false));
   }, []);
   function closeProof() {setPeek(false);requestAnimationFrame(()=>previousFocus.current?.focus());}
@@ -328,18 +369,23 @@ function App() {
   }
   const sourceGroups = [...new Set(snap?.files.map(file=>file.sourceSetId) ?? [])].sort();
 
-  const step = workspace==='deliver' && run ? 3 : bookPhase==='assembled' ? 2 : run && !bookRetryRun ? 1 : 0;
+  const current=review?.runId===run?.runId ? review : undefined;
+  const draft=current?.draft || bookPhase==='assembled';
+  const step=current?.formal ? 3 : draft ? 2 : run && !bookRetryRun ? 1 : 0;
+  const query=caseQuery.trim().toLocaleLowerCase();
+  const matches=caseList.filter(c=>[c.title,c.caseId].some(t=>t.toLocaleLowerCase().includes(query)));
   const progress:{title:string;status:string;to:Workspace}[] = [
     {title:'資料準備',status:snap?'資料を固定済み':'資料を未選択',to:snap?'profile':'intake'},
-    {title:'AI 調査',status:bookPhase==='assembled'?'草案作成済み':run?'作業を確認':'未開始',to:run?'book':snap?'profile':'intake'},
-    {title:'人のレビュー',status:bookPhase==='assembled'?'草案を確認':'草案待ち',to:run?'review':snap?'profile':'intake'},
-    {title:'文書交付',status:'レビューから交付',to:run?'deliver':snap?'profile':'intake'},
+    {title:'AI 調査',status:draft?'草案作成済み':run?'作業を確認':'未開始',to:run?'book':snap?'profile':'intake'},
+    {title:'人のレビュー',status:current?.formal?'照合済み':draft?'草案を確認':'草案待ち',to:run?'review':snap?'profile':'intake'},
+    {title:'文書交付',status:current?.formal?'正式交付可能な状態':current?.limited?'限定交付のみ':'交付条件を確認',to:run?'deliver':snap?'profile':'intake'},
   ];
   const workspaceLink=(name:Workspace, icon:string, hash=name as string)=><a href={'#'+hash}
     aria-current={workspace===name?'page':undefined} onClick={e=>chapterNav(e,name,hash)}>
       <span aria-hidden="true">{icon}</span>{workspaceNames[name]}
   </a>;
   const startAction=snap && <>
+    {needsRegistration && caseId && <p>登録先の案件：{caseHistory?.title ?? caseList.find(c=>c.caseId===caseId)?.title ?? short(caseId)}</p>}
     {sourceGroups.length > 1 && (!run || bookRetryRun) && <details className="pb-groups">
       <summary>資料群を絞る（指定なしは全体）</summary>
       <fieldset disabled={busy || Boolean(bookRetryRun)}><legend>対象の資料群</legend>
@@ -348,7 +394,7 @@ function App() {
       </fieldset>
     </details>}
     {run && !bookRetryRun ? <a className="pb-review-link" href="#book" onClick={e=>chapterNav(e,'book')}>現在の作成状況を開く</a> :
-      <button type="button" disabled={busy} onClick={()=>void startBook()}>{bookRetryRun ? '同じ Run で一式作成を再試行' : '設計書一式の作成を始める'}</button>}
+      <button type="button" disabled={busy} onClick={()=>void startBook()}>{bookRetryRun ? '同じ Run で一式作成を再試行' : needsRegistration ? 'この案件に固定版を登録して一式作成を始める' : '設計書一式の作成を始める'}</button>}
   </>;
   return <div className="shell studio">
     <aside className="rail">
@@ -365,12 +411,15 @@ function App() {
     </aside>
     <main>
       <div className="studio-topline"><span>GENZU</span><span aria-hidden="true">/</span><h1 ref={navHeading} tabIndex={-1}>{workspaceNames[workspace]}</h1><span className="studio-local">● ローカル</span></div>
-      <header className="hero studio-hero" hidden={workspace!=='overview' && workspace!=='intake'}><div className="eyebrow">GENZU / ONE-TIME RECONSTRUCTION</div>
-        <h1>一度復元し、引き継ぐ。</h1>
-        <p>既存システムから、次の担当者が読める業務仕様書とシステム詳細設計書を作ります。</p>
+      <header className="hero studio-hero" hidden={workspace!=='overview' && workspace!=='intake'}><div className="eyebrow">GENZU　/　復元・引継ぎスタジオ</div>
+        <h2>既存システムから設計書を復元</h2>
+        <p>原文と照合しながら、業務仕様書とシステム詳細設計書を作成します。</p>
+        <div className="book-art" aria-hidden="true">
+          <span>02<small>詳細設計</small></span><span>01<small>業務仕様</small></span>
+        </div>
       </header>
       <ol className="studio-progress" aria-label="復元作業の段階">
-        {progress.map((item,i)=><li key={item.title} data-current={i===step}>
+        {progress.map((item,i)=><li key={item.title} data-current={i===step} data-done={i<step}>
           <a href={'#'+item.to} onClick={e=>chapterNav(e,item.to)} aria-current={i===step?'step':undefined}><span className="studio-step">{i<step?'✓':i+1}</span><span><strong>{item.title}</strong><small>{item.status}</small></span></a>
         </li>)}
       </ol>
@@ -380,8 +429,11 @@ function App() {
         <p>{run?.input.target ?? '既存システムの復元・引継ぎ'}</p>
         <p>{snap ? `固定版の資料 ${snap.files.length} 件` : '固定資料を取得すると、システムの鳥瞰と必要な成果物を確認できます。'}</p>
         <div className="actions"><a className="pb-review-link" href={'#'+progress[step].to} onClick={e=>chapterNav(e,progress[step].to)}>次に必要な作業を開く</a></div>
+        {caseError && <p role="alert">案件一覧を取得できません。<button type="button" className="secondary" onClick={()=>setCaseRefresh(v=>v+1)}>再読込</button></p>}
         {caseList.length>0 && <details className="studio-extra"><summary>保存済みの復元案件（{caseList.length} 件）</summary>
-          <ul className="rs-refs">{caseList.map(c=><li key={c.caseId}><button type="button" className="secondary" onClick={()=>void handling(()=>openCase(c.caseId))}>
+          <label>案件を検索<input type="search" placeholder="案件名・案件 ID" value={caseQuery} onChange={e=>setCaseQuery(e.target.value)}/></label>
+          {!matches.length && <p role="status">該当する案件がありません。</p>}
+          <ul className="rs-refs">{matches.map(c=><li key={c.caseId}><button type="button" className="secondary" disabled={busy} onClick={()=>void handling(()=>openCase(c.caseId))}>
             <strong>{c.title}</strong><code>{short(c.caseId)}</code>
           </button></li>)}</ul>
         </details>}
@@ -457,7 +509,7 @@ function App() {
           </details>
         </section>
         <section className="panel studio-next" id="run" aria-labelledby="next-title">
-          <div className="tag">02 / 次に進む</div><h2 id="next-title">{snap?'設計書一式の作成':'資料を取り込むと作成できます'}</h2>
+          <div className="tag">02 / 次に進む</div><h2 id="next-title">{snap?'設計書一式の作成':'作成する設計書'}</h2>
           {snap ? <><div className="studio-ready"><span aria-hidden="true">✓</span><p><strong>資料を固定済み</strong><small>{snap.files.length} 件を索引済み{snap.excluded?.length ? ' · 索引外 '+snap.excluded.length+' 件' : ''}</small></p></div>
             <p>固定した資料から両冊を作成します。ローカル Agent で送信する指示は一度だけです。</p>
             <div className="actions">
@@ -467,7 +519,14 @@ function App() {
             <details className="studio-extra"><summary>取込記録・固定版 ID</summary>
               <p>固定版 <code>{short(snap.snapshotId)}</code></p>{snap.excluded ? <Exclusions list={snap.excluded}/> : <p>取込記録なし：除外の有無は未確認</p>}
             </details>
-          </> : <p>新しく取り込むか、保存済みの固定版を開いて再開します。</p>}
+          </> : <>
+            <dl className="book-list">
+              <div><dt>業務仕様書</dt><dd>利用者、業務の流れ、判断条件と例外</dd></div>
+              <div><dt>システム詳細設計書</dt><dd>処理の入口、データ更新、障害時の動作</dd></div>
+            </dl>
+            <p>取込後に対象範囲と生成計画を確認できます。</p>
+            {caseList.length>0 && <a className="resume" href="#overview" onClick={e=>chapterNav(e,'overview')}>保存済みの案件から再開（{caseList.length} 件） →</a>}
+          </>}
           {roots.length>0 && <details className="studio-extra"><summary>保存済みの固定版を開く</summary>
           <label>保存済みスナップショット<select disabled={busy} value={snap?.snapshotId ?? ''} onChange={e => {
             const id = e.target.value;
@@ -495,7 +554,7 @@ function App() {
           <RunReview key={run.runId + "-review"} runId={run.runId} evidence={evidence} onEvidence={openEvidence}
             generationPhase={bookPhase} generationStarting={Boolean(busy && bookRetryRun)} deliveryOnly={workspace==='deliver'}
             studioRun={Boolean(run.caseId)} focusStatement={focusStatement} onFocusStatement={setReviewFocus}
-            onOpenGraph={()=>go('graph')} onOpenEvidenceWorkspace={()=>go('evidence')}/>
+            onProgress={setReview} onOpenGraph={()=>go('graph')} onOpenEvidenceWorkspace={()=>go('evidence')}/>
         </div>
       </>}
       <section className="panel rs-workspace" id="evidence" hidden={workspace!=='evidence'}>

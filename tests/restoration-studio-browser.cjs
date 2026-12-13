@@ -74,6 +74,7 @@ async function main(){
     await page.route(`**${API}/runs/${runId}/graph`,route=>route.fulfill({json:{runId,snapshotId:snapshot.snapshotId,revision:0,nodes:[],edges:[]}}));
     await page.route(`**${API}/runs/${runId}/coverage`,route=>route.fulfill({json:{
       runId,snapshotId:snapshot.snapshotId,revision:workflow.revision,formalAllowed:false,limitedAllowed:reviewed>0,reasons:['別用例は根拠不足'],
+      gaps:Array.from({length:13},(_,i)=>({gapId:'gap-'+i,reason:'未解決項目 '+(i+1),useCaseIds:[],statementIds:['other-2'],blocking:true})),
       rows:[{useCaseId:'UC-SHIP-01',title:'受注を引継ぐ',status:reviewed?'confirmed':'review_pending',evidenceCount:1,profileId:'use_case',statementId:'ship-1'},
         {useCaseId:'UC-OTHER-02',title:'別用例',status:'unresolved',evidenceCount:0,profileId:'use_case',statementId:'other-2'}],
     }}));
@@ -93,6 +94,10 @@ async function main(){
     });
     await page.goto(origin);
     assert.equal(await page.getByRole('heading',{name:'ソースを取り込む'}).count(),1);
+    for(const width of [390,820,1240]){
+      await page.setViewportSize({width,height:820});
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth), 'intake overflow at '+width);
+    }
     await page.getByRole('tab',{name:'フォルダー・ファイル',exact:true}).click();
     await page.getByLabel('ファイルを追加').setInputFiles({name:'build.gradle.kts',mimeType:'text/plain',buffer:Buffer.from('plugins { java }\n')});
     await page.getByRole('button',{name:'固定版として保存',exact:true}).click();
@@ -110,6 +115,14 @@ async function main(){
     await page.getByRole('button',{name:'設計書一式の作成を始める',exact:true}).click();
     await page.getByRole('link',{name:'一式の草案を開く',exact:true}).click();
     assert.equal(started,1);
+    await page.getByText('根拠不足と次の確認（13 件）',{exact:true}).click();
+    await page.getByRole('button',{name:'次の課題'}).click();
+    await page.getByText('未解決項目 13',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'前の課題'}).click();
+    await page.getByLabel('記述を検索').fill('POST /other');
+    await page.locator('.review-tools output').getByText('1 / 2 件').waitFor();
+    await page.getByRole('button',{name:'絞り込みを解除',exact:true}).click();
+    await page.locator('.review-tools output').getByText('2 / 2 件').waitFor();
     await page.getByRole('button',{name:'UC-SHIP-01 · 受注を引継ぐ',exact:true}).click();
     await page.getByRole('button',{name:'システム詳細設計書を表示',exact:true}).click();
     await page.getByText('POST /ship',{exact:true}).waitFor();
@@ -127,6 +140,7 @@ async function main(){
     assert.equal(reviewed,1);
     await clickNav(page,'引継ぎパッケージ');
     await page.getByText('限定交付可能',{exact:true}).waitFor();
+    assert.match(await page.locator('.studio-progress [aria-current=step]').innerText(),/人のレビュー/);
     assert.equal(await page.getByRole('button',{name:'正式交付 ZIP',exact:true}).isDisabled(),true);
     await page.getByRole('checkbox',{name:'UC-SHIP-01 · 受注を引継ぐ',exact:true}).check();
     const download=page.waitForEvent('download');
