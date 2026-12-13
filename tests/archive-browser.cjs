@@ -58,6 +58,20 @@ async function main() {
     await page.getByRole('button', { name: '検索', exact: true }).click();
     await page.getByText('出荷条件：保留', { exact: true }).waitFor();
     await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
+    // Bind the base to a real managed Run, then extend it through the UI.
+    const api=url+'/api/v1/projects/workspace';
+    const headers={'X-Genzu-Local':'1'};
+    const base=new URL(page.url()).searchParams.get('snapshot');
+    const created=await page.request.post(api+'/runs',{headers,data:{
+      snapshotId:base,target:'出荷',idempotencyKey:'archive-test',studio:{sourceSetIds:[]}
+    }});
+    assert(created.ok(),await created.text());
+    const managed=await created.json();
+    await page.goto(url+'/?run='+managed.runId+'#intake');
+    await page.getByText('資料を固定済み',{exact:true}).first().waitFor();
+    await page.getByRole('tab',{name:'ZIP',exact:true}).click();
+    await page.getByText('文字コード・版・資料群の設定（任意）',{exact:true}).click();
+    await encoding.check();
     const merge = page.getByLabel('選択中の固定版に資料群を加える（新しい固定版）');
     assert.equal(await merge.isChecked(), false, 'merging must be opt-in');
     await page.getByLabel('ZIP のソース群 ID').fill('archive-02');
@@ -67,6 +81,30 @@ async function main() {
     await page.getByRole('status').getByText('ZIP の資料を固定版に保存しました。',{exact:true}).waitFor();
     await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
     assert.equal(await merge.isChecked(), false);
+    const extended=new URL(page.url()).searchParams.get('snapshot');
+    assert.notEqual(base,extended);
+    assert.equal(new URL(page.url()).searchParams.get('case'),managed.caseId);
+    await page.goBack();
+    await page.goBack();
+    await page.getByRole('link',{name:'AI 調査',exact:true}).waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('run'),managed.runId);
+    await page.goForward();
+    const register=page.getByRole('button',{name:'この案件に固定版を登録して一式作成を始める'});
+    await register.waitFor();
+    await page.getByText(/同じ案件の固定版と比較/).click();
+    await page.getByLabel('比較元の Run').selectOption(managed.runId);
+    await page.locator('.change-list').getByText(/archive-02.*app\/start.ts/).waitFor();
+    const attach=api+'/cases/'+managed.caseId+'/snapshots';
+    await page.route(attach,r=>r.fulfill({status:503,json:{message:'登録を再試行'}}),{times:1});
+    await register.click();
+    await page.getByText('登録を再試行',{exact:true}).waitFor();
+    const newRun=page.waitForResponse(r=>r.url()===api+'/runs' && r.request().method()==='POST');
+    await register.click();
+    const linked=await (await newRun).json();
+    assert.equal(linked.caseId,managed.caseId);
+    assert.equal(linked.input.snapshotId,extended);
+    await page.waitForURL('**/?run='+linked.runId+'#book');
+    await page.getByRole('navigation').getByRole('link',{name:'資料・生成範囲',exact:true}).click();
 
     await page.getByRole('tab',{name:'フォルダー・ファイル',exact:true}).click();
     const folderScope=page.getByRole('region',{name:'ソースを取り込む'});

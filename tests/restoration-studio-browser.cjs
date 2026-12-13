@@ -74,6 +74,7 @@ async function main(){
     await page.route(`**${API}/runs/${runId}/graph`,route=>route.fulfill({json:{runId,snapshotId:snapshot.snapshotId,revision:0,nodes:[],edges:[]}}));
     await page.route(`**${API}/runs/${runId}/coverage`,route=>route.fulfill({json:{
       runId,snapshotId:snapshot.snapshotId,revision:workflow.revision,formalAllowed:false,limitedAllowed:reviewed>0,reasons:['別用例は根拠不足'],
+      gaps:Array.from({length:13},(_,i)=>({gapId:'gap-'+i,reason:'未解決項目 '+(i+1),useCaseIds:[],statementIds:['other-2'],blocking:true})),
       rows:[{useCaseId:'UC-SHIP-01',title:'受注を引継ぐ',status:reviewed?'confirmed':'review_pending',evidenceCount:1,profileId:'use_case',statementId:'ship-1'},
         {useCaseId:'UC-OTHER-02',title:'別用例',status:'unresolved',evidenceCount:0,profileId:'use_case',statementId:'other-2'}],
     }}));
@@ -93,6 +94,10 @@ async function main(){
     });
     await page.goto(origin);
     assert.equal(await page.getByRole('heading',{name:'ソースを取り込む'}).count(),1);
+    for(const width of [390,820,1240]){
+      await page.setViewportSize({width,height:820});
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth), 'intake overflow at '+width);
+    }
     await page.getByRole('tab',{name:'フォルダー・ファイル',exact:true}).click();
     await page.getByLabel('ファイルを追加').setInputFiles({name:'build.gradle.kts',mimeType:'text/plain',buffer:Buffer.from('plugins { java }\n')});
     await page.getByRole('button',{name:'固定版として保存',exact:true}).click();
@@ -110,6 +115,14 @@ async function main(){
     await page.getByRole('button',{name:'設計書一式の作成を始める',exact:true}).click();
     await page.getByRole('link',{name:'一式の草案を開く',exact:true}).click();
     assert.equal(started,1);
+    await page.getByText('根拠不足と次の確認（13 件）',{exact:true}).click();
+    await page.getByRole('button',{name:'次の課題'}).click();
+    await page.getByText('未解決項目 13',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'前の課題'}).click();
+    await page.getByLabel('記述を検索').fill('POST /other');
+    await page.locator('.review-tools output').getByText('1 / 2 件').waitFor();
+    await page.getByRole('button',{name:'絞り込みを解除',exact:true}).click();
+    await page.locator('.review-tools output').getByText('2 / 2 件').waitFor();
     await page.getByRole('button',{name:'UC-SHIP-01 · 受注を引継ぐ',exact:true}).click();
     await page.getByRole('button',{name:'システム詳細設計書を表示',exact:true}).click();
     await page.getByText('POST /ship',{exact:true}).waitFor();
@@ -121,12 +134,19 @@ async function main(){
     await page.getByRole('button',{name:'照合を開始',exact:true}).click();
     await page.getByLabel('処置',{exact:true}).selectOption('confirmed');
     await page.getByLabel('確認者名').fill('テスト担当');
+    await page.reload();
+    await page.getByRole('button',{name:'照合を開始',exact:true}).click();
+    await page.getByText(/入力を復元しました/).waitFor();
+    assert.equal(await page.getByLabel('確認者名').inputValue(),'テスト担当');
+    assert.equal(await page.getByLabel('処置',{exact:true}).inputValue(),'confirmed');
+    assert.equal(await page.getByRole('checkbox',{name:'原文と留保の内容を照合しました。',exact:true}).isChecked(),false);
     await page.getByRole('checkbox',{name:'原文と留保の内容を照合しました。',exact:true}).check();
     await page.getByRole('button',{name:'入力した判断を保存',exact:true}).click();
     await page.getByText('保存済みの確認者：テスト担当',{exact:true}).waitFor();
     assert.equal(reviewed,1);
     await clickNav(page,'引継ぎパッケージ');
     await page.getByText('限定交付可能',{exact:true}).waitFor();
+    assert.match(await page.locator('.studio-progress [aria-current=step]').innerText(),/人のレビュー/);
     assert.equal(await page.getByRole('button',{name:'正式交付 ZIP',exact:true}).isDisabled(),true);
     await page.getByRole('checkbox',{name:'UC-SHIP-01 · 受注を引継ぐ',exact:true}).check();
     const download=page.waitForEvent('download');
@@ -136,6 +156,47 @@ async function main(){
     await page.setViewportSize({width:390,height:850});
     const panel=await page.locator('#deliver').boundingBox();
     assert(panel.x>=0 && panel.x+panel.width<=390);
+    // An otherwise eligible Run still requires an independent human inventory.
+    let check=null;
+    await page.route(`**${API}/runs/${runId}/coverage`,async route=>{
+      if(route.request().method()==='POST'){
+        check=route.request().postDataJSON();
+        assert.equal(check.revision,workflow.revision);
+        assert.deepEqual(check.expected,['UC-SHIP-01']);
+        assert.deepEqual(check.exclusions,{'unused':'テスト専用'});
+      }
+      return route.fulfill({json:{runId,snapshotId:snapshot.snapshotId,revision:workflow.revision,
+        formalAllowed:!!check,limitedAllowed:true,discoveryComplete:!!check,reasons:[],rows:[],
+        discovery:{eligible:true,inventoryHash:pin,confirmed:['UC-SHIP-01'],incomplete:false,
+          duplicates:[],check,entries:[{id:'unused',label:'sample',kind:'screen',path:'test.jsp',line:1,linked:[]}]}}});
+    });
+    await page.goto(origin+'/?run='+runId+'#review');
+    await page.getByText(/業務一覧と実装入口の照合/).click();
+    await page.getByLabel('業務一覧の出典・版').fill('業務一覧 1');
+    await page.getByLabel('網羅性の確認者').fill('担当者');
+    const expected=page.getByLabel(/業務一覧の用例 ID/);
+    await expected.fill('UC-MISSING');
+    const attest=page.getByRole('button',{name:'この改訂の照合を確定'});
+    assert(await attest.isDisabled());
+    await expected.fill('UC-SHIP-01');
+    assert(await attest.isDisabled());
+    await page.getByLabel(/対象外の理由/).fill('テスト専用');
+    await attest.click();
+    await page.getByText(/業務一覧と実装入口の照合.*記録済み/).waitFor();
+    await clickNav(page,'引継ぎパッケージ');
+    await page.getByText('正式交付可能',{exact:true}).waitFor();
+    // Large draft, using the same UI contract fixture; no model required.
+    workflow.revision++;
+    workflow.draft.statements=Array.from({length:500},(_,i)=>({
+      ...workflow.draft.statements[0],id:'line-'+i,fields:{useCaseId:'UC-'+i,title:'個別用例 '+i}
+    }));
+    await page.setViewportSize({width:1280,height:820});
+    await page.goto(origin+'/?run='+runId+'#review');
+    await page.locator('.review-tools output').getByText('500 / 500 件',{exact:true}).waitFor({timeout:20000});
+    const start=Date.now();
+    await page.getByLabel('記述を検索').fill('UC-499');
+    await page.locator('.review-tools output').getByText('1 / 500 件',{exact:true}).waitFor();
+    console.log('500 row filter including automation, ms:',Date.now()-start);
     assert.deepEqual(pageErrors,[]);
     console.log('Passed: auto overview, catalog plan, exact evidence, one run, use-case workspace focus, incremental review and gated limited delivery.');
   }finally{

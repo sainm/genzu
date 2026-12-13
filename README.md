@@ -4,6 +4,10 @@
 
 > 一回の依頼で設計書一式を作るための固定 Run、Agent 作業の分割・再開・統合、日本語の業務仕様書・システム詳細設計書の草案と交付を扱います。ローカル Agent が MCP 経由で執筆し、Genzu 自体はモデルを呼び出しません。
 
+## 単一端末への配置と業務受入
+
+[運用・受入手順](docs/design/production-guide-ja.md) に、実行パッケージ、3 クライアントの設定、再開、業務一覧との照合、顧客 Excel への転記、復旧の手順を記載しています。正式交付を復元案件に限定する場合は `GENZU_REQUIRE_STUDIO=1` で起動します。クライアントからの参照を 1 Run に限定する場合は MCP に `GENZU_RUN_ID` を指定します。
+
 ## ローカル開発版を起動
 
 リポジトリのルートで実行します。Rust 1.90 以上、Node.js 22 以上、同梱 SQLite をビルドするための C コンパイラーが必要です。
@@ -18,8 +22,8 @@ cargo run --locked --manifest-path server/Cargo.toml
 
 1. リポジトリ URL、フォルダー、ファイル、または ZIP から取り込みます。Git／SVN の URL を使う場合は既定で最新を取得し、版を自動で固定します。Excel・Word/RTF・テキスト PDF は対応範囲で原文位置付きで取り込めます。索引外の資料と理由は固定版に残ります。
 2. 「設計書一式の作成を始める」を選ぶと、一つの Run に固定範囲、文書種別と作業単位の候補を保存します。
-3. Web の「Copilot でこの Run を開く」か「Codex でこの Run を開く」を選び、開いた依頼文を確認して送信します。Agent が同じ Run の作業を順に取り、根拠付き記述を提出し、同じ用例 ID で業務仕様書とシステム詳細設計書を対応づけます。単独の手入力草案は別モードです。
-4. 業務と技術の草案を人が照合します。未確認は理由を残します。正式交付は、二冊の日本語 Markdown・編集用 XLSX・根拠・残課題・照合情報を持つ一つの ZIP です。
+3. Web の Claude Code・Copilot・Codex のいずれかで依頼を開始し、開いた依頼文を確認して送信します。Agent が同じ Run の作業を順に取り、根拠付き記述を提出し、同じ用例 ID で業務仕様書とシステム詳細設計書を対応づけます。単独の手入力草案は別モードです。
+4. 業務と技術の草案を人が照合します。未確認は理由を残します。復元案件では正式交付前に業務一覧と検出入口を照合します。正式交付は、二冊の日本語 Markdown・編集用 XLSX・根拠・残課題・照合情報を持つ一つの ZIP です。
 
 **バージョン管理は任意、固定版は必須です。** Git（HTTPS）または SVN（HTTPS／svn://）を選び、リポジトリ URL を入力します。Git は既定ブランチの HEAD、SVN は指定ディレクトリーの HEAD を使い、取得時点の正確な版を固定します。「指定バージョン」で任意の版も指定できます。URL 取込はローカルの Git／Subversion CLI が必要で、対話認証・埋込み認証情報は扱いません。認証が必要な場合は先に取得したフォルダーや ZIP を読み込めます。詳細は [リポジトリ取込](docs/design/implementation-vcs-url-ja.md) を参照してください。
 
@@ -37,7 +41,7 @@ bash tests/shirube-release-runtime.sh
 
 ## ローカル Agent と同じ Run を参照・提出
 
-Web の「ローカル Agent で実行」から、初回だけ MCP の設定を登録します。一式作成を始めた後、Copilot または Codex のボタンが同じ Run の依頼文をデスクトップに渡します。Web の受付待ち・作業取得・草案返却は、実際の Run の状態に基づきます。検索範囲と除外資料は区別され、Agent の引用は Web と同じ Evidence ID になります。
+Web の「ローカル Agent で実行」から、初回だけ MCP の設定を登録します。一式作成を始めた後、Claude Code・Copilot・Codex の CLI 起動コマンドをコピーできます。対応する Copilot・Codex のデスクトップ環境では起動リンクも利用できます。Web の受付待ち・作業取得・草案返却は、実際の Run の状態に基づきます。検索範囲と除外資料は区別され、Agent の引用は Web と同じ Evidence ID になります。
 
 - [VS Code の設定・実装ノート](docs/design/implementation-stdio-mcp-v0.3-ja.md)
 - [Agent 用共通 Skill](skills/genzu-source-investigation/SKILL.md)

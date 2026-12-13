@@ -22,5 +22,6 @@ quick-xml = "0.38"
 cfb = "0.10"
 rusqlite = { version = "0.38", features = ["bundled"] }
 url = "2"
+regex = "1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

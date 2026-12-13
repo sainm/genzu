@@ -16,7 +16,7 @@ type ProjectProfile = {
   plan:{catalogVersion:string;entries:PlanEntry[]};
 };
 export type CoverageRow = {useCaseId:string|null;title:string;status:string;evidenceCount:number;profileId?:string;statementId:string;facets?:Record<string,string>};
-export type Coverage = {runId:string;snapshotId:string;revision:number;rows:CoverageRow[];formalAllowed:boolean;limitedAllowed:boolean;
+export type Coverage = {studioRequired?:boolean;discovery?:import("./Discovery").Inventory;discoveryComplete?:boolean;runId:string;snapshotId:string;revision:number;rows:CoverageRow[];formalAllowed:boolean;limitedAllowed:boolean;
   reasons:string[];gaps?:{gapId:string;reason:string;nextAction?:string;statementIds:string[];useCaseIds:string[];blocking:boolean}[]};
 type FetchState<T> = {value:T|null;status:'pending'|'ready'|'unavailable'|'legacy';message?:string};
 const ROOT='/api/v1/projects/workspace';
@@ -28,7 +28,7 @@ async function json<T>(url:string,signal:AbortSignal):Promise<T> {
   if(!res.ok) throw Object.assign(new Error(body?.message ?? `HTTP ${res.status}`),{status:res.status});
   return body as T;
 }
-export function useCoverage(runId:string,snapshotId:string|undefined,revision:number|undefined) {
+export function useCoverage(runId:string,snapshotId:string|undefined,revision:number|undefined,refresh=0) {
   const [result,setResult]=useState<FetchState<Coverage>>(pending);
   useEffect(()=>{
     const controller=new AbortController();
@@ -44,7 +44,7 @@ export function useCoverage(runId:string,snapshotId:string|undefined,revision:nu
       if(!controller.signal.aborted)setResult({value:null,status:e?.status===404?'legacy':'unavailable',message:e instanceof Error?e.message:undefined});
     });
     return ()=>controller.abort();
-  },[runId,snapshotId,revision]);
+  },[runId,snapshotId,revision,refresh]);
   // An older decision must never enable a download while the new revision is pending.
   return result.value && result.value.revision!==revision ? pending : result;
 }
@@ -95,7 +95,7 @@ export default function RestorationOverview({snapshotId,onEvidence,children,scop
   const moduleLabel=(id:string)=>p?.modules.find(m=>m.moduleId===id)?.label??id;
   const allGroups=p?[...new Set([...groupNames,...p.plan.entries.map(e=>e.book)])]:groupNames;
   return <section id="profile" className="panel rs-overview" aria-labelledby="rs-overview-title">
-    <header className="rs-heading"><div><div className="tag">02 / SYSTEM OVERVIEW</div>
+    <header className="rs-heading"><div><div className="tag">01 / SYSTEM OVERVIEW</div>
       <h2 id="rs-overview-title">システム鳥瞰と生成計画</h2>
       <p>固定した資料から構成と初期の生成計画を提案します。調査中に追加した章は AI 調査で確認できます。個別の文書を選ぶ必要はありません。</p></div>
       {p?.status && <RestorationStatus code={p.status}/>}
@@ -112,6 +112,15 @@ export default function RestorationOverview({snapshotId,onEvidence,children,scop
         <div><dt>分類未確定</dt><dd>{n(p.coverage.unclassifiedCount)}</dd></div>
         <div><dt>読取不能</dt><dd>{n(p.coverage.unavailableCount)}</dd></div>
       </dl>
+      {p.modules.length>0&&<section className="module-flow">
+        <h3>システム構成と参照方向</h3>
+        <p>モジュールを選択して下の根拠を確認します。矢印は資料上の参照候補です。</p>
+        {p.relations?.length?<div className="change-list">{p.relations.map((r,i)=><div className="module-pair" key={i}>
+          <button type="button" className="secondary" aria-pressed={moduleId===r.fromModuleId} onClick={()=>setModule(r.fromModuleId)}>{moduleLabel(r.fromModuleId)}</button>
+          <span>{label(r.kind)}<svg viewBox="0 0 100 10" aria-label="参照先" role="img"><path d="M0 5H98M90 1L98 5L90 9" stroke="currentColor" fill="none" strokeWidth="2"/></svg></span>
+          <button type="button" className="secondary" aria-pressed={moduleId===r.toModuleId} onClick={()=>setModule(r.toModuleId)}>{moduleLabel(r.toModuleId)}</button>
+        </div>)}</div>:<p>資料で確認できたモジュール間の参照はありません。</p>}
+      </section>}
       <div className="rs-columns">
         <div className="rs-inset">
           <h3>どのようなシステムか</h3>

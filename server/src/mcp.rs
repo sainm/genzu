@@ -17,11 +17,18 @@ use std::{env, io, path::PathBuf};
 
 #[derive(Clone)]
 struct LocalAgent {
+    only_run: Option<String>,
     repo: Repository,
     project: String,
     tool_router: ToolRouter<Self>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResumeKey {
+    run_id: String,
+    snapshot_id: String,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RunKey {
@@ -167,6 +174,9 @@ impl LocalAgent {
         run_id: String,
         op: impl FnOnce(Repository, String, genzu::Run) -> genzu::Result<Value> + Send + 'static,
     ) -> CallToolResult {
+        if self.only_run.as_ref().is_some_and(|id| id != &run_id) {
+            return outcome(Err(Error::Conflict));
+        }
         let repo = self.repo.clone();
         let project = self.project.clone();
         outcome(
@@ -183,6 +193,11 @@ impl LocalAgent {
         &self,
         op: impl FnOnce(Repository, String) -> genzu::Result<Value> + Send + 'static,
     ) -> CallToolResult {
+        if self.only_run.is_some() {
+            return outcome(Err(Error::Invalid(
+                "Run 固定モードでは案件全体の操作はできません",
+            )));
+        }
         let repo = self.repo.clone();
         let project = self.project.clone();
         outcome(
@@ -190,6 +205,40 @@ impl LocalAgent {
                 .await
                 .unwrap_or(Err(Error::Unavailable)),
         )
+    }
+
+    #[tool(
+        description = "Read-only handoff check. Verify both pinned IDs before work. Follow nextAction, never duplicate leased work, create another Run or approve a draft."
+    )]
+    async fn genzu_resume(
+        &self,
+        Parameters(args): Parameters<ResumeKey>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.run_query(args.run_id,move |repo,project,run|{
+      use genzu::{generation::{UnitStatus,Phase},workflow::State};
+      if args.snapshot_id!=run.input.snapshot_id{return Err(Error::Conflict)}
+      let w=repo.workflow(&project,&run.run_id)?;
+      let plan=match repo.generation(&project,&run.run_id){Ok(g)=>Some(g),Err(Error::Missing)=>None,Err(e)=>return Err(e)};
+      let units=plan.as_ref().map(|g|g.units.as_slice()).unwrap_or_default();
+      let count=|status|units.iter().filter(|u|u.status==status).count();
+      let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+      let next=match w.state {
+       State::Cancelled=>"stop_cancelled",
+       State::Reviewed|State::ReviewReady=>"return_to_web",
+       _ if w.lease_until.is_some_and(|t|t>now)||count(UnitStatus::Leased)>0=>"wait_for_lease",
+       _ if !w.repair_target_ids().is_empty()=>"repair_only",
+       _=>match plan.as_ref().map(|g|g.phase){
+        None=>"check_plan_in_web",
+        Some(Phase::Assembled)=>"return_to_web",
+        Some(Phase::ReadyToAssemble)=>"assemble",
+        _ if count(UnitStatus::Pending)>0=>"claim_next",
+        _=>"resolve_blocked_in_web",
+       }
+      };
+      Ok(json!({"runId":run.run_id,"snapshotId":run.input.snapshot_id,"revision":w.revision,"nextAction":next,
+      "planRevision":plan.as_ref().map(|g|g.plan_revision),"completed":count(UnitStatus::Completed),"total":units.len(),
+      "leased":count(UnitStatus::Leased),"blocked":count(UnitStatus::Blocked),"repairStatementIds":w.repair_target_ids()}))
+     }).await)
     }
 
     #[tool(
@@ -576,7 +625,20 @@ pub async fn serve() -> io::Result<()> {
                 "GENZU_DATA_DIR must be the workbench's existing absolute data directory",
             )
         })?;
+    let only_run = env::var_os("GENZU_RUN_ID").map(|v| v.into_string().unwrap_or_default());
+    if only_run.as_ref().is_some_and(|id| {
+        id.len() != 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid GENZU_RUN_ID",
+        ));
+    }
     let handler = LocalAgent {
+        only_run,
         repo: Repository::open(root).map_err(|_| io::Error::other("Cannot open workbench data"))?,
         project: "workspace".into(),
         tool_router: LocalAgent::tool_router(),

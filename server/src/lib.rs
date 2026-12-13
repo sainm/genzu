@@ -2,6 +2,7 @@ pub mod archive;
 pub mod business_graph;
 pub mod coverage;
 mod delivery;
+pub mod discovery;
 pub mod document_extract;
 pub mod generation;
 pub mod handoff;

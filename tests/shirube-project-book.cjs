@@ -157,7 +157,7 @@ async function main(){
     assert(claimed.generation.units.every(x=>['book_overview','technical_overview','use_case'].includes(x.profileId)||['completed','blocked'].includes(x.status)));
     make('設計変更を起案し、根拠のある修訂版だけを公開する。',{
      purpose:'設計書の修訂と品質判断を、同じ変更番号で追跡できるようにする。',
-     actors:'起案者は章と理由を登録する。確認担当はチェックを実施し、整改担当は指摘を修正する。別の担当が版を承認し、公開担当が交付する。',
+     actors:'起案者は章と理由を登録する。確認担当はチェックを実施し、修正担当は指摘を修正する。別の担当が版を承認し、公開担当が交付する。',
      workflow:'修訂を登録して版を確定する。必須チェックを実施し、不合格は担当者を割り当てて対応・再試験する。版別レビュー後、公開判定を実行する。',
      rules:'版が確定しており、必須チェックと同じ版の承認が揃い、未完了の指摘がないときだけ公開する。',
      exceptions:'必須チェックが不合格、未処理の指摘が残る、基準版が古い場合は公開を止める。外部配付の運用はこの資料から確定できない。',
@@ -174,16 +174,16 @@ async function main(){
     const serviceRange=await evidence(service,lineAt(service,'@Transactional'),lineAt(service,'changes.publish(')+1);
     const dbRange=await evidence(ddl,lineAt(ddl,'CREATE TABLE change_release'),lineAt(ddl,'CREATE TABLE change_release')+11);
     const sampleData={useCaseId:'UC-PUB-01',title:'承認済みの修訂版を公開する',
-     businessBasis:sourceOnly?'implementation':'documented',actors:'確認担当がチェックし、修正担当が指摘へ対応し、公開担当が公開する。',
-     workflow:'版を確定し、必須チェックと現行版の承認を揃え、指摘を解消してから公開する。',
-     rules:'任意チェックでも不合格に伴う未完了指摘があれば公開できない。',
-     exceptions:'修正だけでは不十分。再試験に合格して指摘を完了にしてから公開をやり直す。',
-     entry:'Thymeleaf 公開フォームから POST /changes/{id}/publication。Controller が rev と publisher を受け付ける。',
-     processing:'サービスが固定された修訂版の条件を再評価する。必須チェックと指摘の判定は別。任意チェック失敗で指摘が残る場合は OPEN_FINDING であり CHECK_FAILED ではない。',
-     data:'現行版のチェック・実行・指摘・承認を読み込む。条件を満たしたときだけ change_release に 1 行 INSERT する。',
-     transaction:'サービスは @Transactional。変更と設計書をロックしてから条件を再検査する。',
-     failure:'公開 POST のエラーは RELEASE_BLOCKED。最初の阻止理由のメッセージを返し、INSERT は実行しない。',
-     regression:'必須 PASS と現行版承認を固定し、任意チェックの指摘 OPEN と READY は公開不可、再試験 PASS 後の CLOSED では 1 行追加を確認。'
+     businessBasis:sourceOnly?'implementation':'documented',actors:'確認担当者は品質チェックを実施する。修正担当者は指摘事項に対応し、公開担当者は公開条件の充足を確認して公開を実行する。',
+     workflow:'対象版を確定し、必須チェックの合格と現行版の承認を確認する。すべての指摘事項を解消した後、公開記録を登録する。',
+     rules:'必須チェックに合格し、現行版が承認済みであっても、任意チェックの不合格に起因する指摘が未完了の場合は公開を許可しない。',
+     exceptions:'修正後に再試験を行い、合格を確認する。該当する指摘を完了状態に更新し、公開処理を再実行する。',
+     entry:'公開フォーム（Thymeleaf）から POST /changes/{id}/publication を呼び出す。コントローラーは対象版（rev）と公開担当者（publisher）を受け付ける。',
+     processing:'対象版の公開条件を再評価する。必須チェックの不合格（CHECK_FAILED）と未完了の指摘（OPEN_FINDING）を個別に判定する。必須チェックに合格しても、任意チェックに起因する指摘が未完了であれば OPEN_FINDING と判定する。',
+     data:'現行版のチェック項目、実行結果、指摘および承認情報を取得する。公開条件をすべて満たす場合に限り、change_release に 1 件登録する。',
+     transaction:'サービス層の @Transactional 適用範囲内で変更と設計書をロックし、公開条件を再検証する。',
+     failure:'公開条件を満たさない場合は RELEASE_BLOCKED とし、最初に検出した理由を返す。公開記録の INSERT は実行しない。',
+     regression:'必須チェック合格・現行版承認済みを前提とする。任意チェックに係る指摘が OPEN または READY の場合は公開記録が追加されず、再試験合格後に CLOSED となった場合は 1 件追加されることを確認する。'
     };
     make('公開の判定・対応を両冊で照合する。',sampleData,[...spec,ct,policyRange,serviceRange,dbRange,fs]);
     make('外部配付の設定を確認できない。',{useCaseId:'UC-EXT-01',title:'公開後の外部配付'},[],u.sectionId);

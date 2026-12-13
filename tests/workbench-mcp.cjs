@@ -90,7 +90,7 @@ async function main() {
     assert.ok(init.result.capabilities.tools);
     await rpc('notifications/initialized', {}, true);
     const list = (await rpc('tools/list')).result.tools;
-    assert.deepEqual(list.map(x => x.name).sort(), ['genzu_assemble_generation', 'genzu_claim_generation_unit', 'genzu_claim_run', 'genzu_complete_generation_unit', 'genzu_create_run', 'genzu_get_generation', 'genzu_get_generation_guide', 'genzu_get_run', 'genzu_indexed_search', 'genzu_list_snapshots', 'genzu_list_sources', 'genzu_query_graph', 'genzu_read_generation_unit', 'genzu_read_source', 'genzu_read_structure', 'genzu_retry_generation_unit', 'genzu_search_source', 'genzu_start_generation', 'genzu_submit_draft']);
+    assert.deepEqual(list.map(x => x.name).sort(), ['genzu_add_generation_chapter', 'genzu_assemble_generation', 'genzu_claim_generation_unit', 'genzu_claim_run', 'genzu_complete_generation_unit', 'genzu_create_run', 'genzu_get_generation', 'genzu_get_generation_guide', 'genzu_get_run', 'genzu_indexed_search', 'genzu_list_snapshots', 'genzu_list_sources', 'genzu_query_graph', 'genzu_read_generation_unit', 'genzu_read_source', 'genzu_read_structure', 'genzu_resume', 'genzu_retry_generation_unit', 'genzu_search_source', 'genzu_start_generation', 'genzu_submit_draft']);
     const ctx = page.request;
     const http = async (suffix, payload, expected = 200) => {
       const res = await ctx.fetch(url + api + '/runs/' + run.runId + suffix, {
@@ -106,6 +106,9 @@ async function main() {
       assert.equal(Boolean(response.result.isError), err);
       return response.result.structuredContent;
     }
+    await tool('genzu_resume',{snapshotId:'0'.repeat(64)},true);
+    const resume=await tool('genzu_resume',{snapshotId:snap.snapshotId});
+    assert.equal(resume.nextAction,'check_plan_in_web');
     const info = await tool('genzu_get_run', {});
     assert.deepEqual(info.run, run);
     assert.equal(info.runPath, runLink);

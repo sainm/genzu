@@ -19,8 +19,10 @@ pub struct Coverage {
     pub snapshot_id: String,
     pub revision: u64,
     pub managed: bool,
+    pub studio_required: bool,
     /// A complete job is not proof that discovery found every use case.
     pub discovery_complete: bool,
+    pub discovery: Option<crate::discovery::Discovery>,
     pub rows: Vec<CoverageRow>,
     pub gaps: Vec<CoverageGap>,
     pub formal_allowed: bool,
@@ -164,6 +166,7 @@ impl Repository {
                         .any(|r| r.use_case_id.is_some() && r.status == "confirmed");
             }
         }
+        self.check_discovery(project, &view, generation.as_ref(), &mut result)?;
         Ok(result)
     }
 }
@@ -407,7 +410,9 @@ pub(crate) fn report(
         snapshot_id: view.snapshot_id.clone(),
         revision: view.revision,
         managed,
+        studio_required: false,
         discovery_complete: false,
+        discovery: None,
         gaps: collect_gaps(view, &rows),
         rows,
         formal_allowed: formal,

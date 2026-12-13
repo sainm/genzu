@@ -37,10 +37,17 @@ type Props = {
 };
 
 const profileLabels: Record<string,string> = {
+  jpa:'JPA／Repository',mybatis:'MyBatis／Mapper',thymeleaf:'Thymeleaf',
   jsp:'JSP フォーム／遷移',struts:'Struts 設定',spring:'Java／Spring 注釈',
   python_web:'Python ルート形式',sql:'SQL テーブル定義',webxml:'Web 配置設定',js_http:'JS/TS HTTP 呼出し',
 };
 const kindLabels: Record<string,string> = {
+  jpa_entity:'JPA エンティティ',jpa_table:'テーブル指定',jpa_column:'列・結合列',jpa_repository:'Repository と対象型',
+  jpa_method:'Repository メソッド',jpa_query:'クエリメソッド',jpa_jpql:'JPQL の対象',jpa_native_table:'ネイティブ SQL の参照表',
+  mybatis_fragment:'共通 SQL 断片',mybatis_fragment_table:'共通 SQL の参照表',mybatis_include:'共通 SQL の参照',
+  mybatis_result_ref:'取得結果の変換先',mybatis_result_map:'結果マッピング定義',
+  mybatis_method:'Mapper メソッド',mybatis_statement:'Mapper XML の SQL 定義',mybatis_table:'XML 内の参照表',
+  mybatis_annotation:'SQL 注釈メソッド',mybatis_annotation_table:'注釈 SQL の参照表',
   jsp_form_action:'フォーム送信先',jsp_page_reference:'ページ参照',
   struts_action:'Action パス',struts_forward:'Forward パス',struts_config_file:'Struts 構成ファイル',
   java_declared_class:'Java 完全修飾クラス名',webxml_struts_config:'Struts 構成参照',
@@ -51,6 +58,10 @@ const kindLabels: Record<string,string> = {
   orm_table:'ORM テーブル名',frontend_fetch_get:'fetch GET',express_get:'GET ハンドラー',
 };
 const notes: Record<string,string> = {
+  dynamic_sql:'動的な条件・SQL 断片などがあるため、原文の確認が必要',
+  implicit_table:'テーブル名の指定を確認できないため、命名規則を要確認',
+  invalid_mapper_xml:'XML の構造を確認できません。タグの対応を確認してください',
+  mapper_identity:'namespace または SQL の id が未確定',
   missing_or_dynamic_literal:'属性がない、または値を静的に取得できない',
   non_literal_or_multiple_routes:'単一の文字列定数として確認できない',
   declaration_span_limit:'抽出可能な宣言の範囲を超過',
@@ -58,12 +69,43 @@ const notes: Record<string,string> = {
   non_literal_identifier:'単純な識別子として確認できない',
   no_explicit_route_arguments:'明示的なパス指定がない',
 };
-const linkLabels: Record<string,string> = {
+export const linkLabels: Record<string,string> = {
+  mapper_reference:'SQL → 参照指定',fragment_access:'共通 SQL → 参照表',include_fragment:'参照指定 → 共通 SQL',statement_result:'変換先 → 結果マッピング',
+  mapper_binding:'Mapper → XML 定義',mapper_access:'SQL → 参照表',entity_mapping:'エンティティ → テーブル指定',
+  table_definition:'テーブル名 → テーブル定義',repository_entity:'Repository → エンティティ',jpql_entity:'JPQL → エンティティ',
+  repository_method:'Repository → 操作',query_access:'操作 → クエリ対象',
   same_literal_path:'画面 → Action パス',declared_action_class:'Action 設定 → Java クラス',
   literal_config_reference:'配置設定 → Struts 構成',spring_prefix_composition:'Spring クラス／メソッドのパス合成',
   literal_http_route:'fetch GET → ハンドラー候補',explicit_orm_table:'ORM テーブル宣言 → DDL',
 };
 const PAGE = 30;
+
+// Show complete paths when any step matches the filter. Shared fragments can
+// create cycles or many paths, so keep the raw link list below as the full index.
+function dataPaths(links:{from:Anchor;to:Anchor}[], visible:Anchor[]) {
+  const outgoing=new Map<Anchor,Anchor[]>(), incoming=new Set<Anchor>();
+  const matching=new Set(visible);
+  for(const {from,to} of links) {
+    if(!['mybatis','jpa'].includes(from.profile))continue;
+    if(!outgoing.has(from))outgoing.set(from,[]);
+    outgoing.get(from)!.push(to);
+    incoming.add(to);
+  }
+  const paths:Anchor[][]=[];
+  let remaining=1500;
+  function walk(path:Anchor[]){
+    if(--remaining<0 || paths.length>=60)return;
+    const last=path[path.length-1];
+    const next=outgoing.get(last)?.filter(a=>!path.includes(a))??[];
+    if(!next.length || path.length>=12){
+      if(path.some(a=>matching.has(a)))paths.push(path);
+      return;
+    }
+    for(const a of next)walk([...path,a]);
+  }
+  for(const a of outgoing.keys())if(!incoming.has(a))walk([a]);
+  return paths;
+}
 
 export default function SourceStructure({runId,onEvidence}: Props) {
   const [data,setData] = useState<Structure|null>(null);
@@ -97,13 +139,14 @@ export default function SourceStructure({runId,onEvidence}: Props) {
 
   const rs = search.trim().toLocaleLowerCase();
   const rows = data?.anchors.filter(x => (!profile || x.profile === profile) &&
-    (!rs || `${x.sourceSetId}/${x.relativePath} ${x.value ?? ''}`.toLocaleLowerCase().includes(rs))) ?? [];
+    (!rs || `${x.sourceSetId}/${x.relativePath} ${x.value ?? ''} ${x.relatedValue ?? ''}`.toLocaleLowerCase().includes(rs))) ?? [];
   const anchorsById = new Map(data?.anchors.map(a=>[a.anchorId,a]));
   const linkRows = data?.links.flatMap(link => {
     const from=anchorsById.get(link.fromAnchorId),to=anchorsById.get(link.toAnchorId);
     return from && to ? [{from,to,link}] : [];
   }) ?? [];
 
+  const paths=dataPaths(linkRows,rows);
   return <section id="structure" className="panel source-structure">
     <div className="tag">SOURCE / STRUCTURE</div>
     <h2>ソース構造索引</h2>
@@ -123,7 +166,7 @@ export default function SourceStructure({runId,onEvidence}: Props) {
       {data.unavailableCount > 0 && <details><summary>走査できない資料</summary>
         <ul>{data.unavailable.map(x=><li key={x.sourceId}>{x.sourceSetId} / {x.relativePath}</li>)}</ul>
       </details>}
-      {data.truncated && <p className="source-structure-warning">表示上限あり：返却された宣言は {data.anchors.length} / {data.detectedAnchors} 件です。</p>}
+      {data.truncated && <p className="source-structure-warning">抽出上限に達しました（宣言 {data.anchors.length} / {data.detectedAnchors} 件）。関係が表示されない場合は、関連するソースとテーブル定義をまとめて小さな単位で取り込んでください。</p>}
       {data.linkCandidatesPartial && <p className="source-structure-warning">除外・読出不能・表示上限がある場合、構造候補の照合は部分的です。</p>}
       <div className="source-structure-filters">
         <label>抽出プロファイル
@@ -136,6 +179,18 @@ export default function SourceStructure({runId,onEvidence}: Props) {
           <input value={search} onChange={event=>{setSearch(event.target.value);setPage(0);}}/>
         </label>
       </div>
+      {paths.length>0&&<section className="db-trace" aria-label="データアクセスの候補">
+        <h3>処理とデータのつながり</h3>
+        <p>項目を選ぶと原文が開きます。実行時の条件や更新範囲は別途確認してください。</p>
+        <ol>{paths.map(path=><li key={path.map(a=>a.anchorId).join('/')}>
+          <strong>{path[0].profile==='mybatis'?'MyBatis':'JPA'}</strong>
+          {path.map((a,i)=><button type="button" key={a.anchorId} className="secondary" disabled={!onEvidence} onClick={()=>onEvidence?.(a.sourceId,a.startLine,a.endLine)}>
+            <small>{i>0?'→ ':''}{kindLabels[a.kind]??a.kind}</small>{a.value}
+            <small>{a.relativePath}:{a.startLine}</small>
+          </button>)}
+        </li>)}</ol>
+        <small>主な候補を最大 60 経路、各 12 項目まで表示します。個別の関係は下の「静的関係候補」を参照してください。</small>
+      </section>}
       {rows.length===0 && <p className="muted">該当する抽出結果はありません。宣言が存在しないことを示すものではありません。</p>}
       {rows.length>0 && <div className="source-structure-scroll">
         <table>

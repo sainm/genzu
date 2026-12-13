@@ -78,7 +78,17 @@ impl Repository {
         } else {
             None
         };
-        let scope_report = managed.then(|| coverage::report(&view, plan.as_ref(), true));
+        let scope_report = if !managed {
+            None
+        } else if kind == OutputKind::Handoff {
+            let current = self.coverage(project, run_id)?;
+            if current.revision != revision {
+                return Err(Error::Conflict);
+            }
+            Some(current)
+        } else {
+            Some(coverage::report(&view, plan.as_ref(), true))
+        };
         let delivery_scope = if let Some(report) = &scope_report {
             if kind == OutputKind::Handoff && selected.is_none() && !report.formal_allowed {
                 return Err(Error::Invalid(
@@ -140,7 +150,17 @@ impl Repository {
                     "draft"
                 },
                 use_case_ids: included,
-                discovery_complete: report.discovery_complete,
+                discovery_complete: selected.is_none() && report.discovery_complete,
+                discovery_entries: if selected.is_none() && report.discovery_complete {
+                    report.discovery.as_ref().map(|a| a.entries.clone())
+                } else {
+                    None
+                },
+                discovery_check: if selected.is_none() {
+                    report.discovery.as_ref().and_then(|a| a.check.clone())
+                } else {
+                    None
+                },
                 residuals,
                 reasons: report.reasons.clone(),
             })
@@ -436,7 +456,7 @@ impl Repository {
             revision,
             target: if let Some(ids) = &selected {
                 format!(
-                    "確認済みの指定用例のみ：{}",
+                    "対象ユースケース（確認済み）：{}",
                     ids.iter().cloned().collect::<Vec<_>>().join("、")
                 )
             } else {

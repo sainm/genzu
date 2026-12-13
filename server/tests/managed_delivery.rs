@@ -26,6 +26,9 @@ struct Fixture {
 }
 
 fn build_fixture(with_hold: bool, mark: bool) -> Fixture {
+    make_fixture(with_hold, mark, false)
+}
+fn make_fixture(with_hold: bool, mark: bool, studio: bool) -> Fixture {
     let dir = Scratch(std::env::temp_dir().join(format!("genzu-managed-{}", uuid::Uuid::new_v4())));
     let repo = Repository::open(dir.0.clone()).unwrap();
     let input = |p: &str, text: &str| InputFile {
@@ -47,16 +50,25 @@ fn build_fixture(with_hold: bool, mark: bool) -> Fixture {
             },
         )
         .unwrap();
-    let run = repo
-        .create_run(
+    let input = NewRun {
+        snapshot_id: snap.snapshot_id.clone(),
+        target: "設計書を公開する".into(),
+        idempotency_key: "managed-one".into(),
+    };
+    let run = if studio {
+        repo.create_studio_run(
             PROJ,
-            NewRun {
-                snapshot_id: snap.snapshot_id.clone(),
-                target: "設計書を公開する".into(),
-                idempotency_key: "managed-one".into(),
+            input,
+            genzu::restoration::StudioSelection {
+                case_id: None,
+                source_set_ids: vec![],
+                plan_revision: None,
             },
         )
-        .unwrap();
+    } else {
+        repo.create_run(PROJ, input)
+    }
+    .unwrap();
     let id = run.run_id;
     if mark {
         repo.mark_managed_delivery(PROJ, &id).unwrap();
@@ -382,4 +394,46 @@ fn deleted_immutable_evidence_disables_delivery_in_ui_and_api() {
             .limited_delivery(PROJ, &f.id, f.reviewed, vec!["UC-PUB-01".into()])
             .is_err()
     );
+}
+
+#[test]
+fn studio_requires_independent_inventory_before_formal_issue() {
+    let f = make_fixture(false, false, true);
+    let r = f.repo.coverage(PROJ, &f.id).unwrap();
+    assert!(!r.formal_allowed);
+    assert!(r.limited_allowed);
+    assert!(
+        f.repo
+            .delivery(PROJ, &f.id, f.reviewed, OutputKind::Handoff, None)
+            .is_err()
+    );
+    let audit = r.discovery.unwrap();
+    assert!(audit.eligible, "{:?}", r.reasons);
+    let mut check = genzu::discovery::Check {
+        inventory_hash: audit.inventory_hash,
+        revision: f.reviewed,
+        expected: vec!["UC-PUB-01".into(), "MISSING".into()],
+        reviewer: "確認担当".into(),
+        basis: "業務一覧 2026".into(),
+        exclusions: BTreeMap::new(),
+    };
+    assert!(f.repo.attest_discovery(PROJ, &f.id, check.clone()).is_err());
+    check.expected.pop();
+    let mut stale = check.clone();
+    stale.revision -= 1;
+    assert!(f.repo.attest_discovery(PROJ, &f.id, stale).is_err());
+    assert!(
+        f.repo
+            .attest_discovery(PROJ, &f.id, check.clone())
+            .unwrap()
+            .formal_allowed
+    );
+    let bytes = f
+        .repo
+        .delivery(PROJ, &f.id, f.reviewed, OutputKind::Handoff, None)
+        .unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    assert!(read(&mut zip, "delivery-manifest.json").contains("業務一覧 2026"));
+    check.basis = "差替".into();
+    assert!(f.repo.attest_discovery(PROJ, &f.id, check).is_err());
 }

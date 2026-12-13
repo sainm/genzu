@@ -11,7 +11,7 @@ const bin = path.join(root,'server','target','debug',process.platform==='win32'?
 
 async function main() {
   const tmp = await mkdtemp(path.join(tmpdir(),'genzu-studio-http-'));
-  const opts = {cwd:root,env:{...process.env,GENZU_PORT:'0',GENZU_DATA_DIR:path.join(tmp,'data')}};
+  const opts = {cwd:root,env:{...process.env,GENZU_PORT:'0',GENZU_REQUIRE_STUDIO:'1',GENZU_DATA_DIR:path.join(tmp,'data')}};
   let server, agent, browser;
   try {
     server=spawn(bin,[],{...opts,stdio:['ignore','pipe','inherit']});
@@ -34,6 +34,9 @@ async function main() {
       make('src/main/java/NightlyCycle.java','class NightlyCycle { void execute() { releases.archiveClosed(); } }\n'),
       {relativePath:'archive/OtherTask.java',text:'class OtherTask { void execute() {} }\n',sourceSetId:'outside'}
     ],excluded:[]});
+    const legacy=await http('/runs',{snapshotId:snap.snapshotId,target:'旧 Run',idempotencyKey:'legacy-studio-policy'});
+    assert.equal((await http('/runs/'+legacy.runId+'/coverage')).studioRequired,true);
+    await http('/runs/'+legacy.runId+'/export?kind=handoff&revision=0',undefined,422);
     const profile=await http('/snapshots/'+snap.snapshotId+'/project-profile');
     assert.equal(profile.snapshotId,snap.snapshotId);
     assert.equal(profile.coverage.indexedCount,6);
@@ -50,7 +53,7 @@ async function main() {
     assert.ok(gen.plannedProfiles.includes('database'));
     assert.ok(!gen.plannedProfiles.includes('api_spec'));
     assert.equal((await http(run+'/coverage')).formalAllowed,false);
-    agent=spawn(bin,['mcp'],{...opts,stdio:['pipe','pipe','inherit']});
+    agent=spawn(bin,['mcp'],{...opts,env:{...opts.env,GENZU_RUN_ID:started.runId},stdio:['pipe','pipe','inherit']});
     let reader=createInterface({input:agent.stdout})[Symbol.asyncIterator]();
     let id=0;
     async function rpc(method,params={},notify=false) {
@@ -68,6 +71,10 @@ async function main() {
     }
     await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'studio-http',version:'1'}});
     await rpc('notifications/initialized',{},true);
+    const resume=async()=>tool('genzu_resume',{snapshotId:snap.snapshotId});
+    assert.equal((await resume()).nextAction,'claim_next');
+    assert((await rpc('tools/call',{name:'genzu_get_run',arguments:{runId:'0'.repeat(64)}})).isError);
+    assert((await rpc('tools/call',{name:'genzu_list_snapshots',arguments:{}})).isError);
     assert.deepEqual((await tool('genzu_get_generation_guide')).restorationPlan,plan);
     const controller=snap.files.find(f=>f.relativePath.endsWith('ReleaseController.java'));
     const args={sourceId:controller.sourceId,startLine:4,endLine:4};
@@ -100,6 +107,7 @@ async function main() {
     const implementation={...row('map','implementation_map',undefined),sectionId:'構成'};
     for (let i=0; i<gen.units.length+3; ++i) {
       const claim=await tool('genzu_claim_generation_unit');
+      if(claim.unit)assert.equal((await resume()).nextAction,'wait_for_lease');
       const u=claim.unit;
       const core={unitId:u.unitId,leaseId:claim.leaseId};
       assert(u);
@@ -144,7 +152,7 @@ async function main() {
         const agentExit=once(agent,'exit');
         agent.kill();
         await agentExit;
-        agent=spawn(bin,['mcp'],{...opts,stdio:['pipe','pipe','inherit']});
+        agent=spawn(bin,['mcp'],{...opts,env:{...opts.env,GENZU_RUN_ID:started.runId},stdio:['pipe','pipe','inherit']});
         reader=createInterface({input:agent.stdout})[Symbol.asyncIterator]();
         await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'studio-http-resume',version:'1'}});
         await rpc('notifications/initialized',{},true);
@@ -161,7 +169,21 @@ async function main() {
       if (statements) await tool('genzu_complete_generation_unit',{result:{...core,statements}});
       else await tool('genzu_complete_generation_unit',{result:{...core,blockedReason:'テスト上の未確認を残します。'}});
     }
+    assert.equal((await resume()).nextAction,'assemble');
     const {workflow}=await tool('genzu_assemble_generation');
+    assert.equal((await resume()).nextAction,'return_to_web');
+    const statusUrl=base+run+'/workflow';
+    const headers={'X-Genzu-Local':'1'};
+    const first=await fetch(statusUrl,{headers});
+    assert(first.headers.get('etag'));
+    await first.arrayBuffer();
+    const unchanged=await fetch(statusUrl,{headers:{...headers,'If-None-Match':first.headers.get('etag')}});
+    assert.equal(unchanged.status,304);
+    assert.equal((await unchanged.text()).length,0);
+    const inventory=(await http(run+'/coverage')).discovery;
+    assert(inventory.entries.some(x=>x.kind==='screen'));
+    assert(inventory.entries.some(x=>x.kind==='spring_post'));
+    assert(!inventory.entries.some(x=>x.path.startsWith('outside/')));
     assert(workflow.draft.statements.some(s=>s.profileId==='batch'&&s.fields.jobId==='NIGHT-CYCLE'));
     assert.equal((await tool('genzu_get_generation')).planRevision,2);
     const draftZip=path.join(tmp,'draft.zip');
@@ -202,6 +224,7 @@ async function main() {
       {statementId:remains.id,decision:'deferred',reason:'再試験の定義未取得',nextOwner:'担当者',nextAction:'再試験条件を調査'}
     ]});
     const opened=await http(run+'/reopen',{expectedRevision:recorded.revision,idempotencyKey:'reopen-active'});
+    assert.equal((await resume()).nextAction,'repair_only');
     const repairGuide=(await tool('genzu_get_generation_guide')).revisionRepair;
     assert.deepEqual(repairGuide.statementIds,[remains.id]);
     const attempt=await tool('genzu_claim_run',{change:{expectedRevision:opened.revision,idempotencyKey:'repair-claim'}});

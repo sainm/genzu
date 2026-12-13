@@ -511,6 +511,24 @@ fn classify(file: &FileMeta, source: &str) -> Vec<&'static str> {
         {
             out.push("api_spec");
         }
+        if (ext == "xml" && source.contains("<mapper") && source.contains("namespace"))
+            || (ext == "java"
+                && !source.contains("import org.mapstruct.Mapper;")
+                && !source.contains("@org.mapstruct.Mapper")
+                && [
+                    "@Entity",
+                    "JpaRepository<",
+                    "CrudRepository<",
+                    "org.springframework.data.jpa.",
+                    "org.apache.ibatis.annotations.",
+                    "@Mapper",
+                    "@Table(",
+                ]
+                .iter()
+                .any(|marker| source.contains(marker)))
+        {
+            out.push("database");
+        }
         if ext == "sql" && upper.contains("CREATE TABLE") {
             out.push("database");
             if upper.contains("REFERENCES") || upper.contains("FOREIGN KEY") {
@@ -1109,7 +1127,7 @@ impl Repository {
         self.check_generation_active(project, &book)?;
         if unit.view.status != UnitStatus::Leased
             || unit.secret.as_deref() != Some(&input.lease_id)
-            || !unit.view.lease_until.is_some_and(|lease| lease > time)
+            || unit.view.lease_until.is_none_or(|lease| lease <= time)
         {
             return Err(Error::Conflict);
         }

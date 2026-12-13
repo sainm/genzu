@@ -144,7 +144,7 @@ fn case_and_run_keep_scope_catalog_and_snapshots_immutable() {
         .add_case_snapshot(p, &case.case_id, &extra.snapshot_id)
         .unwrap();
     assert!(view.snapshot_ids.contains(&extra.snapshot_id));
-    assert_eq!(view.run_ids, [run.run_id.clone()]);
+    assert_eq!(view.run_ids.as_slice(), std::slice::from_ref(&run.run_id));
     assert_eq!(
         repo.run(p, &run.run_id).unwrap().input.snapshot_id,
         snap.snapshot_id

@@ -3,6 +3,7 @@ use super::{Error, FileMeta, MAX_LINES, Repository, Result, digest};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+mod persistence;
 mod spring_trace;
 
 const MAX_ANCHORS: usize = 600;
@@ -90,7 +91,7 @@ impl Repository {
         let mut inventory = Structure {
             run_id: run.run_id,
             snapshot_id: s.snapshot_id,
-            inventory_version: "literal-declarations-v3",
+            inventory_version: "literal-declarations-v4",
             indexed_count: s.files.len(),
             excluded_count: s.excluded.as_ref().map(Vec::len),
             scanned_count: 0,
@@ -111,7 +112,12 @@ impl Repository {
             .any(|f| profile(&f.relative_path) == Some("thymeleaf"))
             .then(spring_trace::Trace::default);
         for file in s.files {
-            let Some(profile) = profile(&file.relative_path) else {
+            let Some(profile) = profile(&file.relative_path).or_else(|| {
+                file.relative_path
+                    .to_ascii_lowercase()
+                    .ends_with(".xml")
+                    .then_some("mybatis")
+            }) else {
                 inventory.unsupported_count += 1;
                 continue;
             };
@@ -130,6 +136,10 @@ impl Repository {
                 }
                 Err(error) => return Err(error),
             };
+            if profile == "mybatis" && !persistence::xml(&mut inventory, &file, &contents) {
+                inventory.unsupported_count += 1;
+                continue;
+            }
             inventory.scanned_count += 1;
             *inventory.profiles.entry(profile).or_default() += 1;
             scan(profile, &contents, |m| inventory.push(profile, &file, m));
@@ -137,7 +147,15 @@ impl Repository {
                 trace.add(profile, &file, &contents);
             }
             if profile == "spring" {
+                let count = inventory.anchors.len();
+                persistence::java(&mut inventory, &file, &contents);
+                let jpa = inventory.anchors[count..]
+                    .iter()
+                    .any(|a| a.kind == "jpa_entity");
                 java_context(&file.relative_path, &contents, &mut |m| {
+                    if jpa && m.kind == "orm_table" {
+                        return;
+                    }
                     inventory.push(profile, &file, m)
                 });
             }
@@ -146,6 +164,7 @@ impl Repository {
         if let Some(trace) = trace {
             trace.finish(&mut inventory);
         }
+        persistence::connect(&mut inventory);
         Ok(inventory)
     }
 }
@@ -764,8 +783,8 @@ fn webxml(src: &str, emit: &mut impl FnMut(Match)) {
         };
         from = start + 9 + end + 10;
         let section = &rest[..end];
-        if !xml_plain(section, "servlet-class")
-            .is_some_and(|v| v == "org.apache.struts.action.ActionServlet")
+        if xml_plain(section, "servlet-class")
+            .is_none_or(|v| v != "org.apache.struts.action.ActionServlet")
         {
             continue;
         }
@@ -1212,6 +1231,62 @@ impl Lexer {
             }
         }
         String::from_utf8(out).unwrap_or_default()
+    }
+}
+
+// Independent of the graph display limit. A candidate is not proof of execution.
+pub(crate) fn entry_lines(
+    path: &str,
+    source: &str,
+    mut emit: impl FnMut(usize, usize, &str, &str),
+) {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or("");
+    if [".jsp", ".jspx", ".html", ".vue"]
+        .iter()
+        .any(|e| name.ends_with(e))
+    {
+        emit(1, source.lines().count().max(1), "screen", name);
+    }
+    if [
+        "job.java",
+        "batch.java",
+        "tasklet.java",
+        ".sh",
+        ".bat",
+        ".ps1",
+        ".ksh",
+        ".job",
+        "job.xml",
+    ]
+    .iter()
+    .any(|e| name.ends_with(e))
+    {
+        emit(1, source.lines().count().max(1), "batch", name);
+    }
+    if let Some(p) = profile(path) {
+        scan(p, source, |m| {
+            if matches!(
+                m.kind,
+                "jsp_form_action"
+                    | "struts_action"
+                    | "spring_request"
+                    | "spring_get"
+                    | "spring_post"
+                    | "spring_put"
+                    | "spring_patch"
+                    | "spring_delete"
+                    | "express_get"
+                    | "python_route_candidate"
+            ) {
+                emit(
+                    m.first,
+                    m.last,
+                    m.kind,
+                    m.value.as_deref().unwrap_or("動的・未解決"),
+                );
+            }
+        });
     }
 }
 

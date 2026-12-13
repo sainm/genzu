@@ -23,6 +23,7 @@ if(!git&&!svn)throw Error('Set GENZU_TEST_GIT_URL and/or GENZU_TEST_SVN_URL to a
    const page=await b.newPage({viewport:{width:1440,height:1000}});
    const errors=[]; page.on('pageerror',e=>errors.push(e.message));
    await page.goto(server);
+   await page.getByRole('tab',{name:'リポジトリ URL',exact:true}).click();
    const form=page.getByRole('form',{name:'リポジトリ URL から取り込む'});
    const urlField=form.getByLabel('リポジトリ URL',{exact:true});
    const submit=form.getByRole('button',{name:'URL から取り込む'});
