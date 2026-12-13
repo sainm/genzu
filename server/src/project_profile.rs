@@ -1690,3 +1690,34 @@ impl Repository {
         Ok(profile)
     }
 }
+
+/// Resolve every file, including modules outside the bounded UI preview.
+pub(crate) fn module_paths(files: &[FileMeta]) -> BTreeMap<String, String> {
+    let roots = files
+        .iter()
+        .filter(|f| {
+            let path = f.relative_path.to_ascii_lowercase();
+            classification(&path) != "test" && is_build_manifest(basename(&path))
+        })
+        .map(|f| {
+            (
+                f.source_set_id.clone(),
+                dirname(&f.relative_path).to_owned(),
+            )
+        })
+        .collect();
+    files
+        .iter()
+        .map(|f| {
+            let (group, path) = ancestor(&roots, &f.source_set_id, &f.relative_path);
+            (
+                f.source_id.clone(),
+                if path.is_empty() {
+                    group
+                } else {
+                    format!("{group}/{path}")
+                },
+            )
+        })
+        .collect()
+}

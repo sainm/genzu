@@ -1,0 +1,11 @@
+{
+  "name": "Shirube 公開判定・指摘対応 v1",
+  "checks": [
+    {"id":"entry","label":"対象版の公開要求を特定できる","fields":["entry"],"allOf":[["POST"],["/changes/{id}/publication"]],"proofs":[{"path":"ChangeReleaseController.java","contains":"/changes/{id}/publication"}]},
+    {"id":"policy","label":"任意チェックに起因する未完了の指摘も公開を妨げる","fields":["rules","processing"],"allOf":[["任意"],["指摘"],["未完了","未解消"],["公開を許可しない","公開不可","公開できない","公開を拒否"]],"forbidden":["任意チェックの指摘は公開判定の対象外"],"proofs":[{"path":"ReleasePolicy.java","contains":"FindingStatus.CLOSED"},{"path":"ReleasePolicy.java","contains":"OPEN_FINDING"}]},
+    {"id":"lock","label":"対象の変更と設計書をロックし判定し直す","fields":["transaction"],"allOf":[["ロック","排他"],["設計書"],["再検証","再評価","再判定"]],"proofs":[{"path":"ChangeReleaseService.java","contains":"changes.lockDocument("},{"path":"ChangeReleaseService.java","contains":"@Transactional"}]},
+    {"id":"reject","label":"拒否時のエラーと未登録を明記する","fields":["failure"],"allOf":[["RELEASE_BLOCKED"],["実行しない","登録しない","追加しない","更新しない"]],"proofs":[{"path":"ChangeReleaseService.java","contains":"RELEASE_BLOCKED"}]},
+    {"id":"write","label":"成功時の登録先と件数が明確である","fields":["data","writeSet"],"allOf":[["change_release"],["1 件","1件","１件"]],"proofs":[{"path":"ChangeReleaseService.java","contains":"changes.publish("},{"path":"ddl.sql","contains":"CREATE TABLE change_release"}]},
+    {"id":"retry","label":"指摘の再試験前後で期待結果が異なる","fields":["normalCondition","normalExpected","errorCondition","errorExpected"],"allOf":[["OPEN"],["READY"],["CLOSED"],["OPEN_FINDING"],["増加しない","追加されない","登録しない"],["1 件","1件"]],"proofs":[{"path":"ReleasePolicy.java","contains":"FindingStatus.CLOSED"}]}
+  ]
+}

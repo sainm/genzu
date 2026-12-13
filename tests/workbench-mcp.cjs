@@ -90,7 +90,7 @@ async function main() {
     assert.ok(init.result.capabilities.tools);
     await rpc('notifications/initialized', {}, true);
     const list = (await rpc('tools/list')).result.tools;
-    assert.deepEqual(list.map(x => x.name).sort(), ['genzu_add_generation_chapter', 'genzu_assemble_generation', 'genzu_claim_generation_unit', 'genzu_claim_run', 'genzu_complete_generation_unit', 'genzu_create_run', 'genzu_get_generation', 'genzu_get_generation_guide', 'genzu_get_run', 'genzu_indexed_search', 'genzu_list_snapshots', 'genzu_list_sources', 'genzu_query_graph', 'genzu_read_generation_unit', 'genzu_read_source', 'genzu_read_structure', 'genzu_resume', 'genzu_retry_generation_unit', 'genzu_search_source', 'genzu_start_generation', 'genzu_submit_draft']);
+    assert.deepEqual(list.map(x => x.name).sort(), ['genzu_add_generation_chapter', 'genzu_assemble_generation', 'genzu_claim_generation_unit', 'genzu_claim_run', 'genzu_complete_generation_unit', 'genzu_create_run', 'genzu_get_generation', 'genzu_get_generation_guide', 'genzu_get_run', 'genzu_indexed_search', 'genzu_investigate', 'genzu_list_snapshots', 'genzu_list_sources', 'genzu_query_graph', 'genzu_read_generation_unit', 'genzu_read_source', 'genzu_read_structure', 'genzu_resume', 'genzu_retry_generation_unit', 'genzu_search_source', 'genzu_start_generation', 'genzu_submit_draft']);
     const ctx = page.request;
     const http = async (suffix, payload, expected = 200) => {
       const res = await ctx.fetch(url + api + '/runs/' + run.runId + suffix, {
@@ -192,7 +192,7 @@ async function main() {
     assert.equal((await (await http('/workflow')).json()).state, 'cancelled');
     const bulk = await page.request.post(url + api + '/snapshots', {
       headers:{'X-Genzu-Local':'1'},
-      data:{files:Array.from({length:530},(_,i)=>({sourceSetId:'app',relativePath:'Order'+i+'.java',text:'class Order'+i+' {}'})),excluded:[]}
+      data:{files:Array.from({length:530},(_,i)=>({sourceSetId:'app',relativePath:'module-'+i%2+'/'+(i<2?'pom.xml':'Order'+i+'.java'),text:i<2?'<project/>':'class Order'+i+' {}'})),excluded:[]}
     });
     assert.ok(bulk.ok());
     const snapshotId=(await bulk.json()).snapshotId;
@@ -206,6 +206,7 @@ async function main() {
       for(const unit of plan.units){
         assert(!ids.has(unit.unitId));
         ids.add(unit.unitId);
+        assert(new Set(unit.sourcePaths.map(s=>s.split('/')[1])).size<=1);
         unit.sourceIds.forEach(id=>files.add(id));
       }
       if(plan.nextOffset===null)break;

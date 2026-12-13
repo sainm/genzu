@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 mod persistence;
-mod spring_trace;
+pub(crate) mod spring_trace;
 
 // The transport budget is independent of the scan and the ambiguity check.
 const PAGE_ANCHORS: usize = 600;
@@ -63,14 +63,14 @@ pub struct Structure {
     excluded_count: Option<usize>,
     scanned_count: usize,
     unsupported_count: usize,
-    unavailable_count: usize,
+    pub(crate) unavailable_count: usize,
     unavailable: Vec<Unavailable>,
     profiles: BTreeMap<&'static str, usize>,
     detected_anchors: usize,
     pub anchors: Vec<Anchor>,
     pub links: Vec<Link>,
     gaps: Vec<Gap>,
-    truncated: bool,
+    pub(crate) truncated: bool,
     link_candidates_partial: bool,
 }
 

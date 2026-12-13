@@ -555,6 +555,30 @@ async fn query_graph(
 ) -> Api<GraphResult> {
     work(move || a.repo.query_graph(&p, &id, x)).await
 }
+async fn evaluations(State(a): State<App>, Path((p, id)): Path<(String, String)>) -> Api<Value> {
+    work(move || a.repo.evaluations(&p, &id)).await
+}
+async fn evaluate(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(input): Json<genzu::evaluation::Request>,
+) -> Api<Value> {
+    work(move || a.repo.evaluate(&p, &id, input)).await
+}
+async fn increment(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(input): Json<genzu::generation::Increment>,
+) -> Api<GenerationView> {
+    work(move || a.repo.apply_increment(&p, &id, input)).await
+}
+async fn investigation(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Query(q): Query<genzu::investigation::Query>,
+) -> Api<Value> {
+    work(move || a.repo.investigation(&p, &id, q)).await
+}
 async fn structure(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
@@ -684,6 +708,20 @@ async fn main() -> io::Result<()> {
             get(|| async { Json(genzu::handoff::template_schema()) }),
         )
         .route("/api/v1/projects/{project}/runs", post(create_run))
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/evaluations",
+            get(evaluations)
+                .post(evaluate)
+                .layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/generation/increment",
+            post(increment),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/investigation",
+            get(investigation),
+        )
         .route("/api/v1/projects/{project}/runs/{id}", get(run))
         .route(
             "/api/v1/projects/{project}/runs/{id}/book-plan",
