@@ -1,20 +1,34 @@
 import { useEffect, useState } from 'react';
+import { ReadingResults, emptyReading, type Scenario } from './BlindReading';
 type Rubric = { name: string; checks: unknown[] };
 type Check = {
   id: string;
   label: string;
   passed: boolean;
-  fields: string[];
-  missingFields: string[];
-  missingTerms: string[][];
-  forbidden: string[];
+  fields?: string[];
+  evaluatedFields?: Record<string, string>;
+  useCaseId?: string;
+  observed?: boolean;
+  missingBusiness?: string[][];
+  missingTechnical?: string[][];
+  missingFields?: string[];
+  missingTerms?: string[][];
+  forbidden?: string[];
   missingProofs: { path: string; contains: string }[];
   proofs: { matchLine: number; sourceId: string; path: string; startLine: number; endLine: number }[];
 };
 type Decision = { accepted: boolean; reason: string };
 type RecordRow = {
+  suiteId?: string;
+  scenarios?: Scenario[];
+  scenariosPassed?: number;
+  scenariosTotal?: number;
+  unlocated?: number;
+  onePrompt?: boolean;
+  priorAbort?: boolean;
   evaluationId: string;
   recordId: string;
+  gradedRecordId?: string;
   revision: number;
   initialRevision: number;
   useCaseId: string;
@@ -38,7 +52,8 @@ type Props = {
 const status: Record<string, string> = {
   fixture_only: '動作確認専用',
   pending_review: '人による確認待ち',
-  accepted: '当該用例の基準に適合',
+  accepted: '指定した基準に適合',
+  aborted: '中断・未統合',
   rejected: '基準未達',
 };
 function download(value: unknown, name: string) {
@@ -54,11 +69,17 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
     [example, setExample] = useState<Rubric>(),
     [history, setHistory] = useState<RecordRow[]>([]);
   const [useCaseId, setId] = useState(''),
-    [client, setClient] = useState('Claude Code'),
+    [client, setClient] = useState('GitHub Copilot'),
     [model, setModel] = useState('');
   const [rubric, setRubric] = useState<Rubric>(),
     [trace, setTrace] = useState(''),
     [live, setLive] = useState(false);
+  const [suiteId, setSuiteId] = useState<string>(),
+    [blind, setBlind] = useState(false),
+    [reading, setReading] = useState(emptyReading),
+    [execution, setExecution] = useState({
+      clientVersion: '', launch: 'Web リンク', promptCount: 1, resumeCount: 0, elapsedSeconds: 0, note: '',
+    });
   const [report, setReport] = useState<RecordRow>(),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false);
@@ -75,6 +96,7 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
         const data = await r.json();
         if (!c.signal.aborted) {
           setExample(data.example);
+          setSuiteId(data.blindSuite);
           setHistory(data.history);
         }
       })
@@ -88,6 +110,7 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
     setReport(undefined);
     setVerified(false);
     setDecisions({});
+    setReading(emptyReading);
   }
   async function fileInput(file: File | undefined, isTrace: boolean) {
     reset();
@@ -118,25 +141,30 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
     setBusy(true);
     setError('');
     try {
-      const payload = {
+      const payload = review ? {
+        recordId: report?.recordId, revision,
+        review: { evaluationId: report?.evaluationId, reviewer, traceVerified: verified, decisions },
+        reading: report?.suiteId ? reading : undefined,
+      } : {
         revision,
-        useCaseId,
         client: live ? client : 'fixture',
         model: live ? model : 'scripted',
         mode: live ? 'live' : 'fixture',
         traceSha256: live ? trace : undefined,
-        rubric,
-        review: review
-          ? { evaluationId: report?.evaluationId, reviewer, traceVerified: verified, decisions }
-          : undefined,
+        ...(blind ? { suiteId, execution: live ? execution : undefined } : { useCaseId, rubric }),
       };
+      const body = JSON.stringify(payload);
+      if (new TextEncoder().encode(body).length > 256 * 1024)
+        throw Error('送信する内容が 256 KiB を超えました。入力を短くして再送してください。');
       const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'X-Genzu-Local': '1', 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        method: 'POST', headers: { 'X-Genzu-Local': '1', 'Content-Type': 'application/json' }, body,
       });
+      if (!response.ok) {
+        const message = (await response.json().catch(() => null))?.message;
+        throw Error(message ?? (response.status === 409 ? '草案の版が変わりました。対象を確認してください。' :
+          '評価対象と入力を確認してください。各理由は UTF-8 で 512 バイトまでです。'));
+      }
       const r = await response.json();
-      if (!response.ok) throw Error(r.message ?? '評価対象を確認してください。');
       setReport(r);
       setHistory((prev) => [r, ...prev.filter((i) => i.recordId !== r.recordId)]);
     } catch (e) {
@@ -151,8 +179,17 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
       <p>
         人が修正する前の初回統合草案を、別途用意した正解基準と照合します。評価結果は設計書の承認には使用されません。
       </p>
+      {suiteId && (
+        <div className="iv-nav">
+          <button className="secondary" disabled={busy} type="button" aria-pressed={blind}
+            onClick={()=>{reset();setBlind(!blind);}}>
+            {blind ? '用例単位の照合に戻る' : 'Shirube 全5業務を一括評価'}
+          </button>
+          {blind && <span className="iv-tag">コード限定 109 件・未生成も全 11 分岐の分母に含めます</span>}
+        </div>
+      )}
       <fieldset disabled={busy} className="iv-form">
-        <label>
+        {!blind && <label>
           評価対象
           <select
             aria-label="評価対象"
@@ -169,7 +206,7 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
               </option>
             ))}
           </select>
-        </label>
+        </label>}
         <label>
           試験区分
           <select
@@ -221,14 +258,25 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
             <p>記録の本文は送信しません。実行者・モデル・対象版は評価者が元の記録と照合してください。</p>
           </>
         )}
-        <label>
+        {blind && live && <>
+          {(['clientVersion','launch','note'] as const).map(k=><label key={k}>
+            {{clientVersion:'クライアントの版',launch:'起動経路',note:'障害・補足（なければ「なし」）'}[k]}
+            <input value={execution[k]} onChange={e=>{reset();setExecution({...execution,[k]:e.target.value});}}/>
+          </label>)}
+          {(['promptCount','resumeCount','elapsedSeconds'] as const).map(k=><label key={k}>
+            {{promptCount:'依頼の送信回数',resumeCount:'中断後の再開回数',elapsedSeconds:'生成時間（秒）'}[k]}
+            <input type="number" min={k==='resumeCount'?0:1} value={execution[k]}
+              onChange={e=>{reset();setExecution({...execution,[k]:Number(e.target.value)});}}/>
+          </label>)}
+        </>}
+        {!blind && <label>
           評価基準（JSON）
           <span className="iv-upload">
             評価基準ファイルを選択
             <input type="file" accept=".json" onChange={(e) => void fileInput(e.target.files?.[0], false)} />
           </span>
-        </label>
-        {example && (
+        </label>}
+        {!blind && example && (
           <div className="iv-nav">
             <button
               type="button"
@@ -250,14 +298,16 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
           </div>
         )}
       </fieldset>
-      {rubric && (
+      {!blind && rubric && (
         <p>
           使用する基準　{rubric.name}（{rubric.checks.length} 項目）
         </p>
       )}
       <button
         type="button"
-        disabled={busy || !rubric || !useCaseId || (live && (!model.trim() || !trace))}
+        disabled={busy || (blind ? !suiteId : !rubric || !useCaseId) || (live && (!model.trim() || !trace ||
+          (blind && (!execution.clientVersion.trim() || !execution.note.trim() || !execution.launch.trim() ||
+          execution.promptCount<1 || execution.elapsedSeconds<1))))}
         onClick={() => void run()}
       >
         初回草案を評価
@@ -268,6 +318,16 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
           <h4>
             機械照合 {report.passed} / {report.total} 項目一致　{status[report.semanticAcceptance]}
           </h4>
+          {report.scenarios && <>
+            <div className="iv-metrics">
+              <div><strong>{report.scenariosPassed} / {report.scenariosTotal}</strong>全分岐が一致した業務</div>
+              <div><strong>{report.unlocated} 件</strong>引用から用例を特定できない分岐</div>
+              <div><strong>{report.mode==='fixture'?'対象外':report.onePrompt?'1 回':report.priorAbort?'中断記録あり':'追加依頼・再開あり'}</strong>依頼の送信</div>
+            </div>
+            <ul>{report.scenarios.map(s=><li key={s.id}>{s.label}　{s.passed} / {s.total} 分岐一致
+              {s.located===0?'（対応する引用なし）':s.complete?'（機械照合のみ）':'（要確認）'}</li>)}</ul>
+            <p>一致は固定した 5 業務のみの目安です。未生成・未確認・表記違いは自動で区別できません。原文と照合してください。</p>
+          </>}
           <p>
             用語・根拠の一致だけでは、意味や条件の正しさを判定できません。引用先の原文と初回の記述を比較してください。
           </p>
@@ -277,17 +337,24 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
                 <strong>
                   {c.passed ? '一致' : '要確認'}　{c.label}
                 </strong>
-                {c.missingFields.length > 0 && <p>空欄　{c.missingFields.join('、')}</p>}
-                {c.missingTerms.map((t, i) => (
+                {report.scenarios && <p>{c.useCaseId ? '照合候補　'+c.useCaseId+(c.observed?'':'（未確認）') : '引用から用例を特定できません'}</p>}
+                {c.missingBusiness?.map((g,i)=><p key={i}>業務冊の不足候補　{g.join(' または ')}</p>)}
+                {c.missingTechnical?.map((g,i)=><p key={i}>技術冊の不足候補　{g.join(' または ')}</p>)}
+                {!!c.missingFields?.length && <p>空欄　{c.missingFields.join('、')}</p>}
+                {c.missingTerms?.map((t, i) => (
                   <p key={i}>不足　{t.join(' または ')}</p>
                 ))}
-                {c.forbidden.length > 0 && <p>矛盾候補　{c.forbidden.join('、')}</p>}
+                {!!c.forbidden?.length && <p>矛盾候補　{c.forbidden.join('、')}</p>}
                 {c.missingProofs.map((p, i) => (
                   <p key={i}>
                     根拠不足　{p.path} · {p.contains}
                   </p>
                 ))}
-                {c.fields.map((k) => (
+                {c.evaluatedFields && c.useCaseId && <details>
+                  <summary>照合した初回の用例を開く</summary>
+                  {Object.entries(c.evaluatedFields).map(([k,v])=><p key={k}>{k}　{v}</p>)}
+                </details>}
+                {c.fields?.map((k) => (
                   <p key={k}>{report.evaluatedFields?.[k]}</p>
                 ))}
                 <div className="iv-nav">
@@ -346,6 +413,7 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
           </div>
           {report.semanticAcceptance === 'pending_review' && (
             <>
+              {report.scenarios && <ReadingResults scenarios={report.scenarios} value={reading} onChange={setReading}/>}
               <label>
                 評価者
                 <input value={reviewer} onChange={(e) => setReviewer(e.target.value)} />
@@ -376,12 +444,17 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
           {history.map((h) => (
             <div key={h.recordId} className="iv-nav">
               <strong>
-                {h.useCaseId} · {h.client} / {h.model}
+                {h.suiteId ? '双冊・全5業務' : h.useCaseId} · {h.client} / {h.model}
               </strong>
               <span>
                 {h.rubric.name} · {h.rubricSha256.slice(0, 10)} · {h.passed}/{h.total} ·{' '}
                 {status[h.semanticAcceptance]}
               </span>
+              {h.semanticAcceptance==='pending_review'&&h.revision===revision&&!history.some(r=>r.gradedRecordId===h.recordId)&&(
+                <button type="button" className="secondary" disabled={busy} onClick={()=>{reset();setReport(h);}}>
+                  評価を開く
+                </button>
+              )}
               <button
                 className="secondary"
                 type="button"

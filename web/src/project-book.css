@@ -19,3 +19,10 @@
 .pb-groups fieldset{border:0;padding:.3rem 0 0}
 .pb-groups label{display:flex;align-items:center;gap:.4rem;flex-direction:row}
 .pb-groups input[type="checkbox"]{width:1rem;min-height:1rem;accent-color:var(--pb-accent)}
+.pb-recovery{margin:1rem 0;padding:1rem;border:1px solid #dccba5;background:#fffcf5;border-radius:.8rem;overflow-wrap:anywhere;display:grid;gap:.7rem}
+.pb-recovery h3,.pb-recovery p{margin:.3rem 0}.pb-recovery .pb-retry,.pb-recovery article{border-top:1px solid #e7ddc9;padding:.85rem 0;display:grid;gap:.55rem}
+.pb-recovery > label{max-width:25rem}.pb-recovery button{justify-self:start}
+.pb-recovery .pb-choices{max-height:16rem;overflow:auto;display:grid;gap:.45rem}
+.pb-recovery .pb-choices label,.pb-recovery .pb-saved{display:flex;align-items:center;flex-direction:row;gap:.65rem;cursor:pointer}
+.pb-recovery input[type=checkbox]{width:1.1rem;height:1.1rem;min-height:1.1rem;accent-color:var(--pb-accent);flex-shrink:0}
+.pb-recovery small{display:block;font-weight:400;color:#725423}

@@ -57,6 +57,38 @@ async function main() {
     assert.equal(evidence.endLine,2);
     assert.match(evidence.excerpt,/path = "\/orders\/\{id\}"/);
     assert.match(evidence.evidenceId,/^[a-f0-9]{64}$/);
+    // An API without any templates: even a filter on the entry point alone
+    // should retain the downstream SQL operation and its original lines.
+    const source = await write('/snapshots',{files:[
+      {sourceSetId:'api',relativePath:'SalesController.java',text:`package shop;
+import org.springframework.web.bind.annotation.*;
+@RestController class SalesController {
+ private SalesService sales;
+ @PostMapping("/close") void submit(){sales.close();}
+}`},
+      {sourceSetId:'api',relativePath:'SalesService.java',text:`package shop;
+import org.springframework.jdbc.core.JdbcTemplate;
+class SalesService {
+ private JdbcTemplate jdbc;
+ void close() {
+   jdbc.update("INSERT INTO archive SELECT * FROM sales");
+ }
+}`},
+      {sourceSetId:'api',relativePath:'schema.ddl',text:'CREATE TABLE sales(id int);\nCREATE TABLE archive(id int);'}
+    ],excluded:[]});
+    const apiRun=await write('/runs',{snapshotId:source.snapshotId,target:'売上締め',idempotencyKey:'structure-browser-api'});
+    await page.goto(url+'/?run='+apiRun.runId+'#source-structure');
+    await section.getByRole('button',{name:'構造を抽出'}).click();
+    await section.getByLabel('宣言値／ファイルで絞る').fill('POST /close');
+    await section.getByText(/宣言 2 件/).waitFor();
+    const trace=section.locator('.db-trace');
+    await trace.getByRole('button',{name:/参照候補.*sales/}).waitFor();
+    const sqlProof=page.waitForResponse(r=>r.url().endsWith('/read')&&r.status()===200);
+    await trace.getByRole('button',{name:/更新候補.*archive/}).click();
+    const sql=await (await sqlProof).json();
+    assert.equal(sql.snapshotId,source.snapshotId);
+    assert.equal(sql.startLine,6);
+    assert.match(sql.excerpt,/INSERT INTO archive SELECT .* FROM sales/);
     assert.deepEqual(errors,[]);
     console.log('Passed: real browser structural index, candidate/unknown separation, filters, and fixed-version Evidence click.');
   } finally {

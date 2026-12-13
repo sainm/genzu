@@ -65,43 +65,71 @@ impl<'a> Scan<'a> {
         );
     }
     fn query(&mut self, kind: &'static str, line: usize, sql: &str, owner: &str, dynamic: bool) {
-        // Retain newlines for evidence. Ignore comments, strings and parameter values.
-        let clean = re!(r"(?s)/\*.*?(?:\*/|$)|--[^\n]*|'(?:''|[^'])*'").replace_all(
-            sql,
-            |c: &regex::Captures| {
-                c[0].chars()
-                    .map(|c| if c == '\n' { c } else { ' ' })
-                    .collect::<String>()
-            },
-        );
-        let mut found = false;
-        let mut uncertain = dynamic || clean.contains("${") || clean.contains("#{#");
-        let mut offset = 0;
-        let mut row = line;
-        for cap in
-            re!(r"(?i)\b(from|join|update|insert\s+into)\s+([^\s,;()]+)").captures_iter(&clean)
-        {
-            let token = cap.get(2).unwrap();
-            row += clean[offset..token.start()].matches('\n').count();
-            offset = token.start();
-            let v = token.as_str();
-            if !re!(r"^[\pL_][\w]*(?:\.[\pL_]\w*)*$").is_match(v)
-                || v.eq_ignore_ascii_case("set")
-                || v.eq_ignore_ascii_case("select")
-            {
-                uncertain = true;
-                continue;
+        let uncertain = sql_targets(sql, kind == "jpa_jpql", |offset, table, access| {
+            let at = self.out.anchors.len();
+            self.add(kind, line + offset, Some(table), Some(owner), "dynamic_sql");
+            if let Some(a) = self.out.anchors.get_mut(at).filter(|a| a.value.is_some()) {
+                a.access = access;
             }
-            if kind == "jpa_jpql" && cap[1].eq_ignore_ascii_case("join") {
-                continue;
-            }
-            self.add(kind, row, Some(v), Some(owner), "dynamic_sql");
-            found = true;
-        }
-        if !found || uncertain {
+        });
+        if uncertain || dynamic {
             self.add(kind, line, None, Some(owner), "dynamic_sql");
         }
     }
+}
+
+/// Static targets are directional, never proof of a committed write. For
+/// INSERT ... SELECT, reads on the source are separate from the target write.
+/// A fragment can omit the verb, in which case no access mode is asserted.
+pub(super) fn sql_targets(
+    sql: &str,
+    jpql: bool,
+    mut emit: impl FnMut(usize, &str, Option<&'static str>),
+) -> bool {
+    let clean = re!(r#"(?s)/\*.*?(?:\*/|$)|--[^\n]*|'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*(?:"|$)"#)
+        .replace_all(sql, |c: &regex::Captures| {
+            c[0].chars()
+                .map(|c| if c == '\n' { c } else { ' ' })
+                .collect::<String>()
+        });
+    let mut uncertain = clean.contains("${") || clean.contains("#{#");
+    let mut found = false;
+    let mut offset = 0;
+    let mut row = 0;
+    let has_verb = re!(r"(?i)^\s*(select|insert|delete|update)\b").is_match(&clean);
+    for cap in re!(r"(?i)\b(delete\s+from|from|join|update|insert\s+into)\s+([^\s,;()]+)")
+        .captures_iter(&clean)
+    {
+        let token = cap.get(2).unwrap();
+        row += clean[offset..token.start()].matches('\n').count();
+        offset = token.start();
+        let table = token.as_str();
+        let verb = cap[1]
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if jpql && verb == "join" {
+            continue;
+        }
+        if !re!(r"^[\pL_]\w*(?:\.[\pL_]\w*)*$").is_match(table)
+            || table.len() > MAX_TOKEN
+            || ["set", "select", "skip", "nowait", "of", "only"]
+                .iter()
+                .any(|s| table.eq_ignore_ascii_case(s))
+        {
+            uncertain = true;
+            continue;
+        }
+        let mode = match verb.as_str() {
+            "delete" | "update" | "insert" => Some("write"),
+            _ if has_verb => Some("read"),
+            _ => None,
+        };
+        emit(row, table, mode);
+        found = true;
+    }
+    uncertain || !found
 }
 
 fn qualify(namespace: Option<&str>, id: &str) -> Option<String> {

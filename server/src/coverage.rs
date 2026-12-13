@@ -3,7 +3,7 @@ use crate::{
     Error, Repository, Result,
     generation::{GenerationView, UnitStatus},
     read_json,
-    workflow::{DecisionKind, Origin, State, Status, Workflow},
+    workflow::{DecisionKind, Origin, Review, State, Statement, Status, Workflow},
     write_json,
 };
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,13 @@ pub struct Coverage {
 pub struct CoverageRow {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub quality_findings: Vec<crate::quality::Finding>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_rule_ids: Vec<String>,
+    /// Role labels are computed from the frozen plan, never supplied by the writer.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_roles: BTreeMap<String, crate::claim_evidence::SourceRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_issue: Option<&'static str>,
     pub use_case_id: Option<String>,
     pub title: String,
     /// confirmed, review_pending, deferred, rejected, candidate, unresolved, conflict
@@ -112,7 +119,8 @@ impl Repository {
             Err(Error::Missing) => None,
             Err(e) => return Err(e),
         };
-        let mut result = report(&view, generation.as_ref(), managed);
+        let policy = self.claim_policy(project, run_id, &view.snapshot_id)?;
+        let mut result = report(&view, generation.as_ref(), managed, &policy);
         // Never tell the UI to enable a gate for evidence that no longer exists.
         // Import storage is immutable, but files can be lost or damaged on disk.
         if result.formal_allowed || result.limited_allowed {
@@ -157,17 +165,47 @@ impl Repository {
                     "固定根拠を再取得できない確認済み記述が {} 件あります",
                     damaged.len()
                 ));
+                let draft_rows = view
+                    .draft
+                    .as_ref()
+                    .map(|d| d.statements.as_slice())
+                    .unwrap_or_default();
+                let mut rules = confirmed_rule_ids(draft_rows, view.review.as_ref());
+                for row in draft_rows.iter().filter(|s| policy.validate(s).is_err()) {
+                    if let Some(id) = crate::generation::business_rule_id(row) {
+                        rules.remove(id);
+                    }
+                }
+                let statements = draft_rows
+                    .iter()
+                    .map(|s| (s.id.as_str(), s))
+                    .collect::<BTreeMap<_, _>>();
+                for id in &damaged {
+                    if let Some(rule_id) = statements
+                        .get(id)
+                        .and_then(|r| crate::generation::business_rule_id(r))
+                    {
+                        rules.remove(rule_id);
+                    }
+                }
                 for row in &mut result.rows {
                     if damaged.contains(row.statement_id.as_str()) {
                         row.status = "unresolved";
                     }
+                    if let Some(statement) = statements.get(row.statement_id.as_str()) {
+                        row.pending_rule_ids = pending_rule_ids(statement, &rules)
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect();
+                    }
                 }
                 result.limited_allowed = result.limited_allowed
                     && overviews_confirmed(&result.rows)
-                    && result
-                        .rows
-                        .iter()
-                        .any(|r| r.use_case_id.is_some() && r.status == "confirmed");
+                    && result.rows.iter().any(|r| {
+                        r.use_case_id.is_some()
+                            && r.status == "confirmed"
+                            && r.pending_rule_ids.is_empty()
+                    });
             }
         }
         self.check_discovery(project, &view, generation.as_ref(), &mut result)?;
@@ -250,10 +288,44 @@ fn collect_gaps(view: &Workflow, rows: &[CoverageRow]) -> Vec<CoverageGap> {
     result
 }
 
+pub(crate) fn confirmed_rule_ids<'a>(
+    statements: &'a [Statement],
+    review: Option<&Review>,
+) -> BTreeSet<&'a str> {
+    let confirmed = review
+        .iter()
+        .flat_map(|r| &r.decisions)
+        .filter(|d| d.decision == DecisionKind::Confirmed)
+        .map(|d| d.statement_id.as_str())
+        .collect::<BTreeSet<_>>();
+    statements
+        .iter()
+        .filter(|s| {
+            s.status == Status::Observed
+                && !s.source_refs.is_empty()
+                && confirmed.contains(s.id.as_str())
+        })
+        .filter_map(crate::generation::business_rule_id)
+        .collect()
+}
+
+pub(crate) fn pending_rule_ids<'a>(
+    case: &'a Statement,
+    confirmed: &BTreeSet<&str>,
+) -> Vec<&'a str> {
+    if case.profile_id != "use_case" {
+        return vec![];
+    }
+    crate::generation::case_rule_ids(case)
+        .filter(|id| !confirmed.contains(id))
+        .collect()
+}
+
 pub(crate) fn report(
     view: &Workflow,
     generation: Option<&GenerationView>,
     managed: bool,
+    policy: &crate::claim_evidence::ClaimPolicy,
 ) -> Coverage {
     let decisions = view
         .review
@@ -262,6 +334,24 @@ pub(crate) fn report(
         .flat_map(|r| r.decisions.iter())
         .map(|d| (d.statement_id.as_str(), d.decision))
         .collect::<BTreeMap<_, _>>();
+    let mut rules = confirmed_rule_ids(
+        view.draft
+            .as_ref()
+            .map(|d| d.statements.as_slice())
+            .unwrap_or_default(),
+        view.review.as_ref(),
+    );
+    let mut issues = BTreeMap::new();
+    for row in view.draft.iter().flat_map(|d| &d.statements) {
+        if (managed || row.profile_id == "use_case")
+            && let Err(Error::Invalid(issue)) = policy.validate(row)
+        {
+            issues.insert(row.id.as_str(), issue);
+            if let Some(id) = crate::generation::business_rule_id(row) {
+                rules.remove(id);
+            }
+        }
+    }
     let mut rows = view
         .draft
         .as_ref()
@@ -270,7 +360,10 @@ pub(crate) fn report(
         .map(|row| {
             let field = |name| row.fields.as_ref().and_then(|f| f.get(name)).cloned();
             let decision = decisions.get(row.id.as_str());
-            let status = if decision == Some(&DecisionKind::Rejected) {
+            let claim_issue = issues.get(row.id.as_str()).copied();
+            let status = if decision == Some(&DecisionKind::Confirmed) && claim_issue.is_some() {
+                "unresolved"
+            } else if decision == Some(&DecisionKind::Rejected) {
                 "rejected"
             } else {
                 match row.status {
@@ -286,6 +379,16 @@ pub(crate) fn report(
                 }
             };
             CoverageRow {
+                claim_issue,
+                source_roles: row
+                    .source_refs
+                    .iter()
+                    .map(|r| (r.evidence_id.clone(), policy.role(&r.source_id)))
+                    .collect(),
+                pending_rule_ids: pending_rule_ids(row, &rules)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
                 quality_findings: row
                     .fields
                     .as_ref()
@@ -360,6 +463,10 @@ pub(crate) fn report(
 
     let mut reasons = Vec::new();
     let mut formal = managed;
+    if !issues.is_empty() {
+        formal = false;
+        reasons.push(format!("根拠の種別または項目別の引用に不足がある記述が {} 件あります。該当する用例を差し戻し、固定版の原文を照合してください。",issues.len()));
+    }
     if !managed {
         reasons.push("この Run は旧形式です。従来の交付条件を適用します".into());
     }
@@ -394,6 +501,9 @@ pub(crate) fn report(
     let any_confirmed = cases
         .iter()
         .any(|r| r.status == "confirmed" && r.use_case_id.is_some());
+    let any_deliverable = cases.iter().any(|r| {
+        r.status == "confirmed" && r.use_case_id.is_some() && r.pending_rule_ids.is_empty()
+    });
     let case_open = cases
         .iter()
         .filter(|r| r.status != "confirmed" || r.use_case_id.is_none())
@@ -405,6 +515,13 @@ pub(crate) fn report(
         } else {
             format!("主要なユースケースの未確認が {case_open} 件あります")
         });
+    }
+    if cases
+        .iter()
+        .any(|r| r.status == "confirmed" && !r.pending_rule_ids.is_empty())
+    {
+        formal = false;
+        reasons.push("確認済み用例が参照する共通ルールに未確認の項目があります。用例別の照合状況から確認してください。".into());
     }
     let detailed_open = rows
         .iter()
@@ -449,7 +566,7 @@ pub(crate) fn report(
             && overview_ready
             && view.review.is_some()
             && matches!(view.state, State::ReviewReady | State::Reviewed)
-            && any_confirmed,
+            && any_deliverable,
         reasons,
     }
 }

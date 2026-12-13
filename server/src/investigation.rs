@@ -241,7 +241,9 @@ impl Repository {
             };
             sources.insert(&a.anchor_id, &a.source_id);
             let kind = match a.kind {
-                "mybatis_table"
+                _ if a.access.is_some() => a.access.unwrap_or("data"),
+                "spring_jdbc_sql"
+                | "mybatis_table"
                 | "mybatis_fragment_table"
                 | "mybatis_annotation_table"
                 | "jpa_table"
@@ -250,7 +252,11 @@ impl Repository {
                 | "sql_create_table"
                 | "mybatis_statement"
                 | "jpa_query" => "data",
-                "struts_action"
+                "java_batch_entry"
+                | "spring_route_entry"
+                | "jsp_struts_action"
+                | "struts_named_action"
+                | "struts_action"
                 | "jsp_form_action"
                 | "spring_get"
                 | "spring_post"

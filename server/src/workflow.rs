@@ -56,6 +56,9 @@ pub struct Statement {
     pub status: Status,
     pub reason: Option<String>,
     pub source_refs: Vec<SourceRef>,
+    /// UC field key -> evidence IDs from this statement's verified sourceRefs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claim_evidence: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<BTreeMap<String, String>>,
 }
@@ -129,6 +132,10 @@ pub struct Workflow {
     pub lease_until: Option<u64>,
     pub draft: Option<Draft>,
     pub review: Option<Review>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::generation::Recovery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_dispositions: Vec<crate::generation::FileDisposition>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Event {
@@ -175,9 +182,17 @@ impl Workflow {
         {
             return Vec::new();
         }
+        let blocked: BTreeSet<_> = self
+            .draft
+            .iter()
+            .flat_map(|d| &d.statements)
+            .filter(|s| s.profile_id == "book_coverage")
+            .map(|s| &s.id)
+            .collect();
         self.review
             .iter()
             .flat_map(|r| &r.decisions)
+            .filter(|d| !blocked.contains(&d.statement_id))
             .filter(|d| matches!(d.decision, DecisionKind::Rejected | DecisionKind::Deferred))
             .map(|d| d.statement_id.as_str())
             .collect()
@@ -276,6 +291,8 @@ impl Repository {
             lease_until: None,
             draft: None,
             review: None,
+            recovery: None,
+            file_dispositions: Vec::new(),
         };
         Ok((path, view))
     }
@@ -385,6 +402,48 @@ impl Repository {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Human decisions bind both the latest reviewed content and the exact
+    /// assembly epoch. Accept an identical immediate retry, never a stale replay.
+    pub(crate) fn generation_decision(
+        &self,
+        project: &str,
+        id: &str,
+        expected: u64,
+        key: &str,
+        input: &impl Serialize,
+        apply: impl FnOnce(&mut Workflow) -> Result<()>,
+    ) -> Result<()> {
+        let current = self.workflow(project, id)?;
+        if self.run(project, id)?.case_id.is_none()
+            || !(expected..=expected.saturating_add(1)).contains(&current.revision)
+        {
+            return Err(Error::Conflict);
+        }
+        let event = self.append_workflow(
+            project,
+            id,
+            expected,
+            key,
+            hash_input("generation-review", input)?,
+            |view, _| {
+                if !matches!(view.state, State::Reviewed | State::ReviewReady)
+                    || !view
+                        .draft
+                        .as_ref()
+                        .is_some_and(|d| d.origin == Origin::Generated)
+                {
+                    return Err(Error::Conflict);
+                }
+                apply(view)?;
+                Ok(None)
+            },
+        )?;
+        if event.view.revision != expected.saturating_add(1) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
     }
 
     pub fn claim(&self, project: &str, id: &str, input: Change) -> Result<Claim> {
@@ -580,6 +639,13 @@ impl Repository {
                 &input.idempotency_key,
                 request_hash.clone(),
                 |view, secret| {
+                    if view
+                        .recovery
+                        .as_ref()
+                        .is_some_and(|rec| rec.started_revision == input.expected_revision)
+                    {
+                        return Err(Error::Conflict);
+                    }
                     let active = view.state == State::Investigating
                         && view.lease_until.is_some_and(|x| x > t);
                     let repair = attempt.is_some()
@@ -615,6 +681,16 @@ impl Repository {
                     } else {
                         &input.statements
                     };
+                    if origin == Origin::Generated
+                        || statements
+                            .iter()
+                            .any(|s| s.profile_id == "use_case" || !s.claim_evidence.is_empty())
+                    {
+                        let policy = self.claim_policy(project, id, &view.snapshot_id)?;
+                        for row in &input.statements {
+                            policy.validate(row)?;
+                        }
+                    }
                     if origin == Origin::Generated {
                         self.check_book_revision_scope(project, id, &view.snapshot_id, statements)?;
                         self.validate_statements_with_limits(
@@ -632,6 +708,7 @@ impl Repository {
                     } else {
                         view.review = None;
                     }
+                    view.file_dispositions.clear();
                     view.draft = Some(Draft {
                         draft_id: digest(format!(
                             "genzu.draft.v1\0{project}\0{id}\0{}\0{request_hash}",
@@ -673,6 +750,31 @@ impl Repository {
                         crate::generation::MAX_BOOK_ROWS,
                         crate::generation::MAX_BOOK_QUOTES,
                     )?;
+                    if let Some(rec) = &view.recovery {
+                        if rec.started_revision != input.expected_revision {
+                            return Err(Error::Conflict);
+                        }
+                        let mut prior = self.workflow_at(project, id, rec.started_revision - 1)?;
+                        carry_unchanged_decisions(&mut prior, &input.statements)?;
+                        // Summaries and use cases are regenerated, so even an
+                        // identical sentence must be checked against new details.
+                        let keep: BTreeSet<_> = input
+                            .statements
+                            .iter()
+                            .filter(|r| {
+                                !crate::generation::DUAL_PROFILES.contains(&r.profile_id.as_str())
+                                    && r.profile_id != "book_coverage"
+                                    && !rec.unit_ids.iter().any(|u| {
+                                        r.id.strip_prefix(u).is_some_and(|v| v.starts_with('-'))
+                                    })
+                            })
+                            .map(|r| &r.id)
+                            .collect();
+                        if let Some(mut saved) = prior.review {
+                            saved.decisions.retain(|d| keep.contains(&d.statement_id));
+                            view.review = (!saved.decisions.is_empty()).then_some(saved);
+                        }
+                    }
                     view.draft = Some(Draft {
                         draft_id: digest(format!("genzu.book.v1\0{project}\0{id}\0{request_hash}")),
                         origin: Origin::Generated,
@@ -759,12 +861,19 @@ impl Repository {
                     let rows: BTreeMap<_, _> =
                         draft.statements.iter().map(|s| (&s.id, s)).collect();
                     let mut decided = BTreeSet::new();
+                    let policy = self.claim_policy(project, id, &view.snapshot_id)?;
                     for d in &input.decisions {
                         let status = rows
                             .get(&d.statement_id)
                             .ok_or(Error::Invalid("存在しない記述への処置です"))?;
                         if !decided.insert(&d.statement_id) {
                             return Err(Error::Invalid("処置が重複しています"));
+                        }
+                        if d.decision == DecisionKind::Confirmed
+                            && (draft.origin == Origin::Generated
+                                || status.profile_id == "use_case")
+                        {
+                            policy.validate(status)?;
                         }
                         optional_text(&d.reason, 1500)?;
                         optional_text(&d.next_owner, 200)?;
@@ -831,6 +940,16 @@ impl Repository {
                     } else {
                         State::ReviewReady
                     };
+                    let confirmed: BTreeSet<_> = decisions
+                        .iter()
+                        .filter(|d| d.decision == DecisionKind::Confirmed)
+                        .map(|d| &d.statement_id)
+                        .collect();
+                    view.file_dispositions.retain(|d| {
+                        d.statement_id
+                            .as_ref()
+                            .is_none_or(|id| confirmed.contains(id))
+                    });
                     view.review = Some(Review {
                         reviewer: input.reviewer.clone(),
                         decisions,
@@ -877,6 +996,13 @@ impl Repository {
                             view.review = None;
                         }
                     } else {
+                        if view
+                            .recovery
+                            .as_ref()
+                            .is_some_and(|rec| rec.started_revision == input.expected_revision)
+                        {
+                            return Err(Error::Conflict);
+                        }
                         if !matches!(view.state, State::ScopeFrozen | State::Investigating) {
                             return Err(Error::Conflict);
                         }

@@ -57,6 +57,7 @@ fn case_and_run_keep_scope_catalog_and_snapshots_immutable() {
         case_id: Some(case.case_id.clone()),
         source_set_ids: vec!["app".into()],
         plan_revision: None,
+        business_document_ids: vec![],
     };
     let run = repo.create_studio_run(p, input.clone(), choice()).unwrap();
     let plan = repo.frozen_plan(p, &run.run_id).unwrap().unwrap();
@@ -152,5 +153,96 @@ fn case_and_run_keep_scope_catalog_and_snapshots_immutable() {
     assert!(matches!(
         repo.case_view("other", &case.case_id),
         Err(Error::Missing)
+    ));
+}
+
+#[test]
+fn business_authority_is_explicit_scope_checked_and_bound_to_the_frozen_plan() {
+    use genzu::claim_evidence::SourceRole;
+    let (scratch, repo) = fixture();
+    let p = "workspace";
+    let snap = repo
+        .import(
+            p,
+            Import {
+                files: vec![
+                    file("business", "Release.java", "class Release {}"),
+                    file("business", "docs/Release.md", "承認された版のみ公開する。"),
+                    file("business", "README.md", "実行環境の説明。"),
+                    file("business", "tests/expected.txt", "公開可"),
+                    file("excluded", "other.md", "別システムの業務規定。"),
+                ],
+                excluded: Some(vec![]),
+                vcs_origins: vec![],
+            },
+        )
+        .unwrap();
+    let get = |path: &str| snap.files.iter().find(|f| f.relative_path == path).unwrap();
+    let start = |key: &str, paths: &[&str]| {
+        repo.create_studio_run(
+            p,
+            NewRun {
+                target: "設計書公開".into(),
+                snapshot_id: snap.snapshot_id.clone(),
+                idempotency_key: key.into(),
+            },
+            StudioSelection {
+                source_set_ids: vec!["business".into()],
+                plan_revision: None,
+                case_id: None,
+                business_document_ids: paths
+                    .iter()
+                    .map(|path| get(path).source_id.clone())
+                    .collect(),
+            },
+        )
+    };
+    for rejected in [
+        vec!["Release.java"],
+        vec!["tests/expected.txt"],
+        vec!["other.md"],
+        vec!["docs/Release.md", "docs/Release.md"],
+    ] {
+        assert!(matches!(
+            start("invalid", &rejected),
+            Err(Error::Invalid(_))
+        ));
+    }
+    let empty = start("source-only", &[]).unwrap();
+    let designated = start("with-doc", &["docs/Release.md"]).unwrap();
+    assert_ne!(empty.book_plan_revision, designated.book_plan_revision);
+    assert!(matches!(
+        start("with-doc", &["README.md"]),
+        Err(Error::Conflict)
+    ));
+    let reopened = Repository::open(scratch.0.clone()).unwrap();
+    let plan = reopened
+        .frozen_plan(p, &designated.run_id)
+        .unwrap()
+        .unwrap();
+    for (name, role) in [
+        ("Release.java", SourceRole::Implementation),
+        ("docs/Release.md", SourceRole::BusinessDocument),
+        ("README.md", SourceRole::ReferenceDocument),
+        ("tests/expected.txt", SourceRole::Supporting),
+    ] {
+        assert_eq!(SourceRole::in_plan(get(name), Some(&plan)).unwrap(), role);
+    }
+    assert_eq!(
+        SourceRole::in_plan(get("docs/Release.md"), None).unwrap(),
+        SourceRole::ReferenceDocument
+    );
+    // A changed declaration cannot be accepted on re-reading a prior revision.
+    let path = scratch
+        .0
+        .join(p)
+        .join("book-plans")
+        .join(&designated.run_id);
+    let mut altered = plan;
+    altered.business_document_ids = vec![get("README.md").source_id.clone()];
+    std::fs::write(path, serde_json::to_vec(&altered).unwrap()).unwrap();
+    assert!(matches!(
+        reopened.frozen_plan(p, &designated.run_id),
+        Err(Error::Unavailable)
     ));
 }

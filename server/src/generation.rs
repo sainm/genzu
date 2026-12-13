@@ -11,6 +11,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod recovery;
+pub use recovery::{FileDisposition, GenerationReview, RecoverUnits, Recovery, ResolveSources};
+
 const FILES_PER_UNIT: usize = 24;
 // Keep leases small even for full 8,000-source projects. The plan may assign
 // one file to several chapters, with room for the closing units and amendments.
@@ -148,8 +151,17 @@ pub struct GenerationView {
     pub planned_profiles: Vec<String>,
     pub plan_revision: usize,
     pub plan_additions: Vec<PlanAddition>,
+    pub start_revision: u64,
     pub workflow_revision: Option<u64>,
     pub uncovered_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_control: Option<GenerationReview>,
+}
+
+impl GenerationView {
+    pub fn can_claim_next(&self) -> bool {
+        !matches!(self.phase, Phase::Assembled) && claimable_unit(self.units.iter()).is_some()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -187,6 +199,8 @@ struct Book {
     units: Vec<UnitRecord>,
     #[serde(default)]
     additions: Vec<AdditionRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_details: Vec<Statement>,
     start_revision: u64,
     workflow_revision: Option<u64>,
 }
@@ -218,6 +232,25 @@ pub(crate) const DUAL_PROFILES: [&str; 3] = ["book_overview", "technical_overvie
 
 fn closing_unit(profile: &str) -> Option<usize> {
     DUAL_PROFILES.iter().position(|p| *p == profile)
+}
+
+fn claimable_unit<'a>(units: impl Iterator<Item = &'a GenerationUnit> + Clone) -> Option<usize> {
+    let ordinary_active = units.clone().any(|u| {
+        closing_unit(&u.profile_id).is_none()
+            && matches!(u.status, UnitStatus::Pending | UnitStatus::Leased)
+    });
+    let first_closing = units
+        .clone()
+        .position(|u| closing_unit(&u.profile_id).is_some() && u.status != UnitStatus::Completed);
+    units
+        .enumerate()
+        .filter(|(i, u)| {
+            u.status == UnitStatus::Pending
+                && (closing_unit(&u.profile_id).is_none()
+                    || (!ordinary_active && first_closing == Some(*i)))
+        })
+        .min_by_key(|(_, u)| u.increment_kind.as_deref() != Some("affected"))
+        .map(|(i, _)| i)
 }
 
 pub(crate) fn validate_use_cases(rows: &[Statement]) -> Result<()> {
@@ -290,9 +323,9 @@ fn canonical_rule_id(id: &str) -> bool {
             })
         })
 }
-fn validate_rule_links(rows: &[Statement]) -> Result<()> {
+fn validate_rule_links<'a>(rows: impl Iterator<Item = &'a Statement> + Clone) -> Result<()> {
     let mut rules = BTreeMap::new();
-    for row in rows {
+    for row in rows.clone() {
         if let Some(id) = business_rule_id(row) {
             if !canonical_rule_id(id) || rules.insert(id, row).is_some() {
                 return Err(Error::Invalid(
@@ -313,7 +346,7 @@ fn validate_rule_links(rows: &[Statement]) -> Result<()> {
             }
         }
     }
-    for row in rows.iter().filter(|r| r.profile_id == "use_case") {
+    for row in rows.filter(|r| r.profile_id == "use_case") {
         let mut seen = BTreeSet::new();
         for id in case_rule_ids(row) {
             if !seen.insert(id)
@@ -333,7 +366,7 @@ fn validate_rule_links(rows: &[Statement]) -> Result<()> {
 
 pub(crate) fn validate_dual_draft(rows: &[Statement]) -> Result<()> {
     validate_use_cases(rows)?;
-    validate_rule_links(rows)?;
+    validate_rule_links(rows.iter())?;
     for profile in ["book_overview", "technical_overview"] {
         let matches = rows
             .iter()
@@ -431,8 +464,10 @@ impl Book {
             planned_profiles,
             plan_revision: 1 + self.additions.len(),
             plan_additions: self.additions.iter().map(|r| r.addition.clone()).collect(),
+            start_revision: self.start_revision,
             workflow_revision: self.workflow_revision,
             uncovered_count,
+            review_control: None,
         }
     }
 
@@ -619,6 +654,17 @@ fn classify(file: &FileMeta, source: &str) -> Vec<&'static str> {
     {
         out.push("implementation_map");
     }
+    // Known support inputs do not create a business chapter on their own.
+    // Keep them visible as technical context without treating every unknown
+    // asset or configuration as classified.
+    if out.is_empty()
+        && (matches!(
+            crate::project_profile::classification(&path),
+            "build" | "test"
+        ) || ext == "css")
+    {
+        out.push("implementation_map");
+    }
     out
 }
 
@@ -678,11 +724,12 @@ impl Repository {
             .optional()
             .map_err(db_error)?
             .ok_or(Error::Missing)?;
-        let b: Book = serde_json::from_str(&json).map_err(|_| Error::Unavailable)?;
+        let mut b: Book = serde_json::from_str(&json).map_err(|_| Error::Unavailable)?;
         let run = self.run(project, id)?;
         if b.run_id != id || b.snapshot_id != run.input.snapshot_id {
             return Err(Error::Unavailable);
         }
+        self.sync_epoch(project, &mut b)?;
         Ok(b)
     }
 
@@ -697,7 +744,10 @@ impl Repository {
 
     pub fn generation(&self, project: &str, id: &str) -> Result<GenerationView> {
         let conn = self.generation_db(project, id, false)?;
-        Ok(self.read_book(&conn, project, id)?.view(now()?))
+        let book = self.read_book(&conn, project, id)?;
+        let mut view = book.view(now()?);
+        self.attach_review(project, &book, &mut view)?;
+        Ok(view)
     }
 
     pub fn start_generation(
@@ -911,6 +961,7 @@ impl Repository {
             run_id: id.into(),
             snapshot_id: base.snapshot_id,
             additions: Vec::new(),
+            additional_details: Vec::new(),
             start_revision: base.revision,
             workflow_revision: None,
             scope: Scope {
@@ -1069,15 +1120,7 @@ impl Repository {
         // detail set, so invalidate their old rows and leases if synthesis began.
         for u in &mut book.units {
             if closing_unit(&u.view.profile_id).is_some() && u.view.attempts > 0 {
-                u.view.status = UnitStatus::Pending;
-                u.view.reason = Some("追加章を反映して概要・用例を再作成します。".into());
-                u.view.attempts = 0;
-                u.view.statement_count = 0;
-                u.view.lease_until = None;
-                u.rows.clear();
-                u.secret = None;
-                u.accepted_digest = None;
-                u.partial_receipts.clear();
+                u.reset_synthesis();
             }
         }
         book.units.push(added);
@@ -1155,7 +1198,8 @@ impl Repository {
             };
         }
         self.check_generation_active(p, &book)?;
-        if book.scope.source_set_ids != prior.scope.source_set_ids
+        if book.start_revision != 0
+            || book.scope.source_set_ids != prior.scope.source_set_ids
             || book
                 .units
                 .iter()
@@ -1276,32 +1320,10 @@ impl Repository {
         }
         self.check_generation_active(project, &book)?;
         book.expire(time);
-        let waiting =
-            |u: &UnitRecord| matches!(u.view.status, UnitStatus::Pending | UnitStatus::Leased);
-        let ordinary_active = book
-            .units
-            .iter()
-            .any(|u| closing_unit(&u.view.profile_id).is_none() && waiting(u));
-        let first_closing = book
-            .units
-            .iter()
-            .find(|u| {
-                closing_unit(&u.view.profile_id).is_some() && u.view.status != UnitStatus::Completed
-            })
-            .map(|u| u.view.unit_id.clone());
         let mut unit = None;
         let mut lease_id = None;
-        if let Some(u) = book
-            .units
-            .iter_mut()
-            .filter(|u| {
-                u.view.status == UnitStatus::Pending
-                    && (closing_unit(&u.view.profile_id).is_none()
-                        || (!ordinary_active
-                            && first_closing.as_deref() == Some(u.view.unit_id.as_str())))
-            })
-            .min_by_key(|u| u.view.increment_kind.as_deref() != Some("affected"))
-        {
+        if let Some(i) = claimable_unit(book.units.iter().map(|u| &u.view)) {
+            let u = &mut book.units[i];
             let secret = Uuid::new_v4().to_string();
             u.view.attempts += 1;
             u.view.status = UnitStatus::Leased;
@@ -1388,7 +1410,9 @@ impl Repository {
                 .filter(|f| book.scope.source_set_ids.contains(&f.source_set_id))
                 .map(|f| f.source_id.as_str())
                 .collect();
+            let policy = self.claim_policy_for_manifest(project, id, &snap)?;
             for s in &input.statements {
+                policy.validate(s)?;
                 if s.profile_id != unit.view.profile_id
                     || unit.view.section_id != "*" && s.section_id != unit.view.section_id
                 {
@@ -1482,6 +1506,18 @@ impl Repository {
         }
         if unit.view.profile_id == "use_case" {
             validate_use_cases(&combined)?;
+            // The closing queue guarantees that ordinary units have already
+            // reported. Validate their rule references before accepting this unit
+            // so the writer can correct a bad ID with the same lease.
+            validate_rule_links(
+                book.units
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != index)
+                    .flat_map(|(_, u)| u.rows.iter())
+                    .chain(&book.additional_details)
+                    .chain(combined.iter()),
+            )?;
         }
         if !combined.is_empty() {
             self.validate_statements_with_limits(
@@ -1516,11 +1552,13 @@ impl Repository {
             .iter()
             .map(|u| u.rows.len() + usize::from(u.view.status == UnitStatus::Blocked))
             .sum::<usize>()
+            + book.additional_details.len()
             > MAX_BOOK_ROWS
             || book
                 .units
                 .iter()
                 .flat_map(|u| &u.rows)
+                .chain(&book.additional_details)
                 .map(|r| r.source_refs.len())
                 .sum::<usize>()
                 > MAX_BOOK_QUOTES
@@ -1540,6 +1578,16 @@ impl Repository {
         id: &str,
         unit_id: &str,
     ) -> Result<GenerationView> {
+        self.retry_generation_unit_at(project, id, unit_id, 0)
+    }
+
+    pub fn retry_generation_unit_at(
+        &self,
+        project: &str,
+        id: &str,
+        unit_id: &str,
+        expected_revision: u64,
+    ) -> Result<GenerationView> {
         slug(unit_id)?;
         let time = now()?;
         let mut conn = self.generation_db(project, id, false)?;
@@ -1548,6 +1596,9 @@ impl Repository {
             .map_err(db_error)?;
         let mut book = self.read_book(&tx, project, id)?;
         self.check_generation_active(project, &book)?;
+        if expected_revision != book.start_revision {
+            return Err(Error::Conflict);
+        }
         book.expire(time);
         let unit = book
             .units
@@ -1557,12 +1608,16 @@ impl Repository {
         if unit.view.status != UnitStatus::Blocked {
             return Err(Error::Conflict);
         }
-        unit.view.status = UnitStatus::Pending;
-        unit.view.lease_until = None;
-        unit.secret = None;
-        unit.accepted_digest = None;
-        // A manual retry grants another bounded set of attempts.
-        unit.view.attempts = 0;
+        let detail = closing_unit(&unit.view.profile_id).is_none();
+        unit.retry_detail();
+        // A detail may be reopened after synthesis started, even before assembly.
+        if detail {
+            for closing in &mut book.units {
+                if closing_unit(&closing.view.profile_id).is_some() && closing.view.attempts > 0 {
+                    closing.reset_synthesis();
+                }
+            }
+        }
         Self::write_book(&tx, &book)?;
         tx.commit().map_err(db_error)?;
         Ok(book.view(time))
@@ -1699,10 +1754,12 @@ impl Repository {
                     status: Status::Unresolved,
                     reason: u.view.reason.clone(),
                     source_refs: Vec::new(),
+                    claim_evidence: BTreeMap::new(),
                     fields: None,
                 });
             }
         }
+        rows.extend(book.additional_details.iter().cloned());
         mark_possible_disagreement(&mut rows);
         if book.units.iter().any(|u| u.view.profile_id == "use_case") {
             validate_dual_draft(&rows)?;
@@ -1714,7 +1771,15 @@ impl Repository {
             id,
             Submit {
                 expected_revision: book.start_revision,
-                idempotency_key: format!("book-{}", &digest(id.as_bytes())[..32]),
+                idempotency_key: if book.start_revision == 0 {
+                    format!("book-{}", &digest(id.as_bytes())[..32])
+                } else {
+                    format!(
+                        "book-{}-{}",
+                        &digest(id.as_bytes())[..32],
+                        book.start_revision
+                    )
+                },
                 statements: rows,
             },
         )?;
@@ -1782,5 +1847,44 @@ fn mark_possible_disagreement(rows: &mut [Statement]) {
                 rows[*i].reason=Some("同じ識別子の記述が複数あり、値または根拠が異なります。原文で照合してください。".into());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod claim_queue_tests {
+    use super::*;
+
+    fn unit(profile_id: &str, status: UnitStatus) -> GenerationUnit {
+        GenerationUnit {
+            increment_kind: None,
+            unit_id: profile_id.into(),
+            title: profile_id.into(),
+            profile_id: profile_id.into(),
+            section_id: "main".into(),
+            status,
+            source_ids: vec![],
+            source_paths: vec![],
+            attempts: 0,
+            statement_count: 0,
+            reason: None,
+            lease_until: None,
+        }
+    }
+
+    #[test]
+    fn later_synthesis_is_not_claimable_until_first_blocked_synthesis_is_retried() {
+        let mut units = [
+            unit("screen_spec", UnitStatus::Completed),
+            unit("book_overview", UnitStatus::Blocked),
+            unit("technical_overview", UnitStatus::Pending),
+            unit("use_case", UnitStatus::Pending),
+        ];
+        assert_eq!(claimable_unit(units.iter()), None);
+        units[1].status = UnitStatus::Pending;
+        assert_eq!(claimable_unit(units.iter()), Some(1));
+        units[1].status = UnitStatus::Completed;
+        assert_eq!(claimable_unit(units.iter()), Some(2));
+        units[0].status = UnitStatus::Pending;
+        assert_eq!(claimable_unit(units.iter()), Some(0));
     }
 }

@@ -44,6 +44,12 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
                         archive_origin: None,
                     },
                     InputFile {
+                        source_set_id: "chosen".into(),
+                        relative_path: "Release.java".into(),
+                        text: "class Release { void publish() { if(!hasFindings()) releases.insert(); } }\n".into(),
+                        archive_origin: None,
+                    },
+                    InputFile {
                         source_set_id: "other".into(),
                         relative_path: "outside-scope.md".into(),
                         text: "別チームの仕様。\n".into(),
@@ -87,7 +93,7 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
     let selected = snapshot
         .files
         .iter()
-        .find(|x| x.source_set_id == "chosen")
+        .find(|x| x.relative_path == "chapter.md")
         .unwrap();
     let evidence = repo
         .evidence(
@@ -136,10 +142,29 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
         };
         let fields = (!pairs.is_empty())
             .then(|| BTreeMap::from_iter(pairs.iter().map(|&(k, v)| (k.into(), v.into()))));
-        let side = if matches!(unit.profile_id.as_str(), "technical_overview" | "use_case") {
-            Side::Implementation
+        let code = snapshot
+            .files
+            .iter()
+            .find(|x| x.relative_path == "Release.java")
+            .unwrap();
+        let impl_ref = repo
+            .evidence(
+                project,
+                &snapshot.snapshot_id,
+                ReadRequest {
+                    source_id: code.source_id.clone(),
+                    start_line: 1,
+                    end_line: 1,
+                },
+            )
+            .unwrap();
+        let (side, selected, evidence) = if matches!(
+            unit.profile_id.as_str(),
+            "technical_overview" | "use_case" | "implementation_map"
+        ) {
+            (Side::Implementation, code, &impl_ref)
         } else {
-            Side::Business
+            (Side::Business, selected, &evidence)
         };
         repo.complete_generation_unit(
             project,
@@ -151,6 +176,14 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
                 blocked_reason: None,
                 statements: vec![Statement {
                     id: "test-statement".into(),
+                    claim_evidence: if unit.profile_id == "use_case" {
+                        ["rules", "exceptions", "data", "transaction", "failure"]
+                            .into_iter()
+                            .map(|key| (key.to_owned(), vec![evidence.evidence_id.clone()]))
+                            .collect()
+                    } else {
+                        BTreeMap::new()
+                    },
                     profile_id: unit.profile_id,
                     section_id: unit.section_id,
                     text: "公開前に指摘を閉じる。".into(),
@@ -200,7 +233,7 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
     let mut zip = zip::ZipArchive::new(Cursor::new(export)).unwrap();
     let manifest: serde_json::Value =
         serde_json::from_reader(zip.by_name("delivery-manifest.json").unwrap()).unwrap();
-    assert_eq!(manifest["scope"]["indexedCount"], 1);
+    assert_eq!(manifest["scope"]["indexedCount"], 2);
     assert_eq!(
         manifest["scope"]["declaredVcsOrigins"],
         serde_json::json!([

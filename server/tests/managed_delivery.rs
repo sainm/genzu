@@ -29,6 +29,14 @@ fn build_fixture(with_hold: bool, mark: bool) -> Fixture {
     make_fixture(with_hold, mark, false)
 }
 fn make_fixture(with_hold: bool, mark: bool, studio: bool) -> Fixture {
+    make_fixture_with_rule(with_hold, mark, studio, None)
+}
+fn make_fixture_with_rule(
+    with_hold: bool,
+    mark: bool,
+    studio: bool,
+    hold_rule: Option<bool>,
+) -> Fixture {
     let dir = Scratch(std::env::temp_dir().join(format!("genzu-managed-{}", uuid::Uuid::new_v4())));
     let repo = Repository::open(dir.0.clone()).unwrap();
     let input = |p: &str, text: &str| InputFile {
@@ -44,8 +52,18 @@ fn make_fixture(with_hold: bool, mark: bool, studio: bool) -> Fixture {
                 vcs_origins: vec![],
                 excluded: Some(vec![]),
                 files: vec![
+                    input("ReleaseService.java", "class ReleaseService { @Transactional void publish(Revision v) { if (v.hasOpenFinding()) throw new Blocked(); releases.insert(v); } }\n"),
                     input("Public.md", "承認した改訂を公開する。\n"),
                     input("Unselected.md", "別件の設計。\n"),
+                    input(
+                        "src/main/resources/static/site.css",
+                        ".title { color: #123; }\n",
+                    ),
+                    input("build.gradle.kts", "plugins { java }\n"),
+                    input(
+                        "src/test/java/ReleaseTest.java",
+                        "final class ReleaseTest {}\n",
+                    ),
                 ],
             },
         )
@@ -63,6 +81,7 @@ fn make_fixture(with_hold: bool, mark: bool, studio: bool) -> Fixture {
                 case_id: None,
                 source_set_ids: vec![],
                 plan_revision: None,
+                business_document_ids: vec![],
             },
         )
     } else {
@@ -75,8 +94,16 @@ fn make_fixture(with_hold: bool, mark: bool, studio: bool) -> Fixture {
         repo.mark_managed_delivery(PROJ, &id).unwrap();
     }
     assert!(!repo.coverage(PROJ, &id).unwrap().formal_allowed);
-    repo.start_generation(PROJ, &id, StartGeneration::default())
+    let plan = repo
+        .start_generation(PROJ, &id, StartGeneration::default())
         .unwrap();
+    assert_eq!(plan.scope.unclassified_count, 0);
+    assert!(
+        plan.units
+            .iter()
+            .any(|u| u.profile_id == "implementation_map"
+                && u.source_paths.iter().any(|p| p.ends_with("site.css")))
+    );
     let evidence = |name| {
         let file = snap.files.iter().find(|f| f.relative_path == name).unwrap();
         repo.evidence(
@@ -91,7 +118,7 @@ fn make_fixture(with_hold: bool, mark: bool, studio: bool) -> Fixture {
         .unwrap()
     };
     let public = evidence("Public.md");
-    let held = evidence("Unselected.md");
+    let code = evidence("ReleaseService.java");
     let observed = |p: &str, s: &str, fields: &[(&str, &str)], text: &str| Statement {
         id: "fixture".into(),
         profile_id: p.into(),
@@ -102,12 +129,32 @@ fn make_fixture(with_hold: bool, mark: bool, studio: bool) -> Fixture {
         fields: (!fields.is_empty()).then(|| {
             BTreeMap::from_iter(fields.iter().map(|(a, b)| (a.to_string(), b.to_string())))
         }),
+        claim_evidence: if p == "use_case" {
+            ["rules", "exceptions", "data", "transaction", "failure"]
+                .into_iter()
+                .map(|key| (key.to_owned(), vec![code.evidence_id.clone()]))
+                .collect()
+        } else {
+            BTreeMap::new()
+        },
         source_refs: vec![SourceRef {
-            source_id: public.file.source_id.clone(),
+            source_id: if p == "business_rule" {
+                public.file.source_id.clone()
+            } else {
+                code.file.source_id.clone()
+            },
             start_line: 1,
             end_line: 1,
-            evidence_id: public.evidence_id.clone(),
-            side: Side::Implementation,
+            evidence_id: if p == "business_rule" {
+                public.evidence_id.clone()
+            } else {
+                code.evidence_id.clone()
+            },
+            side: if p == "business_rule" {
+                Side::Business
+            } else {
+                Side::Implementation
+            },
         }],
     };
     for _ in 0..30 {
@@ -159,9 +206,61 @@ fn make_fixture(with_hold: bool, mark: bool, studio: bool) -> Fixture {
             ),
             _ => observed(&unit.profile_id, &unit.section_id, &[], "実装の根拠"),
         }];
+        if hold_rule.is_some() && unit.profile_id == "business_rule" {
+            rows = vec![observed(
+                "business_rule",
+                &unit.section_id,
+                &[
+                    ("ruleId", "BR-PUBLISH"),
+                    ("title", "公開前の確認"),
+                    ("scope", "公開対象の設計書"),
+                    ("condition", "現行版を承認済み"),
+                    ("outcome", "公開手順へ進む"),
+                ],
+                "現行版の公開条件",
+            )];
+        }
+        if hold_rule.is_some() && unit.profile_id == "use_case" {
+            let mut unrelated = rows[0].clone();
+            unrelated.id = "unrelated".into();
+            unrelated
+                .fields
+                .as_mut()
+                .unwrap()
+                .insert("useCaseId".into(), "UC-OTHER-01".into());
+            unrelated
+                .fields
+                .as_mut()
+                .unwrap()
+                .insert("title".into(), "照会処理".into());
+            rows[0]
+                .fields
+                .as_mut()
+                .unwrap()
+                .insert("ruleIds".into(), "BR-MISSING".into());
+            let err = repo.complete_generation_unit(
+                PROJ,
+                &id,
+                CompleteUnit {
+                    unit_id: unit.unit_id.clone(),
+                    lease_id: claim.lease_id.clone().unwrap(),
+                    partial: false,
+                    blocked_reason: None,
+                    statements: rows.clone(),
+                },
+            );
+            assert!(matches!(err, Err(Error::Invalid(_))));
+            rows[0]
+                .fields
+                .as_mut()
+                .unwrap()
+                .insert("ruleIds".into(), "BR-PUBLISH".into());
+            rows.push(unrelated);
+        }
         if with_hold && unit.profile_id == "use_case" {
             rows.push(Statement {
                 id: "hold".into(),
+                claim_evidence: BTreeMap::new(),
                 profile_id: "use_case".into(),
                 section_id: "main".into(),
                 text: "UNSELECTED_PRIVATE_NARRATIVE".into(),
@@ -173,10 +272,10 @@ fn make_fixture(with_hold: bool, mark: bool, studio: bool) -> Fixture {
                 ])),
                 source_refs: vec![
                     SourceRef {
-                        source_id: held.file.source_id.clone(),
+                        source_id: code.file.source_id.clone(),
                         start_line: 1,
                         end_line: 1,
-                        evidence_id: held.evidence_id.clone(),
+                        evidence_id: code.evidence_id.clone(),
                         side: Side::Implementation,
                     },
                     SourceRef {
@@ -188,6 +287,22 @@ fn make_fixture(with_hold: bool, mark: bool, studio: bool) -> Fixture {
                     },
                 ],
             });
+        }
+        if unit.profile_id == "implementation_map" {
+            // Supporting context belongs to its own unit when no production implementation exists.
+            let f = snap
+                .files
+                .iter()
+                .find(|f| unit.source_ids.contains(&f.source_id))
+                .unwrap();
+            let proof = evidence(&f.relative_path);
+            rows[0].source_refs[0] = SourceRef {
+                source_id: f.source_id.clone(),
+                start_line: 1,
+                end_line: 1,
+                evidence_id: proof.evidence_id,
+                side: Side::Implementation,
+            };
         }
         let blocked = with_hold
             && !matches!(
@@ -223,7 +338,8 @@ fn make_fixture(with_hold: bool, mark: bool, studio: bool) -> Fixture {
                     .statements
                     .iter()
                     .map(|r| {
-                        let hold = r.status != Status::Observed;
+                        let hold = r.status != Status::Observed
+                            || (hold_rule == Some(true) && r.profile_id == "business_rule");
                         Decision {
                             statement_id: r.id.clone(),
                             decision: if hold {
@@ -377,7 +493,7 @@ fn deleted_immutable_evidence_disables_delivery_in_ui_and_api() {
     let public = snapshot
         .files
         .iter()
-        .find(|file| file.relative_path == "Public.md")
+        .find(|file| file.relative_path == "ReleaseService.java")
         .unwrap();
     std::fs::remove_file(f._dir.0.join(PROJ).join("blobs").join(&public.content_hash)).unwrap();
     let report = f.repo.coverage(PROJ, &f.id).unwrap();
@@ -436,4 +552,210 @@ fn studio_requires_independent_inventory_before_formal_issue() {
     assert!(read(&mut zip, "delivery-manifest.json").contains("業務一覧 2026"));
     check.basis = "差替".into();
     assert!(f.repo.attest_discovery(PROJ, &f.id, check).is_err());
+}
+
+#[test]
+fn reviewed_case_cannot_ship_with_deferred_rule_but_another_case_can() {
+    let f = make_fixture_with_rule(false, true, false, Some(true));
+    let coverage = f.repo.coverage(PROJ, &f.id).unwrap();
+    assert!(!coverage.formal_allowed, "{:?}", coverage.reasons);
+    assert!(coverage.limited_allowed);
+    let row = coverage
+        .rows
+        .iter()
+        .find(|r| r.use_case_id.as_deref() == Some("UC-PUB-01"))
+        .unwrap();
+    assert_eq!(row.status, "confirmed");
+    assert_eq!(row.pending_rule_ids, ["BR-PUBLISH"]);
+    assert!(
+        f.repo
+            .delivery(PROJ, &f.id, f.reviewed, OutputKind::Handoff, None)
+            .is_err()
+    );
+    assert!(
+        f.repo
+            .delivery(PROJ, &f.id, f.reviewed, OutputKind::Draft, None)
+            .is_ok()
+    );
+    assert!(
+        f.repo
+            .limited_delivery(PROJ, &f.id, f.reviewed, vec!["UC-PUB-01".into()])
+            .is_err()
+    );
+    assert!(
+        f.repo
+            .limited_delivery(PROJ, &f.id, f.reviewed, vec!["UC-OTHER-01".into()])
+            .is_ok()
+    );
+}
+
+#[test]
+fn confirmed_linked_rule_is_in_both_formal_and_limited_packages() {
+    let f = make_fixture_with_rule(false, true, false, Some(false));
+    let coverage = f.repo.coverage(PROJ, &f.id).unwrap();
+    assert!(coverage.formal_allowed, "{:?}", coverage.reasons);
+    let formal = f
+        .repo
+        .delivery(PROJ, &f.id, f.reviewed, OutputKind::Handoff, None)
+        .unwrap();
+    let limited = f
+        .repo
+        .limited_delivery(PROJ, &f.id, f.reviewed, vec!["UC-PUB-01".into()])
+        .unwrap();
+    for bytes in [formal, limited] {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let business = read(&mut zip, "business-spec.md");
+        assert!(business.contains("BR-PUBLISH"));
+        assert!(business.contains("公開前の確認"));
+        assert!(read(&mut zip, "technical-design.md").contains("BR-PUBLISH"));
+    }
+}
+
+#[test]
+fn pre_claim_review_stays_readable_but_cannot_authorize_a_new_delivery() {
+    let f = make_fixture(false, false, true);
+    let path = f
+        ._dir
+        .0
+        .join(PROJ)
+        .join("workflow")
+        .join(&f.id)
+        .join(f.reviewed.to_string());
+    // Simulate a persisted pre-claim event, retaining its old human decision.
+    let mut event: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let row = event["view"]["draft"]["statements"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["profileId"] == "use_case")
+        .unwrap();
+    assert!(
+        row.as_object_mut()
+            .unwrap()
+            .remove("claimEvidence")
+            .is_some()
+    );
+    std::fs::write(path, serde_json::to_vec(&event).unwrap()).unwrap();
+    let reopened = Repository::open(f._dir.0.clone()).unwrap();
+    let report = reopened.coverage(PROJ, &f.id).unwrap();
+    assert!(!report.formal_allowed && !report.limited_allowed);
+    let case = report
+        .rows
+        .iter()
+        .find(|r| r.use_case_id.is_some())
+        .unwrap();
+    assert_eq!(case.status, "unresolved");
+    assert!(case.claim_issue.is_some());
+    assert!(
+        reopened
+            .limited_delivery(PROJ, &f.id, f.reviewed, vec!["UC-PUB-01".into()])
+            .is_err()
+    );
+    assert!(
+        reopened
+            .delivery(PROJ, &f.id, f.reviewed, OutputKind::Handoff, None)
+            .is_err()
+    );
+    let draft = reopened
+        .delivery(PROJ, &f.id, f.reviewed, OutputKind::Draft, None)
+        .unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(draft)).unwrap();
+    assert!(read(&mut zip, "business-spec.md").contains("項目別根拠の再照合が必要"));
+}
+
+#[test]
+fn a_reference_document_cannot_be_promoted_by_revising_the_use_case() {
+    let f = make_fixture(false, false, true);
+    let reopened = f
+        .repo
+        .end_or_reopen(
+            PROJ,
+            &f.id,
+            Change {
+                expected_revision: f.reviewed,
+                idempotency_key: "reopen-role-test".into(),
+            },
+            true,
+        )
+        .unwrap();
+    let snap = f.repo.snapshot(PROJ, &reopened.snapshot_id).unwrap();
+    let mut rows = reopened.draft.unwrap().statements;
+    let index = rows
+        .iter()
+        .position(|s| s.profile_id == "use_case")
+        .unwrap();
+    let reference = |name: &str, side: Side| {
+        let proof = f
+            .repo
+            .evidence(
+                PROJ,
+                &snap.snapshot_id,
+                ReadRequest {
+                    source_id: snap
+                        .files
+                        .iter()
+                        .find(|f| f.relative_path == name)
+                        .unwrap()
+                        .source_id
+                        .clone(),
+                    start_line: 1,
+                    end_line: 1,
+                },
+            )
+            .unwrap();
+        SourceRef {
+            source_id: proof.file.source_id,
+            start_line: 1,
+            end_line: 1,
+            side,
+            evidence_id: proof.evidence_id,
+        }
+    };
+    let update = |key: &str, statements: Vec<Statement>| {
+        f.repo.submit(
+            PROJ,
+            &f.id,
+            genzu::workflow::Submit {
+                expected_revision: reopened.revision,
+                idempotency_key: key.into(),
+                statements,
+            },
+            None,
+        )
+    };
+    let doc = reference("Public.md", Side::Business);
+    let test = reference("src/test/java/ReleaseTest.java", Side::Implementation);
+    let mut synthetic = rows.clone();
+    synthetic[index].source_refs.push(test.clone());
+    synthetic[index]
+        .claim_evidence
+        .insert("failure".into(), vec![test.evidence_id]);
+    assert!(matches!(
+        update("test-alone", synthetic),
+        Err(Error::Invalid(_))
+    ));
+    rows[index]
+        .fields
+        .as_mut()
+        .unwrap()
+        .insert("businessBasis".into(), "documented".into());
+    rows[index].source_refs.push(doc.clone());
+    rows[index]
+        .claim_evidence
+        .get_mut("rules")
+        .unwrap()
+        .push(doc.evidence_id);
+    assert!(matches!(
+        update("reference-is-not-authority", rows.clone()),
+        Err(Error::Invalid(_))
+    ));
+    rows[index]
+        .fields
+        .as_mut()
+        .unwrap()
+        .insert("businessBasis".into(), "implementation".into());
+    let revised = update("observe-implementation", rows).unwrap();
+    assert_eq!(revised.state, genzu::workflow::State::ReviewReady);
+    assert!(!f.repo.coverage(PROJ, &f.id).unwrap().limited_allowed);
 }

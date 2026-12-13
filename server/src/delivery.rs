@@ -71,13 +71,16 @@ impl Repository {
             .is_some_and(|d| d.origin == Origin::Generated)
         {
             let g = self.generation(project, run_id)?;
-            if g.snapshot_id != view.snapshot_id || g.workflow_revision.is_none() {
+            if g.snapshot_id != view.snapshot_id
+                || g.workflow_revision.is_none_or(|issued| issued > revision)
+            {
                 return Err(Error::Conflict);
             }
             Some(g)
         } else {
             None
         };
+        let policy = self.claim_policy(project, run_id, &view.snapshot_id)?;
         let scope_report = if !managed {
             None
         } else if kind == OutputKind::Handoff {
@@ -87,7 +90,7 @@ impl Repository {
             }
             Some(current)
         } else {
-            Some(coverage::report(&view, plan.as_ref(), true))
+            Some(coverage::report(&view, plan.as_ref(), true, &policy))
         };
         let delivery_scope = if let Some(report) = &scope_report {
             if kind == OutputKind::Handoff && selected.is_none() && !report.formal_allowed {
@@ -103,9 +106,11 @@ impl Repository {
             let included = if let Some(ids) = &selected {
                 if !report.limited_allowed
                     || ids.iter().any(|id| {
-                        !cases
-                            .iter()
-                            .any(|r| r.use_case_id.as_ref() == Some(id) && r.status == "confirmed")
+                        !cases.iter().any(|r| {
+                            r.use_case_id.as_ref() == Some(id)
+                                && r.status == "confirmed"
+                                && r.pending_rule_ids.is_empty()
+                        })
                     })
                 {
                     return Err(Error::Invalid(
@@ -205,7 +210,17 @@ impl Repository {
             source_set_ids: g.scope.source_set_ids,
             indexed_count: g.scope.indexed_count,
             excluded_count: g.scope.excluded_count,
-            unclassified_count: g.scope.unclassified_count,
+            // A historical draft may predate file decisions in the same epoch.
+            unclassified_count: g.review_control.as_ref().map_or(
+                g.scope.unclassified_count,
+                |status| {
+                    status
+                        .sources
+                        .len()
+                        .saturating_sub(view.file_dispositions.len())
+                },
+            ),
+            file_dispositions: view.file_dispositions.clone(),
             planned_profiles: g.planned_profiles,
             completed_units: g
                 .units
@@ -304,23 +319,46 @@ impl Repository {
             .flat_map(crate::generation::case_rule_ids)
             .map(str::to_owned)
             .collect();
-        for id in &relevant_rules {
-            let Some(rule) = draft
+        // Only eligible use cases may ship, even on the legacy export route.
+        // The coverage endpoint uses this same rule-review predicate.
+        if kind == OutputKind::Handoff {
+            let confirmed_rules =
+                coverage::confirmed_rule_ids(&draft.statements, view.review.as_ref());
+            let confirmed_statements = view
+                .review
+                .iter()
+                .flat_map(|r| &r.decisions)
+                .filter(|d| d.decision == DecisionKind::Confirmed)
+                .map(|d| d.statement_id.as_str())
+                .collect::<BTreeSet<_>>();
+            for s in &draft.statements {
+                if confirmed_statements.contains(s.id.as_str())
+                    && (managed || s.profile_id == "use_case")
+                    && selected.as_ref().is_none_or(|ids| {
+                        is_selected(s, ids)
+                            || matches!(
+                                s.profile_id.as_str(),
+                                "technical_overview" | "book_overview"
+                            )
+                            || crate::generation::business_rule_id(s)
+                                .is_some_and(|id| relevant_rules.contains(id))
+                    })
+                {
+                    policy.validate(s)?;
+                }
+            }
+            if draft
                 .statements
                 .iter()
-                .find(|s| crate::generation::business_rule_id(s) == Some(id.as_str()))
-            else {
-                return Err(Error::Invalid("限定交付の共通ルール参照が不明です"));
-            };
-            if rule.source_refs.is_empty()
-                || !view.review.as_ref().is_some_and(|r| {
-                    r.decisions
-                        .iter()
-                        .any(|d| d.statement_id == rule.id && d.decision == DecisionKind::Confirmed)
+                .filter(|s| {
+                    s.profile_id == "use_case"
+                        && confirmed_statements.contains(s.id.as_str())
+                        && selected.as_ref().is_none_or(|ids| is_selected(s, ids))
                 })
+                .any(|s| !coverage::pending_rule_ids(s, &confirmed_rules).is_empty())
             {
                 return Err(Error::Invalid(
-                    "限定交付の対象用例に必要な共通ルールを確認してください",
+                    "交付対象の用例に必要な共通ルールを確認してください",
                 ));
             }
         }
@@ -350,6 +388,13 @@ impl Repository {
                     )
                 };
                 citations.push(CitationRow {
+                    source_role: policy.role(&e.file.source_id).label(),
+                    claim_fields: s
+                        .claim_evidence
+                        .iter()
+                        .filter(|(_, ids)| ids.contains(&r.evidence_id))
+                        .map(|(field, _)| field.clone())
+                        .collect(),
                     evidence_id: e.evidence_id,
                     statement_id: s.id.clone(),
                     side: match r.side {
@@ -366,13 +411,24 @@ impl Repository {
                     locator,
                 });
             }
+            let mut fields = s.fields.clone().unwrap_or_default();
+            // An old draft may contain an unchecked documented assertion. It
+            // remains readable, without turning that label into a verified fact.
+            if s.profile_id == "use_case"
+                && (policy.validate(&s).is_err() || s.status != Status::Observed)
+            {
+                fields.insert(
+                    "businessBasis".into(),
+                    "未確認（資料区分または項目別根拠の再照合が必要）".into(),
+                );
+            }
             statements.push(StatementRow {
                 id: s.id,
                 profile_id: s.profile_id,
                 section_id: s.section_id,
                 text: s.text,
                 reason: s.reason,
-                fields: s.fields.unwrap_or_default(),
+                fields,
                 status: match s.status {
                     Status::Observed => "observed",
                     Status::Candidate => "candidate",

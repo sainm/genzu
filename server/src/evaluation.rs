@@ -1,5 +1,7 @@
 //! Evaluate the original assembled draft. Labels supplied by a client are
 //! declarations, not proof that a model authored a submission.
+mod blind;
+
 use crate::{
     Error, Repository, Result, digest,
     workflow::{Origin, Status},
@@ -32,8 +34,23 @@ struct Proof {
     contains: String,
 }
 #[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Request {
+    Single(Single),
+    Blind(blind::Attempt),
+    Record(Record),
+}
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Request {
+pub struct Record {
+    record_id: String,
+    revision: u64,
+    review: Review,
+    reading: Option<blind::Reading>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Single {
     revision: u64,
     use_case_id: String,
     client: String,
@@ -100,8 +117,36 @@ pub fn sample() -> Result<Rubric> {
     serde_json::from_str(include_str!("../../eval/shirube-publication.json"))
         .map_err(|_| Error::Unavailable)
 }
+fn match_quotes<'a>(
+    targets: &'a [Proof],
+    proofs: &[crate::Evidence],
+) -> Result<(Vec<Value>, Vec<&'a Proof>)> {
+    let mut hits = vec![];
+    let mut absent = vec![];
+    for target in targets {
+        if let Some(e) = proofs.iter().find(|e| {
+            (e.file.relative_path == target.path
+                || e.file.relative_path.ends_with(&format!("/{}", target.path)))
+                && e.excerpt.contains(&target.contains)
+        }) {
+            let start = e.excerpt.find(&target.contains).ok_or(Error::Unavailable)?;
+            let matched_line = e.start_line + e.excerpt[..start].matches('\n').count();
+            hits.push(json!({"matchLine":matched_line,"evidenceId":e.evidence_id,"sourceId":e.file.source_id,"path":e.file.relative_path,"startLine":e.start_line,"endLine":e.end_line}));
+        } else {
+            absent.push(target)
+        }
+    }
+    Ok((hits, absent))
+}
 impl Repository {
     pub fn evaluate(&self, p: &str, id: &str, req: Request) -> Result<Value> {
+        match req {
+            Request::Single(input) => self.single(p, id, input),
+            Request::Blind(input) => self.blind(p, id, input),
+            Request::Record(input) => self.record_evaluation(p, id, input),
+        }
+    }
+    fn single(&self, p: &str, id: &str, req: Single) -> Result<Value> {
         check_rubric(&req.rubric)?;
         let live = req.mode == "live";
         if !matches!(req.mode.as_str(), "fixture" | "live")
@@ -177,21 +222,7 @@ impl Repository {
                 .iter()
                 .filter(|k| fields.get(*k).is_none_or(|s| s.trim().is_empty()))
                 .collect();
-            let mut hits = vec![];
-            let mut absent = vec![];
-            for target in &c.proofs {
-                if let Some(e) = proofs.iter().find(|e| {
-                    (e.file.relative_path == target.path
-                        || e.file.relative_path.ends_with(&format!("/{}", target.path)))
-                        && e.excerpt.contains(&target.contains)
-                }) {
-                    let start = e.excerpt.find(&target.contains).ok_or(Error::Unavailable)?;
-                    let matched_line = e.start_line + e.excerpt[..start].matches('\n').count();
-                    hits.push(json!({"matchLine":matched_line,"evidenceId":e.evidence_id,"sourceId":e.file.source_id,"path":e.file.relative_path,"startLine":e.start_line,"endLine":e.end_line}));
-                } else {
-                    absent.push(target)
-                }
-            }
+            let (hits, absent) = match_quotes(&c.proofs, &proofs)?;
             let ok = row.status == Status::Observed
                 && missing.is_empty()
                 && missing_fields.is_empty()
@@ -235,9 +266,19 @@ impl Repository {
             "rubric":req.rubric,"checks":rows,"passed":passed,"total":rows.len(),"mechanicalPass":all,
             "semanticAcceptance":status,"review":req.review,"observed":row.status==Status::Observed});
         report["evaluatedFields"] = json!(fields);
-        let record = hash(report.clone());
+        self.persist_evaluation(p, id, req.revision, report)
+    }
+
+    fn persist_evaluation(
+        &self,
+        p: &str,
+        id: &str,
+        revision: u64,
+        mut report: Value,
+    ) -> Result<Value> {
+        let record = digest(report.to_string());
         report["recordId"] = json!(record);
-        if self.workflow(p, id)?.revision != req.revision {
+        if self.workflow(p, id)?.revision != revision {
             return Err(Error::Conflict);
         }
         crate::write_json(
@@ -246,8 +287,79 @@ impl Repository {
         )?;
         Ok(report)
     }
+
+    fn load_evaluation(&self, p: &str, id: &str, record: &str) -> Result<Value> {
+        crate::hash_id(record)?;
+        let mut r: Value =
+            crate::read_json(&self.project(p)?.join("evaluations").join(id).join(record))?;
+        if r["runId"] != id || r["recordId"] != record {
+            return Err(Error::Unavailable);
+        }
+        r.as_object_mut()
+            .ok_or(Error::Unavailable)?
+            .remove("recordId");
+        if digest(r.to_string()) != record {
+            return Err(Error::Unavailable);
+        }
+        r["recordId"] = json!(record);
+        Ok(r)
+    }
+
+    // Review an immutable server record; a near-limit rubric must not displace
+    // human decisions in the POST body. Never accept client-reported scores.
+    fn record_evaluation(&self, p: &str, id: &str, input: Record) -> Result<Value> {
+        if self.workflow(p, id)?.revision != input.revision {
+            return Err(Error::Conflict);
+        }
+        let mut r = self.load_evaluation(p, id, &input.record_id)?;
+        let review = &input.review;
+        if r["revision"] != input.revision
+            || r["mode"] != "live"
+            || r["semanticAcceptance"] != "pending_review"
+            || r["evaluationId"] != review.evaluation_id
+        {
+            return Err(Error::Conflict);
+        }
+        let checks = r["checks"].as_array().ok_or(Error::Unavailable)?;
+        if !review.trace_verified
+            || !valid(&review.reviewer)
+            || review.decisions.len() != checks.len()
+            || checks.iter().any(|c| {
+                c["id"]
+                    .as_str()
+                    .and_then(|key| review.decisions.get(key))
+                    .is_none_or(|d| !valid(&d.reason))
+            })
+        {
+            return Err(Error::Invalid(
+                "実行記録を照合し、全項目に判定と理由を記録してください",
+            ));
+        }
+        let mut accepted =
+            r["mechanicalPass"] == true && review.decisions.values().all(|d| d.accepted);
+        match (r.get("suiteId"), input.reading) {
+            (Some(_), Some(reading)) => {
+                accepted &= reading.accepted(&r)?;
+                r["reading"] = json!(reading);
+            }
+            (None, None) => {}
+            _ => {
+                return Err(Error::Invalid(
+                    "双冊評価では業務・技術それぞれの読解結果が必要です",
+                ));
+            }
+        }
+        r["semanticAcceptance"] = json!(if accepted { "accepted" } else { "rejected" });
+        r["review"] = json!(review);
+        r["gradedRecordId"] = json!(input.record_id);
+        r.as_object_mut()
+            .ok_or(Error::Unavailable)?
+            .remove("recordId");
+        self.persist_evaluation(p, id, input.revision, r)
+    }
+
     pub fn evaluations(&self, p: &str, id: &str) -> Result<Value> {
-        self.run(p, id)?;
+        let run = self.run(p, id)?;
         let root = self.project(p)?.join("evaluations").join(id);
         let mut history = Vec::new();
         if root.is_dir() {
@@ -257,20 +369,10 @@ impl Repository {
                 if crate::hash_id(&name).is_err() {
                     continue;
                 }
-                let mut r: Value = crate::read_json(&file.path())?;
-                if r["runId"] != id || r["recordId"] != name {
-                    return Err(Error::Unavailable);
-                }
-                r.as_object_mut()
-                    .ok_or(Error::Unavailable)?
-                    .remove("recordId");
-                if digest(r.to_string()) != name {
-                    return Err(Error::Unavailable);
-                }
-                r["recordId"] = json!(name);
-                history.push(r);
+                history.push(self.load_evaluation(p, id, &name)?);
             }
         }
-        Ok(json!({"example":sample()?,"history":history}))
+        let blind = blind::eligible(&self.snapshot(p, &run.input.snapshot_id)?)?;
+        Ok(json!({"example":sample()?,"history":history,"blindSuite":blind}))
     }
 }

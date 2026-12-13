@@ -1,4 +1,5 @@
-//! A deliberately small Java/Thymeleaf trace matcher; source is never executed.
+//! Bounded Java call paths seeded by literal MVC, Struts and batch declarations.
+//! A typed lexical call is a navigation candidate, never a runtime observation.
 use super::{
     Anchor, FileMeta, MAX_ANCHORS, MAX_LINES, MAX_LINKS, Match, Structure, attribute, digest,
     qualified_java, tag_end,
@@ -148,9 +149,11 @@ struct Method {
     name: String,
     span: Option<Span>,
     route: Option<(String, String)>,
+    batch: Option<&'static str>,
+    declaration: Option<Span>,
     view: Option<String>,
     calls: Vec<(Option<String>, String)>,
-    sql: Vec<(Span, String)>,
+    sql: Vec<(Span, Option<String>, Option<&'static str>)>,
     params: Vec<(Span, String)>,
 }
 fn annotation<'a>(t: &'a [Token], names: &[&str]) -> Option<(&'a str, &'a str)> {
@@ -198,14 +201,52 @@ fn annotation<'a>(t: &'a [Token], names: &[&str]) -> Option<(&'a str, &'a str)> 
     hit
 }
 
+fn annotated(t: &[Token], name: &str) -> bool {
+    t.windows(2)
+        .any(|pair| pair[0].text == "@" && pair[1].text == name)
+}
+
+fn imported(imports: &[String], fqn: &str) -> bool {
+    imports
+        .iter()
+        .any(|q| q == fqn || q.strip_suffix(".*") == fqn.rsplit_once('.').map(|x| x.0))
+}
+
+// Field injection and constructor injection have the same lexical type;
+// deliberately skip generics, initializer expressions and multiple declarators.
+fn field(segment: &[Token]) -> Option<(&str, &str)> {
+    let [head @ .., ty, name] = segment else {
+        return None;
+    };
+    let mut i = 0;
+    while i < head.len() {
+        if sym(head, i, "@") && head.get(i + 1).is_some_and(ident) {
+            i += 2;
+        } else if matches!(
+            head[i].text.as_str(),
+            "private" | "protected" | "public" | "final" | "transient"
+        ) {
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    (ident(ty) && ident(name)).then_some((&ty.text, &name.text))
+}
+
 fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
     let t = tokens(source)?;
     let p = pairs(&t)?;
-    // Sole top-level class with a simple, concrete declaration (no hierarchy).
-    let at = t.iter().position(|v| v.text == "class" && !v.literal)?;
+    // Permit a Struts base class or Tasklet interface without inferring
+    // inherited methods, implementations, dispatch or dependency injection.
+    let at = (0..t.len()).find(|&i| sym(&t, i, "class") && (i == 0 || !sym(&t, i - 1, ".")))?;
     let class = t.get(at + 1).filter(|v| ident(v))?;
-    if !sym(&t, at + 2, "{")
-        || p[at + 2] + 1 != t.len()
+    let brace = (at + 2..t.len()).find(|&i| sym(&t, i, "{"))?;
+    let parents = &t[at + 2..brace];
+    if !parents
+        .iter()
+        .all(|v| ident(v) || matches!(v.text.as_str(), "." | ","))
+        || p[brace] + 1 != t.len()
         || file.relative_path.rsplit('/').next()?.strip_suffix(".java") != Some(class.text.as_str())
     {
         return None;
@@ -233,15 +274,28 @@ fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
     if class_annot.iter().any(|x| x.text == "abstract") {
         return None;
     }
-    let controller = imports
-        .iter()
-        .any(|s| s == "org.springframework.stereotype.Controller")
-        && class_annot
-            .windows(2)
-            .any(|x| x[0].text == "@" && x[1].text == "Controller");
-    let mvc = imports
-        .iter()
-        .any(|s| s.starts_with("org.springframework.web.bind.annotation."));
+    let rest = annotated(class_annot, "RestController")
+        && imported(
+            &imports,
+            "org.springframework.web.bind.annotation.RestController",
+        );
+    let controller = rest
+        || (annotated(class_annot, "Controller")
+            && imported(&imports, "org.springframework.stereotype.Controller"));
+    let scheduled = imported(
+        &imports,
+        "org.springframework.scheduling.annotation.Scheduled",
+    );
+    let tasklet = imported(
+        &imports,
+        "org.springframework.batch.core.step.tasklet.Tasklet",
+    ) && parents
+        .windows(2)
+        .any(|w| matches!(w[0].text.as_str(), "implements" | ",") && w[1].text == "Tasklet");
+    let runner = imported(&imports, "org.springframework.boot.CommandLineRunner")
+        && parents.windows(2).any(|w| {
+            matches!(w[0].text.as_str(), "implements" | ",") && w[1].text == "CommandLineRunner"
+        });
     let prefix = if class_annot
         .windows(2)
         .any(|x| x[0].text == "@" && x[1].text == "RequestMapping")
@@ -261,30 +315,16 @@ fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
         methods: Vec::new(),
     };
     let mut bodies = Vec::new();
-    let mut cursor = at + 3;
+    let mut cursor = brace + 1;
     let mut from = cursor;
-    while cursor < p[at + 2] {
+    while cursor < p[brace] {
         if sym(&t, cursor, "(") || sym(&t, cursor, "[") {
             cursor = p[cursor] + 1;
             continue;
         }
         if sym(&t, cursor, ";") {
-            let segment = &t[from..cursor];
-            if segment.len() >= 3
-                && segment[..segment.len() - 2].iter().all(|v| {
-                    matches!(
-                        v.text.as_str(),
-                        "private" | "public" | "protected" | "final"
-                    )
-                })
-                && segment[..segment.len() - 2]
-                    .iter()
-                    .any(|v| v.text == "final")
-                && let [ty, name] = &segment[segment.len() - 2..]
-                && ident(ty)
-                && ident(name)
-            {
-                java.field_types.insert(name.text.clone(), ty.text.clone());
+            if let Some((ty, name)) = field(&t[from..cursor]) {
+                java.field_types.insert(name.into(), ty.into());
             }
             cursor += 1;
             from = cursor;
@@ -304,7 +344,7 @@ fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
                 if open >= from + 2
                     && ident(&t[open - 1])
                     && t[open - 1].text != class.text
-                    && !t[from..open - 1].iter().any(|x| x.text == "=")
+                    && !t[from..open - 1].iter().any(|x| x.text == "new")
                 {
                     bodies.push((from, open, args_end, cursor, end));
                 }
@@ -316,11 +356,34 @@ fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
         cursor += 1;
     }
     for (from, open, args_end, body, end) in bodies {
-        let mapped = controller && mvc && prefix.is_some();
         let annotations = &t[from..open - 1];
-        let route = if mapped {
-            annotation(annotations, &["GetMapping", "PostMapping"]).and_then(|(method, path)| {
-                if !path.is_empty() && !valid_route(path) {
+        let batch = if scheduled && annotated(annotations, "Scheduled") && open + 1 == args_end {
+            Some("@Scheduled")
+        } else if tasklet && t[open - 1].text == "execute" {
+            Some("Tasklet.execute")
+        } else if runner && t[open - 1].text == "run" {
+            Some("CommandLineRunner.run")
+        } else {
+            None
+        };
+        let route = if controller {
+            annotation(
+                annotations,
+                &[
+                    "GetMapping",
+                    "PostMapping",
+                    "DeleteMapping",
+                    "PatchMapping",
+                    "PutMapping",
+                    "RequestMapping",
+                ],
+            )
+            .and_then(|(method, path)| {
+                if !imported(
+                    &java.imports,
+                    &format!("org.springframework.web.bind.annotation.{method}"),
+                ) || !path.is_empty() && !valid_route(path)
+                {
                     return None;
                 }
                 let prefix = prefix?;
@@ -331,12 +394,11 @@ fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
                     merged
                 };
                 Some((
-                    if method == "GetMapping" {
-                        "GET"
+                    if method == "RequestMapping" {
+                        "ANY".to_owned()
                     } else {
-                        "POST"
-                    }
-                    .into(),
+                        method.strip_suffix("Mapping")?.to_ascii_uppercase()
+                    },
                     route,
                 ))
             })
@@ -344,7 +406,8 @@ fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
             None
         };
         let returns: Vec<_> = (body + 1..end).filter(|&i| sym(&t, i, "return")).collect();
-        let view = if route.as_ref().is_some_and(|r| r.0 == "GET")
+        let view = if !rest
+            && route.as_ref().is_some_and(|r| r.0 == "GET")
             && !annotations.iter().any(|a| a.text == "ResponseBody")
             && !class_annot.iter().any(|a| a.text == "ResponseBody")
             && let [i] = returns.as_slice()
@@ -404,15 +467,32 @@ fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
                     .any(|q| q == "org.springframework.jdbc.core.JdbcTemplate")
                 && matches!(
                     called.as_str(),
-                    "update" | "execute" | "query" | "queryForObject"
+                    "update"
+                        | "execute"
+                        | "query"
+                        | "queryForObject"
+                        | "queryForList"
+                        | "queryForMap"
+                        | "batchUpdate"
                 )
-                && let Some(arg) = t.get(i + 2)
-                && let Some(sql_text) = literal(arg)
-                && (sym(&t, i + 3, ",") || sym(&t, i + 3, ")"))
-                && let Some(table) = sql_table(sql_text)
-                && let Some(span) = Span::new(&t[i - 2], arg)
             {
-                sql.push((span, table));
+                let arg = &t[i + 2];
+                let Some(span) = Span::new(&t[i - 2], arg) else {
+                    continue;
+                };
+                let unresolved = if let Some(text) = literal(arg)
+                    && (sym(&t, i + 3, ",") || sym(&t, i + 3, ")"))
+                {
+                    super::persistence::sql_targets(text, false, |_, table, access| {
+                        sql.push((span.clone(), Some(table.to_ascii_lowercase()), access));
+                    })
+                } else {
+                    true
+                };
+                if unresolved {
+                    sql.push((span, None, None));
+                }
+                continue;
             }
             calls.push((receiver, called));
         }
@@ -420,6 +500,8 @@ fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
             name: t[open - 1].text.clone(),
             span: Span::new(&t[from], &t[end]),
             route,
+            batch,
+            declaration: Span::new(&t[from], &t[open - 1]),
             view,
             calls,
             sql,
@@ -471,27 +553,6 @@ fn annotation_name<'a>(s: &'a [Token], index: usize, default: &'a str) -> Option
     Some(if val.is_empty() { default } else { val })
 }
 
-fn sql_table(sql: &str) -> Option<String> {
-    let mut words = sql
-        .trim()
-        .split(|c: char| c.is_ascii_whitespace() || c == '(')
-        .filter(|s| !s.is_empty());
-    let verb = words.next()?.to_ascii_uppercase();
-    let table = match verb.as_str() {
-        "INSERT" if words.next()?.eq_ignore_ascii_case("INTO") => words.next()?,
-        "DELETE" if words.next()?.eq_ignore_ascii_case("FROM") => words.next()?,
-        "UPDATE" => words.next()?,
-        "SELECT"
-            if !sql.contains(['\'', '"', ';']) && !sql.contains("--") && !sql.contains("/*") =>
-        {
-            words
-                .find(|s| s.eq_ignore_ascii_case("FROM"))
-                .and_then(|_| words.next())?
-        }
-        _ => return None,
-    };
-    qualified_java(table).then(|| table.to_ascii_lowercase())
-}
 fn safe_view(s: &str) -> bool {
     !s.is_empty()
         && s.len() < 200
@@ -663,7 +724,7 @@ impl Trace {
     }
 
     pub(super) fn finish(&self, output: &mut Structure) {
-        if output.truncated || self.templates.is_empty() {
+        if output.truncated {
             return;
         }
         let mut by_class: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
@@ -780,6 +841,127 @@ impl Trace {
                 }
             }
         }
+        // Use the same verb, module and source-set constraints for JSP and
+        // Thymeleaf. Arbitrary EL, relative paths and method overrides are not
+        // interpreted. JSP forms outside a web module remain separate.
+        let jsp_routes: Vec<_> = output
+            .anchors
+            .iter()
+            .filter(|a| a.kind == "jsp_form_action")
+            .filter_map(|a| {
+                let key = (
+                    a.source_set_id.clone(),
+                    module(&a.relative_path, "src/main/webapp")?,
+                    a.related_value.clone()?,
+                    a.value.clone()?,
+                );
+                Some((a.anchor_id.clone(), route_index.get(&key)?))
+            })
+            .collect();
+        for (src, routes) in jsp_routes {
+            if let [key] = routes.as_slice()
+                && let Some(dst) = self.method_node(output, &mut method_nodes, *key)
+            {
+                link(output, &src, &dst, "jsp_form_route");
+                queue.push_back((*key, 0));
+            } else {
+                gap(output, &src, "jsp_form_route", routes.len() > 1);
+            }
+        }
+
+        // Seed direct routes as well: an API-only service has no Thymeleaf
+        // page. Link each declaration to its own method, never to every
+        // method in the class or to another handler with the same path.
+        for (c, j) in self.java.iter().enumerate() {
+            for (m, method) in j.methods.iter().enumerate() {
+                let Some(declaration) = method.declaration.as_ref() else {
+                    continue;
+                };
+                let entry = if let Some((verb, path)) = &method.route {
+                    (
+                        "spring_route_entry",
+                        format!("{verb} {path}"),
+                        "spring_handler",
+                    )
+                } else if let Some(batch) = method.batch {
+                    (
+                        "java_batch_entry",
+                        format!("{batch} — {}#{}", j.name, method.name),
+                        "batch_handler",
+                    )
+                } else {
+                    continue;
+                };
+                let Some(src) = push(
+                    output,
+                    "spring",
+                    &j.file,
+                    declaration,
+                    entry.0,
+                    Some(entry.1),
+                    None,
+                ) else {
+                    return;
+                };
+                if let Some(dst) = self.method_node(output, &mut method_nodes, (c, m)) {
+                    link(output, &src, &dst, entry.2);
+                    queue.push_back(((c, m), 0));
+                } else {
+                    gap(output, &src, entry.2, false);
+                }
+            }
+        }
+
+        // Only explicitly mapped action classes, not every class named
+        // *Action. Treat overloaded/inherited dispatch as unresolved.
+        let actions: BTreeSet<_> = output
+            .links
+            .iter()
+            .filter(|e| e.kind == "declared_action_class")
+            .map(|e| e.to_anchor_id.as_str())
+            .collect();
+        let mut mapped = Vec::new();
+        let mut persistence = BTreeMap::new();
+        for a in &output.anchors {
+            let Some(value) = &a.value else { continue };
+            if actions.contains(a.anchor_id.as_str()) {
+                mapped.push((a.anchor_id.clone(), a.source_set_id.clone(), value.clone()));
+            }
+            if matches!(
+                a.kind,
+                "jpa_method" | "jpa_query" | "mybatis_method" | "mybatis_annotation"
+            ) {
+                persistence
+                    .entry((a.source_set_id.clone(), value.clone()))
+                    .or_insert_with(Vec::new)
+                    .push(a.anchor_id.clone());
+            }
+        }
+        for (src, group, action) in mapped {
+            let Some([c]) = by_class
+                .get(&(group.as_str(), action.as_str()))
+                .map(Vec::as_slice)
+            else {
+                gap(output, &src, "struts_handler", false);
+                continue;
+            };
+            let mut targets = self.java[*c]
+                .methods
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| matches!(m.name.as_str(), "execute" | "perform"));
+            let first = targets.next();
+            if let Some((m, _)) = first
+                && targets.next().is_none()
+                && let Some(dst) = self.method_node(output, &mut method_nodes, (*c, m))
+            {
+                link(output, &src, &dst, "struts_handler");
+                queue.push_back(((*c, m), 0));
+            } else {
+                gap(output, &src, "struts_handler", first.is_some());
+            }
+        }
+
         let mut seen = BTreeSet::new();
         let mut visited_sql = BTreeMap::new();
         while let Some((key, depth)) = queue.pop_front() {
@@ -810,13 +992,30 @@ impl Trace {
                             [] => format!("{}.{ty}", j.package),
                             _ => continue,
                         };
-                        let Some([id]) = by_class
+                        let classes = by_class
                             .get(&(j.file.source_set_id.as_str(), fqn.as_str()))
                             .map(Vec::as_slice)
-                        else {
-                            continue;
-                        };
-                        *id
+                            .unwrap_or_default();
+                        let declarations = persistence
+                            .get(&(j.file.source_set_id.clone(), format!("{fqn}.{name}")))
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        match (classes, declarations) {
+                            ([id], []) => *id,
+                            ([], [dst]) => {
+                                link(output, &src, dst, "java_persistence_call");
+                                continue;
+                            }
+                            _ => {
+                                gap(
+                                    output,
+                                    &src,
+                                    "java_typed_call",
+                                    !classes.is_empty() || !declarations.is_empty(),
+                                );
+                                continue;
+                            }
+                        }
                     } else {
                         key.0
                     };
@@ -826,9 +1025,13 @@ impl Trace {
                         .enumerate()
                         .filter(|(_, v)| v.name == *name);
                     let Some((index, _)) = positions.next() else {
+                        if receiver.is_some() {
+                            gap(output, &src, "java_typed_call", false);
+                        }
                         continue;
                     };
                     if positions.next().is_some() {
+                        gap(output, &src, "java_typed_call", true);
                         continue;
                     }
                     let child = (target_class, index);
@@ -838,11 +1041,21 @@ impl Trace {
                     if let Some(dst) = self.method_node(output, &mut method_nodes, child) {
                         link(output, &src, &dst, "java_typed_call");
                         queue.push_back((child, depth + 1));
+                    } else {
+                        gap(output, &src, "java_typed_call", false);
                     }
                 }
+            } else if !method.calls.is_empty() {
+                gap(output, &src, "java_depth_limit", false);
             }
-            for (span, table) in &method.sql {
-                let sql_key = (&j.file.source_id, span.first, span.last, table.as_str());
+            for (span, table, access) in &method.sql {
+                let sql_key = (
+                    &j.file.source_id,
+                    span.first,
+                    span.last,
+                    table.as_deref(),
+                    access,
+                );
                 let id = if let Some(id) = visited_sql.get(&sql_key) {
                     Some(String::clone(id))
                 } else {
@@ -852,15 +1065,22 @@ impl Trace {
                         &j.file,
                         span,
                         "spring_jdbc_sql",
-                        Some(table.clone()),
-                        None,
+                        table.clone(),
+                        table.is_none().then_some("dynamic_sql"),
                     );
                     if let Some(id) = &id {
+                        if let Some(a) = output.anchors.last_mut() {
+                            a.access = *access;
+                        }
                         visited_sql.insert(sql_key, id.clone());
                     }
                     id
                 };
                 if let Some(id) = id {
+                    let Some(table) = table else {
+                        gap(output, &id, "jdbc_literal_sql", false);
+                        continue;
+                    };
                     link(output, &src, &id, "jdbc_literal_sql");
                     let ddl = tables
                         .get(&(j.file.source_set_id.clone(), table.to_ascii_lowercase()))
@@ -1026,7 +1246,8 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
-    fn inventory(input: Import) -> (Temp, Repository, Structure) {
+    fn inventory(input: Import) -> (Temp, Repository, std::sync::Arc<Structure>) {
+        let started = std::time::Instant::now();
         let dir =
             Temp(std::env::temp_dir().join(format!("genzu-spring-trace-{}", uuid::Uuid::new_v4())));
         let repo = Repository::open(dir.0.clone()).unwrap();
@@ -1041,7 +1262,17 @@ mod tests {
                 },
             )
             .unwrap();
-        let output = repo.structure("work", &run.run_id).unwrap();
+        let output = repo.structure_index("work", &run.run_id, false).unwrap();
+        eprintln!(
+            "trace: {} files, {:?} excluded, {} scanned, {} anchors, {} links, {} gaps in {:?}",
+            output.indexed_count,
+            output.excluded_count,
+            output.scanned_count,
+            output.anchors.len(),
+            output.links.len(),
+            output.gaps.len(),
+            started.elapsed()
+        );
         (dir, repo, output)
     }
     fn assert_path(repo: &Repository, out: &Structure, names: &[&str], kinds: &[&str]) {
@@ -1320,5 +1551,138 @@ public class Web {
                 .iter()
                 .any(|l| l.kind == "literal_sql_table" && l.to_anchor_id == table.anchor_id)
         );
+    }
+    fn assert_chain(out: &Structure, start: (&str, &str), steps: &[(&str, &str, &str)]) {
+        let mut nodes: Vec<_> = out
+            .anchors
+            .iter()
+            .filter(|a| a.kind == start.0 && a.value.as_deref() == Some(start.1))
+            .collect();
+        for &(edge, kind, token) in steps {
+            let targets: std::collections::BTreeSet<_> = out
+                .links
+                .iter()
+                .filter(|l| {
+                    l.kind == edge
+                        && l.status == "candidate"
+                        && nodes.iter().any(|a| a.anchor_id == l.from_anchor_id)
+                })
+                .map(|l| &l.to_anchor_id)
+                .collect();
+            let next: Vec<_> = out
+                .anchors
+                .iter()
+                .filter(|a| {
+                    targets.contains(&a.anchor_id)
+                        && a.kind == kind
+                        && a.value.as_deref().is_some_and(|s| s.contains(token))
+                })
+                .collect();
+            assert!(
+                !next.is_empty(),
+                "missing {edge} -> {kind} {token} from {:?}, got {:?}",
+                nodes.iter().map(|a| &a.value).collect::<Vec<_>>(),
+                out.anchors
+                    .iter()
+                    .filter(|a| targets.contains(&a.anchor_id))
+                    .map(|a| (&a.kind, &a.value))
+                    .collect::<Vec<_>>()
+            );
+            nodes = next;
+        }
+    }
+
+    #[test]
+    #[ignore = "requires git archive of Apache Roller ca84e3c2b22d59ca48a3ea4fbd5a7dcf28c79e36"]
+    fn roller_struts2_trace() {
+        let zip = fs::read(std::env::var_os("GENZU_ROLLER_ZIP").unwrap()).unwrap();
+        let (_d, _repo, out) = inventory(decode_zip("roller", &zip, false).unwrap());
+        assert_chain(
+            &out,
+            ("jsp_struts_action", "entryEdit"),
+            &[
+                ("same_action_name", "struts_named_action", "entryEdit"),
+                (
+                    "declared_action_class",
+                    "java_declared_class",
+                    "editor.EntryEdit",
+                ),
+                ("struts_handler", "java_trace_method", "EntryEdit#execute"),
+                (
+                    "java_typed_call",
+                    "java_trace_method",
+                    "EntryEdit#requireEntry",
+                ),
+            ],
+        );
+        assert!(
+            out.anchors
+                .iter()
+                .any(|a| a.relative_path.ends_with("EntryEdit.jsp")
+                    && a.kind == "jsp_struts_action"
+                    && a.value.is_none())
+        );
+        assert!(!out.truncated);
+        assert!(out.link_candidates_partial);
+    }
+
+    #[test]
+    #[ignore = "requires git archive of MyBatis JPetStore 015a0b4c074eaf139ebcbef9dbe80b99cf2841ae"]
+    fn jpetstore_order_trace() {
+        let zip = fs::read(std::env::var_os("GENZU_JPETSTORE_ZIP").unwrap()).unwrap();
+        let (_d, _repo, out) = inventory(decode_zip("jpetstore", &zip, false).unwrap());
+        for (statement, table) in [
+            ("OrderMapper.insertOrder", "orders"),
+            ("OrderMapper.insertOrderStatus", "orderstatus"),
+            ("ItemMapper.updateInventoryQuantity", "inventory"),
+            ("LineItemMapper.insertLineItem", "lineitem"),
+        ] {
+            assert_chain(
+                &out,
+                ("jsp_form_action", "/order/new"),
+                &[
+                    (
+                        "jsp_form_route",
+                        "java_trace_method",
+                        "OrderController#newOrder — POST",
+                    ),
+                    (
+                        "java_typed_call",
+                        "java_trace_method",
+                        "OrderService#insertOrder",
+                    ),
+                    ("java_persistence_call", "mybatis_method", statement),
+                    ("mapper_binding", "mybatis_statement", statement),
+                    (
+                        "mapper_access",
+                        "mybatis_table",
+                        &table.to_ascii_uppercase(),
+                    ),
+                    // data.sql and schema.sql both declare the same tables:
+                    // the trace must stop at the actual statement.
+                ],
+            );
+            let target = out
+                .anchors
+                .iter()
+                .find(|a| {
+                    a.kind == "mybatis_table"
+                        && a.access == Some("write")
+                        && a.value.as_deref() == Some(&table.to_ascii_uppercase())
+                        && a.related_value
+                            .as_deref()
+                            .is_some_and(|v| v.ends_with(statement))
+                })
+                .unwrap();
+            assert!(out.gaps.iter().any(|g| g.anchor_id == target.anchor_id
+                && g.kind == "table_definition"
+                && g.reason == "ambiguous_static_targets"));
+            assert!(
+                !out.links
+                    .iter()
+                    .any(|l| l.from_anchor_id == target.anchor_id && l.kind == "table_definition")
+            );
+        }
+        assert!(!out.truncated);
     }
 }

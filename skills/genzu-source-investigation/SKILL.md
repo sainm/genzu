@@ -30,6 +30,12 @@ Web からの引継ぎと別クライアントでの再開時は、利用者か�
 旧 Run の計画にない単位を後付けしない。復元スタジオの作業だけ、次の条件で明細章を追加できる。範囲外の作業は新しい Run で始める。個別草案のみを明示された場合は従来の `genzu_claim_run` と `genzu_submit_draft` を使えるが、設計書一式の作成とは別のモードである。
 
 
+## 用例の項目別根拠（新規作成・再調査とも必須）
+
+- `genzu_read_source` の `sourceRole` は固定資料に基づく。文書（`business_document` / `reference_document`）の引用は `side: "business"`、実装・補助資料は `side: "implementation"` とする。引用者が side を変更しても資料の役割は変わらない。
+- 観測済みの `use_case` は `fields` と同じ階層に `claimEvidence` を置く。キーは `genzu_get_generation_guide.claimEvidence.required` の全項目と、`whenWritten` のうち本文を記載した項目。各値は、当該行の `sourceRefs` に登録した `evidenceId` の重複しない配列。各項目に必ず対応する実装資料（`implementation`）の原文を含める。例：`"claimEvidence":{"rules":["実装の判定箇所のID"],"exceptions":["例外処理のID"],"data":["入出力のID"],"transaction":["境界のID"],"failure":["失敗時の処理のID"]}`。プレースホルダーではなく実際の ID を使う。
+- `documented` とする場合は `rules` に実装の引用に加え、`restorationPlan.businessDocumentIds` で利用者が指定した業務資料（`business_document`）の引用も含める。指定がない場合に README・コメント・テスト・資料群名で代用しない。実装の観測だけなら `implementation`、必要な根拠がなければ理由付きの `unresolved` として提出する。関係のない箇所を機械的に全項目へ転記しない。
+
 ## v0.4 の復元案件
 
 `genzu_get_generation_guide` の `restorationPlan` がある場合、その計画・資料群・固定版だけを使う。採用済みの文書プロファイルと判定待ちを区別し、内部画面の処理入口を公開 API 契約と称しない。未分類・未照合の入力を黙って省かず、対象外にする理由または残課題を残す。業務と技術の二冊で同じ用例 ID を使い、再調査時に名称だけを変えて ID を作り直さない。

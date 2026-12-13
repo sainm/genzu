@@ -68,14 +68,20 @@ async function main(){
   await page.getByText('調査範囲の指定・Run の手動操作',{exact:true}).click();
   await page.getByLabel('調査対象').fill('Shirube 設計変更の品質審査');
     await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'システム鳥瞰・生成計画',exact:true}).click();
+  if(!sourceOnly) {
+    await page.getByText(/業務資料の指定（任意）/).click();
+    await page.getByRole('checkbox',{name:/docs\/design-change-ja\.md/}).check();
+  }
   const planned=page.waitForResponse(r=>r.url().endsWith('/generation')&&r.request().method()==='POST'&&r.ok());
   await page.getByRole('button',{name:'設計書一式の作成を始める'}).click();
   const planUrl=new URL((await planned).url()).pathname;
   const runId=planUrl.split('/').slice(-2)[0];
   const runPath='/runs/'+runId;
   const plan=await call(runPath+'/generation');
+  if(sourceOnly)require('./shirube-blind.cjs').preflight(base,runId,snapshotId);
     const frozenPlan=await call(runPath+'/book-plan');
   assert.equal(frozenPlan.snapshotId,snapshotId);
+  assert.deepEqual(frozenPlan.businessDocumentIds??[],sourceOnly?[]:[snapshot.files.find(f=>f.relativePath.endsWith('/docs/design-change-ja.md')).sourceId]);
   assert.match(frozenPlan.planRevision,/^[a-f0-9]{64}$/);
   assert.equal(plan.snapshotId,snapshotId);
   assert.equal(plan.scope.indexedCount,snapshot.files.length);
@@ -100,9 +106,20 @@ async function main(){
    return r.result.structuredContent;
   }
   assert.deepEqual((await tool('genzu_get_run')).declaredVcsOrigins,expectedOrigins);
-  const structure=await tool('genzu_read_structure');
-  const indexed=Object.fromEntries(structure.anchors.map(x=>[x.anchorId,x]));
-  const links=structure.links.map(l=>({...l,from:indexed[l.fromAnchorId],to:indexed[l.toAnchorId]}));
+  const links=[];
+  for(let cursor=0;cursor!==null;){
+   const structure=await tool('genzu_read_structure',{page:cursor});
+   assert.equal(structure.page,cursor);
+   assert.equal(structure.analysisTruncated,false);
+   const indexed=Object.fromEntries([...structure.anchors,...structure.contextAnchors].map(x=>[x.anchorId,x]));
+   for(const link of structure.links){
+    const from=indexed[link.fromAnchorId],to=indexed[link.toAnchorId];
+    assert(from&&to&&link.status==='candidate');
+    links.push({...link,from,to});
+   }
+   assert(structure.nextPage===null||structure.nextPage===cursor+1);
+   cursor=structure.nextPage;
+  }
   assert(links.some(x=>x.kind==='thymeleaf_form_route'&&x.from.relativePath.endsWith('publication.html')&&x.to.relativePath.endsWith('ChangeReleaseController.java')));
   assert(links.some(x=>x.kind==='java_typed_call'&&x.from.relativePath.endsWith('ChangeReleaseService.java')&&x.to.relativePath.endsWith('ReleasePolicy.java')));
   assert(links.some(x=>x.kind==='literal_sql_table'&&x.to.value==='change_release'));
@@ -194,6 +211,15 @@ async function main(){
      regression:'必須チェック合格・現行版承認済みを前提とする。任意チェックに係る指摘が OPEN または READY の場合は公開記録が追加されず、再試験合格後に CLOSED となった場合は 1 件追加されることを確認する。'
     };
     make('公開の判定・対応を両冊で照合する。',sampleData,[...spec,ct,policyRange,serviceRange,dbRange,fs]);
+    const cite=(...refs)=>refs.map(ref=>ref.evidenceId);
+    rows.at(-1).claimEvidence={
+      rules: cite(...spec,policyRange), exceptions: cite(policyRange,fs),
+      preconditions: cite(policyRange), postconditions: cite(serviceRange,dbRange),
+      data: cite(serviceRange,dbRange), readSet: cite(serviceRange,policyRange),
+      writeSet: cite(serviceRange,dbRange), transaction: cite(serviceRange), failure: cite(policyRange,serviceRange),
+      normalCondition: cite(policyRange,fs), normalExpected: cite(serviceRange,dbRange),
+      errorCondition: cite(policyRange), errorExpected: cite(policyRange,serviceRange)
+    };
     make('外部配付の設定を確認できない。',{useCaseId:'UC-EXT-01',title:'公開後の外部配付'},[],u.sectionId);
     rows.at(-1).status='unresolved';
     rows.at(-1).reason=sourceOnly?'この固定版から外部配付の実装を確認できない。':'この固定版には外部配付の実装資料が含まれない。設計記載上は対象外。';
@@ -311,6 +337,7 @@ async function main(){
   await evalPanel.getByRole('button',{name:'Shirube 公開判定の基準を使う'}).click();
   await evalPanel.getByRole('button',{name:'初回草案を評価'}).click();
   await evalPanel.getByText(/機械照合 6 \/ 6 項目一致/).waitFor({timeout:5000});
+  await require('./shirube-blind.cjs').exercise({page,evalPanel,call,runPath,revision:merged.workflow.revision,sourceOnly,base,snapshotId});
   if(process.env.GENZU_PREVIEWS)await evalPanel.screenshot({path:path.join(process.env.GENZU_PREVIEWS,'evaluation.png')});
   await evalPanel.locator('summary').first().click();
   await page.getByRole('heading',{name:'業務仕様書',exact:true}).first().waitFor();
@@ -321,6 +348,9 @@ async function main(){
   await page.locator('.rr-statement').getByText('UC-PUB-01 · 承認済みの修訂版を公開する',{exact:true}).waitFor();
   await page.getByRole('button',{name:'システム詳細設計書を表示',exact:true}).click();
   await page.locator('#review').getByRole('heading',{name:'システム詳細設計書',exact:true}).waitFor();
+  await page.locator('#review').getByRole('button',{name:/トランザクション・ロックの根拠/}).click();
+  await page.getByRole('dialog').getByText(/@Transactional/).first().waitFor();
+  await page.keyboard.press('Escape');
   await page.getByText('設計変更を起案し、根拠のある修訂版だけを公開する。',{exact:true}).waitFor();
   const decisions=draft.statements.map(row=>row.status==='observed'?
    {statementId:row.id,decision:'confirmed'}:{statementId:row.id,decision:'deferred',reason:'未確認の資料または記述',nextOwner:'設計担当',nextAction:'根拠を再確認'});
@@ -347,6 +377,17 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     for title, sheets in [('business-spec',['業務判断一覧']),('technical-design',['データ入出力一覧','回帰試験観点'])]:
         md = archive.read(title+'.md').decode().split('## 残課題・確認事項')[0]
         book = openpyxl.load_workbook(io.BytesIO(archive.read(title+'.xlsx')))
+        records = list(book['根拠'].values)
+        records = [dict(zip(records[0], r)) for r in records[1:]]
+        def attributed(key, path):
+            return any(k['相対パス'].endswith(path) and key in (k['対象項目キー'] or '').split(',') for k in records)
+        assert attributed('rules','ReleasePolicy.java')
+        assert attributed('transaction','ChangeReleaseService.java')
+        assert attributed('writeSet','ddl.sql')
+        if any(k['相対パス'].endswith('design-change-ja.md') for k in records):
+            assert any(k['固定資料の区分']=='業務資料（作成開始時に指定）' and 'rules' in (k['対象項目キー'] or '') for k in records)
+        else:
+            assert not any(k['固定資料の区分'].startswith('業務資料') for k in records)
         for name in sheets:
             assert '## '+name in md
             sheet = book[name]

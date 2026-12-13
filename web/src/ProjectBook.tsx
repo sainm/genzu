@@ -1,3 +1,4 @@
+import GenerationRecovery, {type GenerationReview} from './GenerationRecovery';
 import Investigation from './Investigation';
 import { useEffect, useRef, useState } from 'react';
 import './project-book.css';
@@ -20,6 +21,8 @@ type Unit = {
 };
 export type Generation = {increment?:{baseRunId:string;reusedUnits:number;affectedFiles:number};runId: string; snapshotId: string; phase: GenerationPhase; units: Unit[]; plannedProfiles?: string[];
   scope?: {sourceSetIds: string[]; indexedCount: number; excludedCount?: number | null; unclassifiedCount?: number};
+  startRevision?: number;
+  reviewControl?: GenerationReview;
   workflowRevision?: number | null; uncoveredCount?: number;
   planRevision?: number; planAdditions?: {
     revision: number; unitId: string; title: string; reason: string;
@@ -29,10 +32,11 @@ export type Generation = {increment?:{baseRunId:string;reusedUnits:number;affect
 type Scope = {
   snapshotId: string;
   target: string;
-  files: {sourceId: string; sourceSetId: string; relativePath: string}[];
+  files: {sourceId: string; sourceSetId: string; relativePath: string; lines?:number}[];
   excludedCount?: number;
 };
 type Props = {
+  active?:boolean;
   caseId?:string;
   runId: string;
   scope: Scope;
@@ -67,7 +71,7 @@ export async function getGeneration(runId: string, opts: {start?: boolean; sourc
   return data as Generation;
 }
 
-export default function ProjectBook({caseId,runId,scope,initial,onPlan,onEvidence}: Props) {
+export default function ProjectBook({active,caseId,runId,scope,initial,onPlan,onEvidence}: Props) {
   const [plan,setPlan] = useState<Generation|null>(initial);
   const [busy,setBusy] = useState(false);
   const mutating = useRef(false);
@@ -126,7 +130,7 @@ export default function ProjectBook({caseId,runId,scope,initial,onPlan,onEvidenc
     }
     if (!busy) void refresh();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [runId,retry,busy]);
+  }, [runId,retry,busy,active]);
 
   async function mutate(action: () => Promise<Generation|null>) {
     if (mutating.current) return;
@@ -149,6 +153,22 @@ export default function ProjectBook({caseId,runId,scope,initial,onPlan,onEvidenc
     const body=await res.json().catch(()=>null);
     if (!res.ok) throw Error(body?.message ?? `計画を更新できませんでした（HTTP ${res.status}）。`);
     return getGeneration(runId);
+  }
+
+  const keys = useRef(new Map<string,string>());
+  function reviewAction(path:string,body:object) {
+    const signature=JSON.stringify([path,body]);
+    const key=keys.current.get(signature)??crypto.randomUUID();
+    if (keys.current.size>16) keys.current.clear();
+    keys.current.set(signature,key);
+    void mutate(async()=>{
+      const response=await fetch(actionPath+path,{method:'POST',headers:{'X-Genzu-Local':'1','Content-Type':'application/json'},
+        body:JSON.stringify({...body,idempotencyKey:key})});
+      const result=await response.json().catch(()=>null);
+      if (!response.ok || result?.runId!==runId) throw Error(result?.message??'調査範囲を保存できませんでした。');
+      keys.current.delete(signature);
+      return result as Generation;
+    });
   }
 
   const withSource = new Map(scope.files.map(file=>[file.sourceId,file]));
@@ -210,7 +230,9 @@ export default function ProjectBook({caseId,runId,scope,initial,onPlan,onEvidenc
           })}</ul>
         </li>)}</ul>
       </details>}
-      {Boolean(counts.unclassifiedCount) && <p className="muted">索引済みのうち {counts.unclassifiedCount?.toLocaleString('ja-JP')} 件は自動分類できませんでした。必要な資料は個別に確認してください。</p>}
+      {plan.reviewControl && <GenerationRecovery key={plan.reviewControl.revision} plan={plan} review={plan.reviewControl}
+        files={withSource} open={onEvidence} busy={busy || refreshing} submit={reviewAction}/>}
+      {!plan.reviewControl && Boolean(counts.unclassifiedCount) && <p className="muted">索引済みのうち {counts.unclassifiedCount?.toLocaleString('ja-JP')} 件は自動分類できませんでした。必要な資料は個別に確認してください。</p>}
       {blockedOverview && <p className="status error">両冊に必要な概要またはユースケースを確認できていません。担当分を再試行に戻してください。</p>}
       <div className="pb-stats" aria-label="作業の進み具合">
         {(Object.keys(statusNames) as BatchStatus[]).map(status=><div key={status}><strong>{tally[status]}</strong><span>{statusNames[status]}</span></div>)}
@@ -229,7 +251,7 @@ export default function ProjectBook({caseId,runId,scope,initial,onPlan,onEvidenc
           <p>{bookNames[unit.profileId] ?? unit.profileId} · 対象資料 {unit.sourceIds.length} 件{unit.statementCount !== undefined && unit.status === 'completed' && ` · 記述 ${unit.statementCount} 件`}</p>
           {unit.reason && <p><strong>未確認の理由：</strong>{unit.reason}</p>}
           {unit.status === 'blocked' && plan.phase !== 'assembled' && <button type="button" className="secondary" disabled={busy}
-            onClick={()=>void mutate(()=>action(`/units/${encodeURIComponent(unit.unitId)}/retry`))}>この担当分を再試行に戻す</button>}
+            onClick={()=>void mutate(()=>action(`/units/${encodeURIComponent(unit.unitId)}/retry?expectedRevision=${plan.startRevision??0}`))}>この担当分を再試行に戻す</button>}
           {unit.sourceIds.length > 0 && <details><summary>固定された対象資料</summary><ul>{unit.sourceIds.map((id,index)=>{
             const f=withSource.get(id);
             return <li key={id}>{f ? `${f.sourceSetId} / ${f.relativePath}` : (unit.sourcePaths?.[index] ?? 'この資料の名称を取得できません。')}</li>;

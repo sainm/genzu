@@ -11,7 +11,7 @@ type Evidence = { evidenceId: string; file: { sourceId: string }; startLine: num
 type Side = 'business' | 'implementation';
 type SourceRef = { sourceId: string; startLine: number; endLine: number; evidenceId: string; side: Side };
 type Finding = 'observed' | 'candidate' | 'unresolved' | 'conflict';
-type Statement = { id: string; profileId: string; sectionId: string; text: string; status: Finding; reason?: string; sourceRefs: SourceRef[]; fields?: Record<string,string> };
+type Statement = { id: string; profileId: string; sectionId: string; text: string; status: Finding; reason?: string; sourceRefs: SourceRef[]; claimEvidence?: Record<string,string[]>; fields?: Record<string,string> };
 type TemplateField = { key:string; label:string; required:boolean };
 type TemplateSection = {sectionId:string; sheet:string; fields:TemplateField[]};
 type TemplateProfile = {profileId:string; label:string; sections:TemplateSection[]};
@@ -42,6 +42,11 @@ type Props = {
   onEvidence?: (sourceId: string, startLine: number, endLine: number) => void;
 };
 
+const roleLabel=(value?:string)=>({
+  business_document:'業務資料（作成開始時に指定）', reference_document:'参考資料（業務資料の指定なし）',
+  implementation:'実装資料', supporting:'補助資料', unknown:'資料種別未確認',
+} as Record<string,string>)[value??'']??'資料区分の確認前';
+const claimKeys = new Set(['rules','exceptions','data','transaction','failure','preconditions','postconditions','readSet','writeSet','normalCondition','normalExpected','errorCondition','errorExpected','boundaryCondition','boundaryExpected']);
 const statusLabels: Record<Finding, string> = { observed: '観測済み', candidate: '候補', unresolved: '未確認', conflict: '不一致' };
 const sideLabels: Record<Side, string> = { business: '業務資料', implementation: '実装' };
 const decisionLabels: Record<Disposition, string> = { confirmed: '確認済み', deferred: '留保付きで引継ぎ', rejected: '差し戻し' };
@@ -143,17 +148,32 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
   function templateSection(row:Statement) {
     return templateProfile(row.profileId)?.sections.find(t=>t.sectionId===row.sectionId);
   }
-  function displayedFields(row: Statement, side?: 'business' | 'technical') {
+  function displayedFields(row: Statement, side?: 'business' | 'technical', historical=false) {
     const values = row.fields ?? {};
     const schema = templateSection(row)?.fields ?? [];
     const render = (keys: string[]) => <dl>{keys.filter(key=>values[key]?.trim()).map(key=>{
       const value = values[key];
-      const shown = key !== 'businessBasis' ? value : value === 'documented' ? '提供された業務資料あり' : value === 'implementation' ? '現行実装の観測（正式な業務要件ではない）' : value;
-      return <div key={key}><dt>{schema.find(f=>f.key===key)?.label ?? key}</dt><dd style={{whiteSpace:'pre-wrap'}}>{shown}</dd></div>;
+      const audit=historical?undefined:audits.get(row.id);
+      const label=schema.find(f=>f.key===key)?.label ?? key;
+      const mapped=row.sourceRefs.filter(ref=>row.claimEvidence?.[key]?.includes(ref.evidenceId));
+      const designated=row.sourceRefs.some(r=>row.claimEvidence?.rules?.includes(r.evidenceId)&&audit?.sourceRoles?.[r.evidenceId]==='business_document');
+      const shown = key !== 'businessBasis' ? value : value === 'documented' ?
+        (designated && !audit?.claimIssue && row.status==='observed'?'作成開始時に指定した業務資料と実装を引用':'業務資料の申告あり（指定・引用は未確認）') :
+        value === 'implementation' ? '現行実装の観測（正式な業務要件ではない）' : value;
+      return <div key={key}><dt>{label}</dt><dd style={{whiteSpace:'pre-wrap'}}>{shown}
+        {row.profileId==='use_case' && claimKeys.has(key) && <div className="rr-claim-links">
+          {!mapped.length && <small>項目別の根拠なし</small>}
+          {mapped.map((ref,i)=><button type="button" key={ref.evidenceId}
+            aria-label={label+'の根拠 '+(i+1)+'：'+ref.startLine+'–'+ref.endLine+' 行'} title={ref.evidenceId}
+            disabled={!onEvidence} className="secondary rr-link" onClick={()=>onEvidence?.(ref.sourceId,ref.startLine,ref.endLine)}>
+            {roleLabel(audit?.sourceRoles?.[ref.evidenceId])} · {ref.startLine}–{ref.endLine} 行 · {short(ref.evidenceId)}
+          </button>)}
+        </div>}
+      </dd></div>;
     })}</dl>;
     if (row.profileId === 'use_case') return <>
-      {side!=='technical' && <section><h4>業務仕様書</h4>{render(['businessBasis','actors','preconditions','workflow','rules','exceptions','postconditions'])}</section>}
-      {side!=='business' && <section><h4>システム詳細設計書</h4>{render(['entry','processing','data','readSet','writeSet','transaction','failure','regression','normalCondition','normalExpected','errorCondition','errorExpected','boundaryCondition','boundaryExpected'])}</section>}
+      {side!=='technical' && <section><h4>業務仕様書</h4>{render(['businessBasis','actors','preconditions','workflow','rules','ruleIds','exceptions','postconditions'])}</section>}
+      {side!=='business' && <section><h4>システム詳細設計書</h4>{render(['entry','processing','data','readSet','writeSet','transaction','failure','regression','normalCondition','normalExpected','errorCondition','errorExpected','boundaryCondition','boundaryExpected','ruleIds'])}</section>}
     </>;
     const pairs = schema.length ? schema.map(f=>f.key) : Object.keys(values);
     return pairs.some(key=>values[key]?.trim()) ? render(pairs) : null;
@@ -183,6 +203,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
   const [casePage,setCasePage]=useState(0);
   const [caseQuery,setCaseQuery]=useState('');
   const coverage=useCoverage(runId,workflow?.snapshotId,workflow?.revision,refresh);
+  const audits=new Map(coverage.value?.rows.map(row=>[row.statementId,row]));
   useEffect(()=>{setSelectedLimited([]);setLimitedQuery('');},[workflow?.revision]);
   const [historical, setHistorical] = useState<Workflow | null>(null);
   const [historyRev, setHistoryRev] = useState('');
@@ -333,6 +354,9 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
     if (issue) { setError(issue); return; }
     const statements = rows.map(row => ({
       ...row, text: row.text.trim(), sectionId: row.sectionId.trim(), reason: row.reason?.trim() || undefined,
+      claimEvidence: row.profileId==='use_case' ? Object.fromEntries(Object.entries(row.claimEvidence??{})
+        .map(([key,ids]):[string,string[]]=>[key,ids.filter(id=>row.sourceRefs.some(ref=>ref.evidenceId===id))])
+        .filter(([key,ids])=>row.fields?.[key]?.trim()&&ids.length>0)) : undefined,
       fields: row.fields && Object.fromEntries(Object.entries(row.fields).filter(([,v])=>v.trim()).map(([k,v])=>[k,v.trim()])),
     }));
     void perform(async () => {
@@ -479,7 +503,8 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
     if (!row.sourceRefs.length) return <p className="rr-small">原文の根拠なし</p>;
     return <ul className="rr-refs">
       {row.sourceRefs.map(ref => <li key={`${ref.side}:${ref.evidenceId}`}>
-        <span className="rr-pill">{sideLabels[ref.side]}</span>
+        <span className="rr-pill">{roleLabel(audits.get(row.id)?.sourceRoles?.[ref.evidenceId])}</span>
+        <small>引用時の申告：{sideLabels[ref.side]}</small>
         {onEvidence ? <button className="secondary rr-link" type="button" onClick={() => onEvidence(ref.sourceId, ref.startLine, ref.endLine)}>
           {ref.startLine}–{ref.endLine} 行 · <code title={ref.evidenceId}>{short(ref.evidenceId)}</code> を表示
         </button> : <code title={ref.evidenceId}>{short(ref.evidenceId)} · {ref.startLine}–{ref.endLine} 行</code>}
@@ -507,22 +532,24 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
   },[runId,hasDraft,canDeliver,limited,onProgress]);
   const savedDecisions=new Map(workflow?.review?.decisions.map(d=>[d.statementId,d]));
   const reviewed = new Map(workflow?.review?.decisions.map(d=>[d.statementId,d.decision]));
-  const limitedCases=(coverage.value?.rows??[]).filter(r=>r.useCaseId && (r.profileId==null||r.profileId==='use_case') && r.status==='confirmed')
+  const limitedCases=(coverage.value?.rows??[]).filter(r=>r.useCaseId && (r.profileId==null||r.profileId==='use_case') && r.status==='confirmed' && !r.pendingRuleIds?.length && !r.claimIssue)
     .map(r=>({...r,useCaseId:r.useCaseId!}));
   const foundFocus=statements.find(s=>s.id===focusStatement);
   const term=search.trim().toLocaleLowerCase();
   const visibleStatements=statements.map((row,i)=>({row,i})).filter(({row})=>foundFocus ? row.id===foundFocus.id :
     reviewFilter==='cases' ? row.profileId==='use_case' :
-    reviewFilter==='attention' ? (row.status!=='observed' && reviewed.get(row.id)!=='deferred') || (reviewBase!==null && !decisions[row.id]?.decision) : true)
+    reviewFilter==='attention' ? Boolean(audits.get(row.id)?.claimIssue) || (row.status!=='observed' && reviewed.get(row.id)!=='deferred') || (reviewBase!==null && !decisions[row.id]?.decision) : true)
     .filter(({row})=>foundFocus || !term || [row.id,row.text,...Object.values(row.fields??{})]
       .some(value=>value.toLocaleLowerCase().includes(term)));
-  const caseRows=(coverage.value?.rows??[]).filter(r=>r.useCaseId&&(!qualityOnly||r.qualityFindings?.length)&&[r.title,r.useCaseId].some(v=>v.toLowerCase().includes(caseQuery.trim().toLowerCase())));
+  const caseRows=(coverage.value?.rows??[]).filter(r=>r.useCaseId&&(!qualityOnly||r.claimIssue||r.qualityFindings?.length||r.pendingRuleIds?.length)&&[r.title,r.useCaseId].some(v=>v.toLowerCase().includes(caseQuery.trim().toLowerCase())));
   const caseIndex=Math.min(casePage,Math.max(0,Math.ceil(caseRows.length/30)-1));
   const reviewGaps=coverage.value?.gaps??[];
   const pageSize=12;
   const pageCount=Math.ceil(reviewGaps.length/pageSize);
   const page=Math.max(0,Math.min(gapPage,pageCount-1));
   const statementIds=new Set(statements.map(s=>s.id));
+  const repairCount=statements.filter(row=>row.profileId!=='book_coverage' &&
+    (reviewed.get(row.id)==='rejected'||reviewed.get(row.id)==='deferred')).length;
   const focusCases=statements.filter(r=>r.profileId==='use_case');
   const dual = wholeBook && statements.some(row => row.profileId === 'use_case');
   const allowReopen = workflow?.state === 'review_ready' || workflow?.state === 'reviewed' || workflow?.state === 'cancelled';
@@ -547,6 +574,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
         <div className="rs-banner" role="status"><strong>{canDeliver?'正式交付可能':coverage.value?.limitedAllowed?'限定交付可能':'正式交付はまだできません'}</strong>
           <p>{coverage.status==='pending'?'固定版の交付条件を確認しています。':coverage.status==='unavailable' || (studioRun && coverage.status==='legacy')?'交付条件を取得できません。草案のみ取得するか、再読み込みしてください。':'正式交付と草案は別の出力です。限定交付は選択した確定範囲のみです。'}</p>
           {!workflow.draft&&<a href="#book">AI 調査の進捗を確認する</a>}
+          {studioRun&&workflow.draft&&coverage.value?.reasons.some(r=>/未分類資料|停止中の調査単位/.test(r))&&<a href="#book">停止した明細の再調査・未分類資料の判定へ</a>}
           {Boolean(coverage.value?.reasons.length) && <ul>{coverage.value!.reasons.map((x,i)=><li key={i}>{x}</li>)}</ul>}
         </div>
         {workflow.draft && workflow.state!=='scope_frozen' && <div className="rr-actions">
@@ -597,7 +625,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
           <div className="rr-fields">
             <label>文書種別<select value={row.profileId} onChange={e => {
                 const profileId=e.target.value; const profile=templateProfile(profileId);
-                changeRow(row.id,{profileId,sectionId:profile?.sections[0]?.sectionId ?? 'main',fields:profile?{}:undefined});
+                changeRow(row.id,{profileId,claimEvidence:undefined,sectionId:profile?.sections[0]?.sectionId ?? 'main',fields:profile?{}:undefined});
               }}>
               {!profiles.some(([key]) => key === row.profileId) && <option value={row.profileId}>{row.profileId}</option>}
               {profiles.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
@@ -617,6 +645,19 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
           <label>記述本文<textarea value={row.text} onChange={e => changeRow(row.id, { text: e.target.value })} rows={4} required maxLength={4000}/></label>
           <label>判定の理由{row.status === 'observed' ? '（任意）' : ''}<textarea value={row.reason ?? ''} onChange={e => changeRow(row.id, { reason: e.target.value })} required={row.status !== 'observed'} rows={2} maxLength={1000}/></label>
           {refs(row, true)}
+          {row.profileId==='use_case' && row.sourceRefs.length>0 && <details>
+            <summary>主要項目と原文を対応づける</summary>
+            <p>各項目を裏付ける実装の原文を選択してください。業務資料に基づく場合は「業務判断」に指定済みの資料も追加します。</p>
+            {templateSection(row)?.fields.filter(f=>claimKeys.has(f.key)&&row.fields?.[f.key]?.trim()).map(f=>
+              <fieldset key={f.key}><legend>{f.label}</legend>
+                {row.sourceRefs.map(ref=><label className="rr-check" key={ref.evidenceId}>
+                  <input type="checkbox" checked={row.claimEvidence?.[f.key]?.includes(ref.evidenceId)??false}
+                    onChange={e=>{const ids=row.claimEvidence?.[f.key]??[];
+                      changeRow(row.id,{claimEvidence:{...row.claimEvidence,[f.key]:e.target.checked?[...ids,ref.evidenceId]:ids.filter(id=>id!==ref.evidenceId)}});}}/>
+                  {sideLabels[ref.side]} · {ref.startLine}–{ref.endLine} 行 · {short(ref.evidenceId)}
+                </label>)}
+              </fieldset>)}
+          </details>}
           <div className="rr-actions">
             <button type="button" className="secondary" disabled={!evidence || row.sourceRefs.length >= 12 || row.sourceRefs.some(x => x.evidenceId === evidence.evidenceId)} onClick={() => cite(row, citeSide)}>表示中の原文を根拠に追加</button>
             <button type="button" className="secondary" onClick={() => setRows(previous => previous.filter(x => x.id !== row.id))}>記述を外す</button>
@@ -633,9 +674,9 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
         </div>
       </form>}
 
-      {studioRun && workflow.draft?.origin==='generated' && (workflow.review?.decisions.some(d=>d.decision==='rejected'||d.decision==='deferred')) &&
+      {studioRun && workflow.draft?.origin==='generated' && (repairCount>0) &&
         (workflow.state==='scope_frozen'||workflow.state==='investigating') && <LocalAgentRepair runId={runId} snapshotId={workflow.snapshotId}
-          count={workflow.review.decisions.filter(d=>d.decision==='rejected'||d.decision==='deferred').length}
+          count={repairCount}
           active={workflow.state==='investigating' && (workflow.leaseUntil??0)>Date.now()/1000}/>}
       {studioRun&&!deliveryOnly&&workflow.draft?.origin==='generated'&&<Evaluation key={'eval-'+workflow.revision} runId={runId} revision={workflow.revision} onEvidence={onEvidence} cases={workflow.draft.statements.flatMap(s=>s.profileId==='use_case'&&s.fields?.useCaseId?[{id:s.fields.useCaseId,name:s.fields.title??''}]:[])}/>}
       {studioRun&&!deliveryOnly&&workflow.draft&&<Investigation key={workflow.revision} runId={runId} revision={workflow.revision} onEvidence={onEvidence} onFocus={onFocusStatement}/>}
@@ -667,7 +708,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
               <td><RestorationStatus code={r.status}/></td>{['business','entry','implementation','dataFailure','regression'].map(key=>
                 <td key={key}>{r.facets?.[key]==='written'?'記述あり':r.facets?.[key]==='open'?'要確認':r.facets?.[key]==='missing'?'未記述':'—'}</td>)}
               <td>{r.evidenceCount}</td>
-              <td>{r.qualityFindings?.length?<details><summary>{r.qualityFindings.length} 件</summary>{r.qualityFindings.map((f,i)=><p key={i}><strong>{f.blocking?'要修正':'確認推奨'}・{f.label}</strong>　{f.action}</p>)}</details>:'—'}</td>
+              <td>{r.claimIssue&&<p>要修正：{r.claimIssue}</p>}{Boolean(r.pendingRuleIds?.length)&&<p>未確認の共通ルール：{r.pendingRuleIds?.join('、')}</p>}{r.qualityFindings?.length?<details><summary>{r.qualityFindings.length} 件</summary>{r.qualityFindings.map((f,i)=><p key={i}><strong>{f.blocking?'要修正':'確認推奨'}・{f.label}</strong>　{f.action}</p>)}</details>:'—'}</td>
             </tr>)}</tbody></table></div> : <p className="muted">{coverage.status==='pending'?'照合状況を確認しています。':'確認できる用例の照合状況がありません。草案の記述は下で確認できます。'}</p>}
           {reviewGaps.length>0 && <details className="studio-extra"><summary>根拠不足と次の確認（{reviewGaps.length} 件）</summary>
             <ul>{reviewGaps.slice(page*pageSize,(page+1)*pageSize).map(gap=><li key={gap.gapId}>
@@ -720,6 +761,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
                 <p className="rr-statement">{row.profileId === 'use_case' ? `${row.fields?.useCaseId ?? ''} · ${row.fields?.title ?? row.text}` : row.text}</p>
                 {displayedFields(row,foundFocus && row.profileId==='use_case'?bookSide:undefined)}
               </>}
+              {audits.get(row.id)?.claimIssue&&<p className="rr-claim-issue">要修正：{audits.get(row.id)?.claimIssue}</p>}
               {row.reason && <p>{wholeBook ? '判断・未確認の理由：' : '判定理由：'}{row.reason}</p>}
               </div><div className="proof-column">
               {wholeBook ? <details className="rr-book-evidence" open={foundFocus?true:undefined}><summary>根拠と原文位置（{row.sourceRefs.length} 件）</summary>{refs(row)}</details> : refs(row)}
@@ -728,7 +770,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
                 <legend>記述 {i + 1} の人による処置</legend>
                 <label>処置<select aria-label="処置" value={local?.decision ?? ''} required onChange={e => setDecision(row.id, e.target.value ? { decision: e.target.value as Disposition } : null)}>
                   <option value="">処置を選択</option>
-                  <option value="confirmed" disabled={row.status !== 'observed'}>確認済み</option>
+                  <option value="confirmed" disabled={row.status !== 'observed'||Boolean(audits.get(row.id)?.claimIssue)}>確認済み</option>
                   <option value="deferred">留保付きで引継ぎ</option>
                   <option value="rejected">差し戻し</option>
                 </select></label>
@@ -758,7 +800,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
         {workflow.review && <p className="muted">保存済みの確認者：{workflow.review.reviewer}</p>}
         {studioRun && reviewBase===null && draftBase===null && workflow.draft?.origin==='generated'
           && (workflow.state==='review_ready'||workflow.state==='reviewed')
-          && workflow.review?.decisions.some(d=>d.decision==='rejected'||d.decision==='deferred')
+          && repairCount>0
           && <button type="button" className="secondary" disabled={busy} onClick={reopenForRepair}>差戻し・留保を同じ Run で再調査</button>}
         {workflow.state !== 'scope_frozen' && !studioRun && <div className="rr-delivery">
           <div><strong>オフライン引継ぎ（旧 Run）</strong><p>{canDeliver ? '確認済みの記述と留保を編集可能な ZIP にまとめます。' : hasReturned ? '差し戻しがあるため交付版は出力できません。' : '照合後、固定版の交付条件を確認します。'}</p></div>
@@ -785,7 +827,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
             return <article className="rr-card" key={row.id}>
               <div className="rr-title-line"><strong>記述 {i + 1} · {profileName(row.profileId)} / {row.sectionId}</strong><span className={`rr-pill rr-${row.status}`}>{statusLabels[row.status]}</span></div>
               <p className="rr-statement">{row.text}</p>
-              {displayedFields(row)}
+              {displayedFields(row,undefined,true)}
               {row.reason && <p>判定理由：{row.reason}</p>}
               {refs(row)}
               {outcome && <DecisionsView decisions={[outcome]}/>}

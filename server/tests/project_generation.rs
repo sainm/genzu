@@ -92,13 +92,17 @@ fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
             start_line: 1,
             end_line: 1,
             evidence_id: e.evidence_id,
-            side: Side::Implementation,
+            side: if e.file.relative_path.ends_with(".md") {
+                Side::Business
+            } else {
+                Side::Implementation
+            },
         }
     };
     let overview_source = snap
         .files
         .iter()
-        .find(|f| f.relative_path == "docs/rules.md")
+        .find(|f| f.relative_path == "app/ReleaseController.java")
         .unwrap();
     let foreign = snap
         .files
@@ -221,6 +225,14 @@ fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
                 status: Status::Observed,
                 reason: None,
                 source_refs: vec![quote(&repo, source)],
+                claim_evidence: if u.profile_id == "use_case" {
+                    ["rules", "exceptions", "data", "transaction", "failure"]
+                        .into_iter()
+                        .map(|key| (key.to_owned(), vec![quote(&repo, source).evidence_id]))
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                },
                 fields: (!values.is_empty()).then(|| {
                     values
                         .iter()

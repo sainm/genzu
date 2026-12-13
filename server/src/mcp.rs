@@ -161,6 +161,15 @@ struct GenerateUnit {
     unit_id: String,
     offset: Option<usize>,
 }
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RetryUnit {
+    run_id: String,
+    unit_id: String,
+    /// startRevision of the active generation epoch. Required after Web recovery.
+    #[serde(default)]
+    expected_revision: u64,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -188,6 +197,8 @@ fn workflow_page(
     if revision.is_some_and(|value| value != workflow.revision) {
         return Err(Error::Conflict);
     }
+    // Per-file human decisions belong to Web and the complete handoff, not every MCP page.
+    workflow.file_dispositions.clear();
     let count = workflow.draft.as_ref().map_or(0, |d| d.statements.len());
     if offset > count {
         return Err(Error::Invalid("記述の取得開始位置が範囲外です"));
@@ -210,6 +221,7 @@ fn workflow_page(
 }
 
 fn plan_page(mut plan: genzu::generation::GenerationView, offset: usize) -> genzu::Result<Value> {
+    plan.review_control = None;
     let total = plan.units.len();
     if offset > total {
         return Err(Error::Invalid("章の取得開始位置が範囲外です"));
@@ -313,7 +325,7 @@ impl LocalAgent {
         None=>"check_plan_in_web",
         Some(Phase::Assembled)=>"return_to_web",
         Some(Phase::ReadyToAssemble)=>"assemble",
-        _ if count(UnitStatus::Pending)>0=>"claim_next",
+        _ if plan.as_ref().is_some_and(|g|g.can_claim_next())=>"claim_next",
         _=>"resolve_blocked_in_web",
        }
       };
@@ -377,6 +389,7 @@ impl LocalAgent {
                     "planRevision": plan.plan_revision,
                     "planAdditions": plan.plan_additions,
                     "skill": include_str!("../../skills/genzu-source-investigation/SKILL.md"),
+                    "claimEvidence": {"required":genzu::claim_evidence::REQUIRED, "whenWritten":genzu::claim_evidence::WHEN_WRITTEN},
                     "templates": genzu::handoff::template_schema(),
                     "restorationPlan": repo.frozen_plan(&project, &run.run_id)?,
                 }))
@@ -436,7 +449,7 @@ impl LocalAgent {
     }
 
     #[tool(
-        description = "Return evidence-backed structured statements for one leased unit, or explicitly report why it is blocked. Only matching, fixed-source evidence may be used. Does not confirm or publish design claims."
+        description = "Return evidence-backed structured statements for one leased unit, or explicitly report why it is blocked. Observed use_case rows require claimEvidence per guide: field keys to arrays of same-row implementation evidence IDs, plus designated business evidence for documented rules. Does not confirm or publish design claims."
     )]
     async fn genzu_complete_generation_unit(
         &self,
@@ -453,16 +466,21 @@ impl LocalAgent {
     }
 
     #[tool(
-        description = "Retry one explicitly blocked unit in the same Run without discarding completed units."
+        description = "Retry one blocked unit before assembly. Pass generation.startRevision as expectedRevision. A changed detail invalidates synthesis. Only Web can restart an assembled book."
     )]
     async fn genzu_retry_generation_unit(
         &self,
-        Parameters(args): Parameters<GenerateUnit>,
+        Parameters(args): Parameters<RetryUnit>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
                 plan_page(
-                    repo.retry_generation_unit(&project, &run.run_id, &args.unit_id)?,
+                    repo.retry_generation_unit_at(
+                        &project,
+                        &run.run_id,
+                        &args.unit_id,
+                        args.expected_revision,
+                    )?,
                     0,
                 )
             })
@@ -712,7 +730,10 @@ impl LocalAgent {
                         end_line: args.end_line,
                     },
                 )?;
-                Ok(json!({"runId":run.run_id,"evidence":evidence}))
+                let plan = repo.frozen_plan(&project, &run.run_id)?;
+                let role =
+                    genzu::claim_evidence::SourceRole::in_plan(&evidence.file, plan.as_ref())?;
+                Ok(json!({"runId":run.run_id,"sourceRole":role,"evidence":evidence}))
             })
             .await)
     }

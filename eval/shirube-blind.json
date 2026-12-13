@@ -1,0 +1,58 @@
+{
+  "name": "Shirube コード限定・双冊受入 v1",
+  "sampleCommit": "d38a623de7ee6dfa9e052cd9c8de5a34613c77fd",
+  "sourceManifestSha256": "fe7edab47d103570c807c1ce4c4838a4fae6a6a415acd00b5c37e3cb37611464",
+  "scenarios": [
+    {
+      "id": "draft",
+      "label": "変更起案・対象章",
+      "business": "起案する時の入力と対象章の決まり方、変更のない版を確定しようとした場合の対応を説明する。",
+      "technical": "前回公開版あり／なしの章の取得元と、変更なしの場合に確定を書き込まない分岐を特定する。",
+      "checks": [
+        {"id":"start","label":"有効な設計書・変更理由・章の保存","business":[["設計書"],["理由"],["章"]],"technical":[["章","section"],["起案","登録","作成"]],"proofs":[{"path":"ChangeDraftService.java","contains":"changes.create("},{"path":"ChangeDraftService.java","contains":"changes.insertSection("}]},
+        {"id":"freeze","label":"変更なしの版は確定できない","business":[["章"],["確定"]],"technical":[["NO_CHANGES","変更なし","変更がない","未変更"]],"proofs":[{"path":"ChangeDraftService.java","contains":"NO_CHANGES"}]}
+      ]
+    },
+    {
+      "id": "checks",
+      "label": "章ごとのチェックと是正",
+      "business": "適用対象外のルール、初回不合格、担当割当、是正後の再試験の合否に応じた次の操作を説明する。",
+      "technical": "起案中と確定後の制約、結果・証跡の記録と指摘作成、再試験合否で異なる更新を特定する。",
+      "checks": [
+        {"id":"scope","label":"チェック対象と重複を制限","business":[["章"],["ルール","チェック"],["重複","同じ"]],"technical":[["RULE_SCOPE","適用"],["DUPLICATE_RULE","重複"]],"proofs":[{"path":"ChangeCheckService.java","contains":"RULE_SCOPE"},{"path":"ChangeCheckService.java","contains":"DUPLICATE_RULE"}]},
+        {"id":"finding","label":"初回不合格で証跡を保存し指摘を作成","business":[["不合格","失敗"],["指摘"],["根拠","証跡","証拠"]],"technical":[["FAIL","不合格"],["指摘","finding","Finding"]],"proofs":[{"path":"ChangeCheckService.java","contains":"changes.addAttempt("},{"path":"ChangeCheckService.java","contains":"changes.openFinding("}]},
+        {"id":"retest","label":"担当者の是正だけでは閉じず、再試験不合格で差戻し","business":[["再試験"],["合格"],["不合格","差戻","差し戻","再対応"]],"technical":[["READY"],["CLOSED"],["OPEN"]],"proofs":[{"path":"ChangeRemediationService.java","contains":"RETEST_NOT_READY"},{"path":"ChangeRemediationService.java","contains":"FindingStatus.CLOSED : FindingStatus.OPEN"}]}
+      ]
+    },
+    {
+      "id": "review",
+      "label": "版別レビュー",
+      "business": "起案者本人による評定の可否と、承認後に修訂した場合に誰が何を再確認するか説明する。",
+      "technical": "確定版での起案者チェックと、公開時に当該版の承認を見直す箇所を特定する。",
+      "checks": [
+        {"id":"reviewer","label":"確定済みの版を起案者以外が評定","business":[["起案者"],["別","以外","本人","自己"],["確定"]],"technical":[["FROZEN","確定"],["SELF_REVIEW","起案者"]],"proofs":[{"path":"ChangeReviewService.java","contains":"Phase.FROZEN"},{"path":"ChangeReviewService.java","contains":"SELF_REVIEW"}]},
+        {"id":"approval","label":"旧版の承認を新しい版に流用しない","business":[["版"],["承認"]],"technical":[["NO_APPROVAL","承認"],["版","rev"]],"proofs":[{"path":"ChangeReleaseService.java","contains":"changes.reviews("},{"path":"ReleasePolicy.java","contains":"NO_APPROVAL"}]}
+      ]
+    },
+    {
+      "id": "publication",
+      "label": "公開と阻止",
+      "business": "必須が全て合格、同じ版の承認あり。任意に由来する指摘が未完了／再試験待ち／完了の各時点で公開できるか説明する。",
+      "technical": "公開拒否時のエラーと未登録、排他と再判定、全条件充足時の記録先・件数を確認する。",
+      "checks": [
+        {"id":"block","label":"任意チェックの未完了指摘でも阻止し登録しない","business":[["任意"],["指摘"],["未完了","未解消"],["公開を許可しない","公開不可","公開できない","公開を拒否"]],"technical":[["OPEN_FINDING"],["RELEASE_BLOCKED"],["追加されない","登録しない","実行しない","増加しない"]],"proofs":[{"path":"ReleasePolicy.java","contains":"FindingStatus.CLOSED"},{"path":"ReleasePolicy.java","contains":"OPEN_FINDING"},{"path":"ChangeReleaseService.java","contains":"RELEASE_BLOCKED"}]},
+        {"id":"publish","label":"排他と再判定を経て公開記録を1件追加","business":[["必須"],["合格"],["承認"],["公開"]],"technical":[["ロック","排他"],["再判定","再検証","再評価"],["change_release"],["1 件","1件","１件"]],"proofs":[{"path":"ChangeReleaseService.java","contains":"changes.lockDocument("},{"path":"ChangeReleaseService.java","contains":"changes.publish("},{"path":"ddl.sql","contains":"CREATE TABLE change_release"}]}
+      ]
+    },
+    {
+      "id": "history",
+      "label": "公開履歴と追跡",
+      "business": "過去の公開版を指定し、当時の章・チェック・指摘・是正・承認をどのように追跡できるか説明する。",
+      "technical": "指定版と現行版の選択、変更番号と版による履歴取得先の違いを確認する。",
+      "checks": [
+        {"id":"revision","label":"指定した版を優先し過去の公開記録を取得","business":[["版"],["履歴","過去","旧版"]],"technical":[["版","rev"],["change_release","公開記録"]],"proofs":[{"path":"ChangeQueries.java","contains":"requested == null ? change.revision() : requested"},{"path":"ChangeRepository.java","contains":"FROM change_release WHERE change_id = ? AND rev = ?"}]},
+        {"id":"trace","label":"同じ版の指摘・是正・評定を辿る","business":[["章"],["指摘"],["承認","評定","レビュー"]],"technical":[["指摘","findings"],["是正","対応","remediations"],["評定","承認","reviews"]],"proofs":[{"path":"ChangeQueries.java","contains":"changes.findings(id, rev)"},{"path":"ChangeQueries.java","contains":"changes.reviews(id, rev)"}]}
+      ]
+    }
+  ]
+}

@@ -149,9 +149,6 @@ pub(super) fn parse(source: &str) -> Option<Parsed> {
                     "merge",
                     "remove",
                     "executeUpdate",
-                    "publish",
-                    "setStatus",
-                    "setState",
                 ];
                 let read = [
                     "find", "select", "fetch", "query", "getBy", "load", "existsBy", "countBy",

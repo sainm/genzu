@@ -132,6 +132,8 @@ pub struct GenerationSummary {
     pub indexed_count: usize,
     pub excluded_count: Option<usize>,
     pub unclassified_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub file_dispositions: Vec<crate::generation::FileDisposition>,
     pub planned_profiles: Vec<String>,
     pub completed_units: usize,
     pub blocked_units: usize,
@@ -167,6 +169,8 @@ pub struct CitationRow {
     pub evidence_id: String,
     pub statement_id: String,
     pub side: String,
+    pub source_role: &'static str,
+    pub claim_fields: Vec<String>,
     pub source_id: String,
     pub source_set_id: String,
     pub relative_path: String,
@@ -226,6 +230,9 @@ const EVIDENCE: &[&str] = &[
     "確認区分",
     "抜粋許可",
     "参照方法",
+    "固定資料の区分",
+    "対象項目",
+    "対象項目キー",
 ];
 const OPEN: &[&str] = &[
     "課題 ID",
@@ -328,6 +335,13 @@ fn status_label(s: &str) -> &str {
         s => s,
     }
 }
+fn claim_label(key: &str) -> &str {
+    author_fields("use_case")
+        .iter()
+        .find(|f| f.key == key)
+        .map_or(key, |f| f.label)
+}
+
 fn review_label(r: Option<&ReviewRow>) -> &str {
     r.map_or("未レビュー", |r| status_label(&r.decision))
 }
@@ -655,12 +669,22 @@ fn trace_index(p: &Package) -> String {
         ));
         for c in refs {
             out.push_str(&format!(
-                "- {} / {} · {} · 根拠 ID {}
+                "- {} / {} · {} · 根拠 ID {} · {} · {}
 ",
                 literal(&c.source_set_id),
                 literal(&c.relative_path),
                 location(c),
-                literal(&c.evidence_id)
+                literal(&c.evidence_id),
+                literal(c.source_role),
+                if c.claim_fields.is_empty() {
+                    "用例全体".to_owned()
+                } else {
+                    c.claim_fields
+                        .iter()
+                        .map(|k| literal(claim_label(k)))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                }
             ));
         }
         out.push('\n');
@@ -753,6 +777,13 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
                 } else {
                     "別途保管の固定版原本を相対パスと行範囲で照合".into()
                 },
+                e.source_role.into(),
+                e.claim_fields
+                    .iter()
+                    .map(|k| claim_label(k))
+                    .collect::<Vec<_>>()
+                    .join("、"),
+                e.claim_fields.join(","),
             ]
         })
         .collect();
@@ -1306,6 +1337,8 @@ mod tests {
                 evidence_id: "evidence-a".into(),
                 statement_id: id.clone(),
                 side: "implementation".into(),
+                source_role: "実装資料",
+                claim_fields: Vec::new(),
                 source_id: source,
                 source_set_id: source_set,
                 relative_path: relative,
@@ -1379,6 +1412,7 @@ mod tests {
             indexed_count: 1,
             excluded_count: Some(1),
             unclassified_count: 0,
+            file_dispositions: vec![],
             planned_profiles: vec![
                 "book_overview".into(),
                 "screen_spec".into(),
@@ -1443,6 +1477,8 @@ mod tests {
                 evidence_id: "proof".into(),
                 statement_id: id.into(),
                 side: "implementation".into(),
+                source_role: "実装資料",
+                claim_fields: Vec::new(),
                 source_id: source.clone(),
                 source_set_id: source_set.clone(),
                 relative_path: path.clone(),

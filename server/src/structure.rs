@@ -23,6 +23,9 @@ pub struct StructureQuery {
     /// Search source set, path, declaration, or associated name across the full inventory.
     pub search: Option<String>,
     pub profile: Option<String>,
+    /// Include bounded predecessor/successor links for the current page's paths.
+    /// Context is supplemental; do not count it in the paged result.
+    pub with_paths: Option<bool>,
 }
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +39,8 @@ struct Paging {
     matched_gaps: usize,
     analysis_truncated: bool,
     context_anchors: Vec<Anchor>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    context_links: Vec<Link>,
 }
 pub(super) type Cache = Arc<Mutex<Option<CachedIndex>>>;
 pub(super) struct CachedIndex {
@@ -96,6 +101,9 @@ pub struct Anchor {
     pub value: Option<String>,
     pub related_value: Option<String>,
     pub status: &'static str,
+    /// A literal SQL operation on this target, not an observed runtime effect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<&'static str>,
     pub note: Option<&'static str>,
 }
 
@@ -185,7 +193,7 @@ impl Repository {
             trace_links: BTreeSet::new(),
             run_id: run.run_id,
             snapshot_id: s.snapshot_id,
-            inventory_version: "literal-declarations-v5",
+            inventory_version: "literal-declarations-v6",
             indexed_count: s.files.len(),
             excluded_count: s.excluded.as_ref().map(Vec::len),
             scanned_count: 0,
@@ -200,11 +208,8 @@ impl Repository {
             truncated: false,
             link_candidates_partial: false,
         };
-        let mut trace = s
-            .files
-            .iter()
-            .any(|f| profile(&f.relative_path) == Some("thymeleaf"))
-            .then(spring_trace::Trace::default);
+        // Struts, HTTP and batch entry points do not depend on a view engine.
+        let mut trace = spring_trace::Trace::default();
         for file in s.files {
             let Some(profile) = profile(&file.relative_path).or_else(|| {
                 file.relative_path
@@ -237,9 +242,7 @@ impl Repository {
             inventory.scanned_count += 1;
             *inventory.profiles.entry(profile).or_default() += 1;
             scan(profile, &contents, |m| inventory.push(profile, &file, m));
-            if let Some(trace) = &mut trace {
-                trace.add(profile, &file, &contents);
-            }
+            trace.add(profile, &file, &contents);
             if profile == "spring" {
                 let count = inventory.anchors.len();
                 persistence::java(&mut inventory, &file, &contents);
@@ -255,9 +258,7 @@ impl Repository {
             }
         }
         inventory.finish();
-        if let Some(trace) = trace {
-            trace.finish(&mut inventory);
-        }
+        trace.finish(&mut inventory);
         persistence::connect(&mut inventory);
         inventory.trace_links.clear();
         inventory.anchor_positions = inventory
@@ -349,11 +350,15 @@ impl Structure {
             return Err(Error::Invalid("指定したページは存在しません"));
         }
         paging.next_page = (page + 1 < paging.page_count).then_some(page + 1);
+        if q.with_paths == Some(true) && !links.is_empty() && links.len() < self.links.len() {
+            paging.context_links = self.path_context(&links);
+        }
         // Supplemental endpoints are not part of the cursor stream. Every edge
         // remains inspectable even when its endpoints occur on different pages.
         let mut seen: BTreeSet<&str> = anchors.iter().map(|a| a.anchor_id.as_str()).collect();
         for id in links
             .iter()
+            .chain(&paging.context_links)
             .flat_map(|l| [&l.from_anchor_id, &l.to_anchor_id])
             .chain(gaps.iter().map(|g| &g.anchor_id))
         {
@@ -386,6 +391,58 @@ impl Structure {
         })
     }
 
+    // Follow each direction separately. Walking an undirected neighborhood
+    // would mix unrelated handlers merely because they share a table.
+    // The raw cursor and counts remain stable regardless of this preview.
+    fn path_context(&self, page: &[Link]) -> Vec<Link> {
+        let mut extra = Vec::new();
+        let mut seen: BTreeSet<_> = page.iter().map(|e| e.candidate_id.as_str()).collect();
+        for reverse in [false, true] {
+            let mut edges: BTreeMap<&str, Vec<&Link>> = BTreeMap::new();
+            for e in &self.links {
+                let id = if reverse {
+                    &e.to_anchor_id
+                } else {
+                    &e.from_anchor_id
+                };
+                edges.entry(id).or_default().push(e);
+            }
+            let mut queue: std::collections::VecDeque<_> = page
+                .iter()
+                .map(|e| {
+                    let id = if reverse {
+                        &e.from_anchor_id
+                    } else {
+                        &e.to_anchor_id
+                    };
+                    (id, 1)
+                })
+                .collect();
+            let mut visited = BTreeSet::new();
+            while let Some((id, depth)) = queue.pop_front() {
+                if depth >= 11 || !visited.insert(id) {
+                    continue;
+                }
+                for &edge in edges.get(id.as_str()).into_iter().flatten() {
+                    if !seen.insert(edge.candidate_id.as_str()) {
+                        continue;
+                    }
+                    extra.push(edge.clone());
+                    if extra.len() >= PAGE_LINKS {
+                        return extra;
+                    }
+                    let next = if reverse {
+                        &edge.from_anchor_id
+                    } else {
+                        &edge.to_anchor_id
+                    };
+                    queue.push_back((next, depth + 1));
+                }
+            }
+        }
+        extra
+    }
+
     fn push(&mut self, profile: &'static str, file: &FileMeta, m: Match) {
         self.detected_anchors += 1;
         if self.anchors.len() == MAX_ANCHORS {
@@ -413,6 +470,7 @@ impl Structure {
             value: m.value,
             related_value: m.related_value,
             note: m.note,
+            access: None,
         });
     }
 
@@ -453,7 +511,14 @@ impl Structure {
                         .map(Vec::as_slice)
                         .unwrap_or_default(),
                 ),
-                "struts_action" if a.related_value.is_some() => (
+                "jsp_struts_action" => (
+                    "same_action_name",
+                    by_value
+                        .get(&(group, "struts_named_action", value))
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                ),
+                "struts_action" | "struts_named_action" if a.related_value.is_some() => (
                     "declared_action_class",
                     a.related_value
                         .as_deref()
@@ -556,7 +621,7 @@ fn profile(path: &str) -> Option<&'static str> {
         }
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => Some("js_http"),
         "py" => Some("python_web"),
-        "sql" => Some("sql"),
+        "sql" | "ddl" => Some("sql"),
         _ => None,
     }
 }
@@ -623,6 +688,12 @@ fn markup(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
             let target = match (profile, name) {
                 ("jsp", "html:form" | "form") => Some(("jsp_form_action", "action")),
                 ("jsp", "jsp:include" | "jsp:forward") => Some(("jsp_page_reference", "page")),
+                ("jsp", "s:form" | "s:url" | "s:a") => Some(("jsp_struts_action", "action")),
+                ("struts", "action")
+                    if attribute(attrs, "name").is_some() && attribute(attrs, "path").is_none() =>
+                {
+                    Some(("struts_named_action", "name"))
+                }
                 ("struts", "action") => Some(("struts_action", "path")),
                 ("struts", "forward") => Some(("struts_forward", "path")),
                 _ => None,
@@ -654,12 +725,48 @@ fn markup(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
                 let value = if over_limit {
                     None
                 } else {
-                    attribute(attrs, attr).and_then(literal_path)
+                    attribute(attrs, attr).and_then(|raw| {
+                        if profile == "jsp" && name == "form" {
+                            // A single well-known context prefix, never evaluate EL.
+                            let path = raw
+                                .strip_prefix("${pageContext.request.contextPath}")
+                                .filter(|p| http_path(p))
+                                .unwrap_or(raw);
+                            literal_path(path)
+                        } else {
+                            literal_path(raw)
+                        }
+                    })
                 };
-                let related_value = if kind == "struts_action" && !over_limit {
-                    attribute(attrs, "type")
+                let named = matches!(kind, "struts_named_action" | "jsp_struts_action");
+                // Do not resolve wildcard, namespace-dependent or method-dispatch
+                // expressions as a default Action.execute call.
+                let value = value.filter(|v| {
+                    !named
+                        || (attribute(attrs, "namespace").is_none()
+                            && attribute(attrs, "method").is_none_or(|method| {
+                                method == "execute"
+                                    || profile == "jsp"
+                                        && matches!(method, "get" | "post" | "GET" | "POST")
+                            })
+                            && v.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+                            }))
+                });
+                let related_value = if matches!(kind, "struts_action" | "struts_named_action")
+                    && !over_limit
+                    && attribute(attrs, "parameter").is_none()
+                {
+                    attribute(attrs, if named { "class" } else { "type" })
                         .filter(|s| qualified_java(s))
                         .map(str::to_owned)
+                } else if profile == "jsp" && name == "form" && !over_limit {
+                    Some(
+                        attribute(attrs, "method")
+                            .unwrap_or("GET")
+                            .to_ascii_uppercase(),
+                    )
+                    .filter(|v| matches!(v.as_str(), "GET" | "POST"))
                 } else {
                     None
                 };
@@ -1485,6 +1592,8 @@ pub(crate) fn entry_lines(
             if matches!(
                 m.kind,
                 "jsp_form_action"
+                    | "jsp_struts_action"
+                    | "struts_named_action"
                     | "struts_action"
                     | "spring_request"
                     | "spring_get"

@@ -41,3 +41,9 @@
 .rr-book-intro ul{display:flex;gap:.3rem .8rem;flex-wrap:wrap;margin:.4rem 0;padding:0;list-style:none}
 .rr-book-intro nav a{display:inline-block;padding:.2rem .55rem;border-radius:6px;background:white}
 .rr-book-evidence{margin:.45rem 0;font-size:.91rem}.rr-card[id^="rr-chapter-"]{scroll-margin-top:1rem}
+.rr-document{display:flex;gap:.6rem;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:.4rem 0}
+.rr-document label{min-width:0;overflow-wrap:anywhere;flex:1 1 16rem}
+.rr-document button{flex:0 0 auto}
+.rr-panel .rr-claim-links{display:flex;flex-wrap:wrap;gap:.45rem;margin-top:.35rem}
+.rr-panel .rr-claim-links button{font-size:.79rem;max-width:100%;overflow-wrap:anywhere;white-space:normal;text-align:left}
+.rr-panel .rr-claim-links small,.rr-panel .rr-claim-issue{color:#823d12}

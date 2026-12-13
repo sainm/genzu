@@ -30,7 +30,7 @@ type CaseView = CaseHeader & {snapshotIds:string[];runIds:string[]};
 type Run = { runId: string; state: 'scope_frozen'; caseId?:string; bookPlanRevision?:string; input: { snapshotId: string; target: string } };
 
 const ROOT = '/api/v1/projects/workspace';
-const extensions = /\.(java|cs|ts|tsx|js|jsx|vue|jsp|jspx|xml|html|json|yaml|yml|properties|sql|md|txt|rs|go|py|rb|php|kt|scala|groovy|sh|bat|ps1|toml|ini|cfg|vb|c|cpp|h|hpp|css|csv|tsv|gradle|kts|mod|sln|csproj|fsproj|vbproj|tf|graphql|proto)$/i;
+const extensions = /\.(java|cs|ts|tsx|js|mjs|cjs|jsx|vue|jsp|jspx|xml|html|json|yaml|yml|properties|sql|ddl|md|txt|rs|go|py|rb|php|kt|scala|groovy|sh|ksh|job|bat|ps1|toml|ini|cfg|vb|c|cpp|h|hpp|css|csv|tsv|gradle|kts|mod|sln|csproj|fsproj|vbproj|tf|graphql|proto)$/i;
 const namedInputs = /^(?:Dockerfile(?:[._-][a-z0-9][a-z0-9._-]*)?|Makefile|Gemfile|Rakefile|Jenkinsfile|Procfile)$/i;
 const ignored = /(^|\/)(\.git|node_modules|\.svn|target|\.genzu)(\/|$)/;
 const MAX_FILES = 8000, MAX_FILE = 1024 * 1024, MAX_TOTAL = 64 * 1024 * 1024;
@@ -165,6 +165,14 @@ function App() {
   const [target, setTarget] = useState('');
   const [run, setRun] = useState<Run | null>(null);
   const [bookGroups, setBookGroups] = useState<string[]>([]);
+  const [businessDocs,setBusinessDocs] = useState<string[]>([]);
+  const [docFilter,setDocFilter] = useState('');
+  const selectableDocs=(snap?.files??[]).filter(f=>
+    (!bookGroups.length||bookGroups.includes(f.sourceSetId)) &&
+    /\.(md|adoc|rst|txt|docx?|xlsx?|pdf|rtf)$/i.test(f.relativePath) &&
+    !/(^|\/)(tests?|__tests__|spec|fixtures?|testdata)\/|(?:^|\/)requirements\.txt$|(?:\.test\.|\.spec\.|test_)[^/]*$/i.test(f.relativePath));
+  const selectedDocs=selectableDocs.filter(f=>businessDocs.includes(f.sourceId)).map(f=>f.sourceId);
+  const matchingDocs=selectableDocs.filter(f=>[f.sourceSetId,f.relativePath].some(v=>v.toLowerCase().includes(docFilter.trim().toLowerCase())));
   const [bookRetryRun, setBookRetryRun] = useState<Run | null>(null);
   const [bookInitial, setBookInitial] = useState<Generation | null>(null);
   const [bookPhase, setBookPhase] = useState<GenerationPhase | undefined>();
@@ -189,7 +197,7 @@ function App() {
     if(!keepCase){setCaseId(undefined);setCaseHistory(undefined);setProjectTitle('');setTarget('');}
     if(snap?.snapshotId!==s.snapshotId)setPreviewRevision(undefined);
     setSnap(s); setExtendDocument(false); setEvidence(null); setRun(null); setSelection(null); setStart(1); setEnd(1);
-    priorStart.current=null;setBookRetryRun(null); setBookInitial(null); setBookPhase(undefined); setBookGroups([]);
+    priorStart.current=null;setBookRetryRun(null); setBookInitial(null); setBookPhase(undefined); setBookGroups([]); setBusinessDocs([]); setDocFilter('');
     if(navigate){
       const url=new URL(location.href);
       url.searchParams.delete('run');url.searchParams.delete('focus');
@@ -305,10 +313,12 @@ function App() {
     if (!snap || busy || startingBook.current) return;
     startingBook.current=true;
     const fixed = snap;
-    const scope=JSON.stringify([fixed.snapshotId,target.trim(),projectTitle.trim(),caseId,bookGroups,previewRevision]);
+    const scope=JSON.stringify([fixed.snapshotId,target.trim(),projectTitle.trim(),caseId,bookGroups,selectedDocs,previewRevision]);
     if(priorStart.current?.scope!==scope) priorStart.current={scope,body:{
       snapshotId:fixed.snapshotId,target:target.trim()||'固定資料の全範囲',idempotencyKey:crypto.randomUUID(),
-      studio:{sourceSetIds:bookGroups, ...(caseId?{caseId}:{}), ...(!bookGroups.length && previewRevision!==undefined?{planRevision:previewRevision}:{})},
+      studio:{sourceSetIds:bookGroups, ...(caseId?{caseId}:{}),
+        ...(selectedDocs.length?{businessDocumentIds:selectedDocs}:{}),
+        ...(!bookGroups.length && !selectedDocs.length && previewRevision!==undefined?{planRevision:previewRevision}:{})},
     }};
     const body=priorStart.current.body;
     await handling(async () => {
@@ -406,6 +416,21 @@ function App() {
       <fieldset disabled={busy || Boolean(bookRetryRun)}><legend>対象の資料群</legend>
         {sourceGroups.map(group=><label key={group}><input type="checkbox" checked={bookGroups.includes(group)}
           onChange={e=>{const selected=e.target.checked;setBookGroups(old=>selected?[...old,group]:old.filter(x=>x!==group));}}/>{group}</label>)}
+      </fieldset>
+    </details>}
+    {selectableDocs.length>0 && (!run || bookRetryRun) && <details className="pb-groups">
+      <summary>業務資料の指定（任意）・{selectedDocs.length} 件選択</summary>
+      <p>業務の判断基準として使える文書だけを指定します。未指定の文書は参考資料です。ソースだけで復元する場合は選択不要です。作成開始後は変更できません。</p>
+      <fieldset disabled={busy||Boolean(bookRetryRun)}><legend>今回の業務資料</legend>
+        {selectableDocs.length>20 && <label>資料名で検索<input value={docFilter} onChange={e=>setDocFilter(e.target.value)}/></label>}
+        {matchingDocs.slice(0,40).map(f=><div key={f.sourceId} className="rr-document">
+          <label><input type="checkbox" checked={businessDocs.includes(f.sourceId)}
+            onChange={e=>{const selected=e.target.checked;setBusinessDocs(old=>selected?[...old,f.sourceId]:old.filter(id=>id!==f.sourceId));}}/>
+            {f.sourceSetId} / {f.relativePath}</label>
+          {!!f.lines && <button type="button" className="secondary" onClick={()=>openEvidence(f.sourceId,1,Math.min(f.lines,20))}>冒頭を確認</button>}
+        </div>)}
+        {matchingDocs.length>40 && <p>先頭 40 件を表示中。資料名で絞り込んでください。</p>}
+        {!matchingDocs.length && <p>該当する資料はありません。</p>}
       </fieldset>
     </details>}
     {run?.caseId&&!bookRetryRun&&<details className="studio-extra">
@@ -579,7 +604,7 @@ function App() {
       {!snap && workspace==='profile' && <section className="panel"><p>固定版を読み込むと鳥瞰を表示します。</p><a href="#intake">資料を取り込む</a></section>}
       <div className="rs-workspace" hidden={workspace!=='agent'}><AgentSetup key={run?.runId} runId={run?.runId}/></div>
       {run && <>
-        {snap && <div className="rs-workspace" hidden={workspace!=='book'}><ProjectBook caseId={run.caseId} key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
+        {snap && <div className="rs-workspace" hidden={workspace!=='book'}><ProjectBook active={workspace==='book'} caseId={run.caseId} key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
           scope={{snapshotId:snap.snapshotId,target:run.input.target,files:snap.files,excludedCount:snap.excluded?.length}}
           onPlan={plan=>setBookPhase(plan?.phase)} onEvidence={openEvidence}/></div>}
         <div className="rs-workspace" hidden={workspace!=='review' && workspace!=='deliver'}>

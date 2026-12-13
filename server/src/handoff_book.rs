@@ -316,9 +316,9 @@ impl<'a> Book<'a> {
             summary.push(vec![
                 "調査の範囲".into(),
                 format!(
-                    "対象ファイル {} 件。調査完了 {} 単位、保留 {} 単位。自動分類できなかった対象ファイル {} 件。調査の完了件数は、仕様の網羅性を示すものではない。",
+                    "対象ファイル {} 件。調査完了 {} 単位、保留 {} 単位。自動分類できなかった対象ファイル {} 件。うち未判定 {} 件。調査の完了件数は、仕様の網羅性を示すものではない。",
                     generation.indexed_count, generation.completed_units,
-                    generation.blocked_units, generation.unclassified_count
+                    generation.blocked_units, generation.unclassified_count + generation.file_dispositions.len(), generation.unclassified_count
                 ),
             ]);
         }
@@ -732,7 +732,25 @@ impl<'a> Book<'a> {
                 .unwrap_or_else(|| format!("{}–{} 行", e.start_line, e.end_line));
             out.push('（');
             out.push_str(&literal(&location.replace(['\r', '\n'], " ")));
-            out.push_str("）\n");
+            out.push('）');
+            out.push_str(e.source_role);
+            let fields = e
+                .claim_fields
+                .iter()
+                .filter(|k| {
+                    self.edition.case_field(k)
+                        || self.edition == Edition::Technical
+                            && crate::quality::TESTS
+                                .iter()
+                                .any(|(_, a, b)| *a == *k || *b == *k)
+                })
+                .map(|k| super::claim_label(k))
+                .collect::<Vec<_>>();
+            if !fields.is_empty() {
+                out.push_str(" ／ 対象項目：");
+                out.push_str(&literal(&fields.join("、")));
+            }
+            out.push('\n');
         }
         if !self.relationships.is_empty() {
             out.push_str("\n### 業務と実装の関係\n\n");

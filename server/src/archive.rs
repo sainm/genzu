@@ -111,6 +111,8 @@ fn supports_text(path: &str) -> bool {
                 "ts",
                 "tsx",
                 "js",
+                "mjs",
+                "cjs",
                 "jsx",
                 "vue",
                 "jsp",
@@ -122,6 +124,7 @@ fn supports_text(path: &str) -> bool {
                 "yml",
                 "properties",
                 "sql",
+                "ddl",
                 "md",
                 "txt",
                 "rs",
@@ -133,6 +136,8 @@ fn supports_text(path: &str) -> bool {
                 "scala",
                 "groovy",
                 "sh",
+                "ksh",
+                "job",
                 "bat",
                 "ps1",
                 "toml",
@@ -389,6 +394,9 @@ mod tests {
         assert!(path_info("/source.txt", false).is_err());
         assert!(path_info("folder//source.txt", false).is_err());
         assert!(supports_text("source/注文.JAVA"));
+        for ext in ["mjs", "cjs", "ksh", "job", "ddl"] {
+            assert!(supports_text(&format!("source/target.{ext}")));
+        }
         assert!(!supports_text("source/帳票.xlsx"));
     }
 }

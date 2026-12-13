@@ -12,9 +12,11 @@ type Anchor = {
   kind: string;
   value: string | null;
   relatedValue: string | null;
+  access?: 'read' | 'write';
   status: 'literal_declaration' | 'unresolved';
   note: string | null;
 };
+type Edge = {candidateId:string; fromAnchorId:string; toAnchorId:string; kind:string};
 type Structure = {
   snapshotId: string;
   indexedCount: number;
@@ -29,7 +31,8 @@ type Structure = {
   contextAnchors?: Anchor[];
   page:number;pageCount:number;matchedAnchors:number;matchedLinks:number;matchedGaps:number;
   analysisTruncated?:boolean;
-  links: {candidateId:string; fromAnchorId:string; toAnchorId:string; kind:string}[];
+  links: Edge[];
+  contextLinks?: Edge[];
   gaps: {anchorId:string; kind:string; reason:string}[];
   truncated: boolean;
   linkCandidatesPartial: boolean;
@@ -51,6 +54,10 @@ const kindLabels: Record<string,string> = {
   mybatis_result_ref:'取得結果の変換先',mybatis_result_map:'結果マッピング定義',
   mybatis_method:'Mapper メソッド',mybatis_statement:'Mapper XML の SQL 定義',mybatis_table:'XML 内の参照表',
   mybatis_annotation:'SQL 注釈メソッド',mybatis_annotation_table:'注釈 SQL の参照表',
+  jsp_struts_action:'JSP の Action 指定',struts_named_action:'Struts 2 の Action 名',
+  java_trace_method:'Java 処理',spring_route_entry:'HTTP 受付',java_batch_entry:'バッチ入口',
+  thymeleaf_form:'送信フォーム',thymeleaf_form_field:'送信項目',spring_request_parameter:'リクエスト引数',
+  thymeleaf_template:'画面テンプレート',spring_jdbc_sql:'JDBC の対象表',
   jsp_form_action:'フォーム送信先',jsp_page_reference:'ページ参照',
   struts_action:'Action パス',struts_forward:'Forward パス',struts_config_file:'Struts 構成ファイル',
   java_declared_class:'Java 完全修飾クラス名',webxml_struts_config:'Struts 構成参照',
@@ -77,11 +84,22 @@ export const linkLabels: Record<string,string> = {
   mapper_binding:'Mapper → XML 定義',mapper_access:'SQL → 参照表',entity_mapping:'エンティティ → テーブル指定',
   table_definition:'テーブル名 → テーブル定義',repository_entity:'Repository → エンティティ',jpql_entity:'JPQL → エンティティ',
   repository_method:'Repository → 操作',query_access:'操作 → クエリ対象',
+  same_action_name:'JSP → Struts 2 の Action 名',struts_handler:'Action → 処理メソッド',
+  spring_handler:'HTTP 受付 → 処理メソッド',batch_handler:'バッチ入口 → 処理メソッド',
+  jsp_form_route:'JSP → Spring 受付',thymeleaf_form_route:'Thymeleaf → Spring 受付',
+  java_typed_call:'型に基づく呼出し',java_persistence_call:'Java → Mapper／Repository',
+  jdbc_literal_sql:'Java → JDBC の SQL',literal_sql_table:'SQL → テーブル定義',
+  spring_returns_template:'処理 → 画面',form_request_parameter:'送信項目 → リクエスト引数',
   same_literal_path:'画面 → Action パス',declared_action_class:'Action 設定 → Java クラス',
   literal_config_reference:'配置設定 → Struts 構成',spring_prefix_composition:'Spring クラス／メソッドのパス合成',
   literal_http_route:'fetch GET → ハンドラー候補',explicit_orm_table:'ORM テーブル宣言 → DDL',
 };
 const PAGE = 30;
+const accessLabel=(a:Anchor)=>a.access==='read'?' · 参照候補':a.access==='write'?' · 更新候補':'';
+const traceKinds=new Set([
+  'jsp_form_action','jsp_struts_action','struts_action','struts_named_action','java_declared_class',
+  'spring_route_entry','java_batch_entry','java_trace_method','thymeleaf_form','spring_jdbc_sql',
+]);
 
 // Show complete paths when any step matches the filter. Shared fragments can
 // create cycles or many paths, so keep the raw link list below as the full index.
@@ -89,7 +107,7 @@ function dataPaths(links:{from:Anchor;to:Anchor}[], visible:Anchor[]) {
   const outgoing=new Map<Anchor,Anchor[]>(), incoming=new Set<Anchor>();
   const matching=new Set(visible);
   for(const {from,to} of links) {
-    if(!['mybatis','jpa'].includes(from.profile))continue;
+    if(!['mybatis','jpa'].includes(from.profile)&&!traceKinds.has(from.kind))continue;
     if(!outgoing.has(from))outgoing.set(from,[]);
     outgoing.get(from)!.push(to);
     incoming.add(to);
@@ -106,7 +124,10 @@ function dataPaths(links:{from:Anchor;to:Anchor}[], visible:Anchor[]) {
     }
     for(const a of next)walk([...path,a]);
   }
-  for(const a of outgoing.keys())if(!incoming.has(a))walk([a]);
+  // Prefer business entry points to isolated data mappings.
+  const roots=[...outgoing.keys()].filter(a=>!incoming.has(a));
+  roots.sort((a,b)=>Number(traceKinds.has(b.kind))-Number(traceKinds.has(a.kind)));
+  for(const a of roots)walk([a]);
   return paths;
 }
 
@@ -125,7 +146,7 @@ export default function SourceStructure({runId,onEvidence}: Props) {
     if (!opened) return;
     const abort = new AbortController();
     setError(''); setLoading(true); setPage(0);
-    const params=new URLSearchParams({page:String(chunk),profile,search:search.trim()});
+    const params=new URLSearchParams({page:String(chunk),profile,search:search.trim(),withPaths:'true'});
     const timer=setTimeout(()=>{
     void (async () => {
       try {
@@ -147,12 +168,12 @@ export default function SourceStructure({runId,onEvidence}: Props) {
   const rows = data?.anchors??[];
   const endpoints = [...rows,...(data?.contextAnchors??[])];
   const anchorsById = new Map(endpoints.map(a=>[a.anchorId,a]));
-  const linkRows = data?.links.flatMap(link => {
+  const resolve = (link:Edge) => {
     const from=anchorsById.get(link.fromAnchorId),to=anchorsById.get(link.toAnchorId);
     return from && to ? [{from,to,link}] : [];
-  }) ?? [];
-
-  const paths=dataPaths(linkRows,endpoints);
+  };
+  const linkRows = data?.links.flatMap(resolve) ?? [];
+  const paths=dataPaths([...linkRows,...(data?.contextLinks??[]).flatMap(resolve)],endpoints);
   return <section id="structure" className="panel source-structure">
     <div className="tag">SOURCE / STRUCTURE</div>
     <h2>ソース構造索引</h2>
@@ -195,14 +216,14 @@ export default function SourceStructure({runId,onEvidence}: Props) {
           <button type="button" className="secondary" disabled={chunk+1>=data.pageCount} onClick={()=>setChunk(chunk+1)}>次の取得範囲</button>
         </>}
       </div>
-      {data.pageCount>1 && <p className="muted">宣言・関係・要確認事項は別々に分割されます。経路図はこの範囲の関係のみを表示します。特定の宣言を探すには上の検索欄を使ってください。</p>}
+      {data.pageCount>1 && <p className="muted">宣言・関係・要確認事項は別々に分割されます。経路図には取得範囲の前後の関係も補足します。特定の宣言を探すには上の検索欄を使ってください。</p>}
       {paths.length>0&&<section className="db-trace" aria-label="データアクセスの候補">
         <h3>処理とデータのつながり</h3>
-        <p>項目を選ぶと原文が開きます。実行時の条件や更新範囲は別途確認してください。</p>
+        <p>項目を選ぶと原文が開きます。参照・更新は SQL から読み取った候補です。実行やコミットを確認したものではありません。</p>
         <ol>{paths.map(path=><li key={path.map(a=>a.anchorId).join('/')}>
-          <strong>{path[0].profile==='mybatis'?'MyBatis':'JPA'}</strong>
+          <strong>{path[0].profile==='mybatis'?'MyBatis':path[0].profile==='jpa'?'JPA':kindLabels[path[0].kind]}</strong>
           {path.map((a,i)=><button type="button" key={a.anchorId} className="secondary" disabled={!onEvidence} onClick={()=>onEvidence?.(a.sourceId,a.startLine,a.endLine)}>
-            <small>{i>0?'→ ':''}{kindLabels[a.kind]??a.kind}</small>{a.value}
+            <small>{i>0?'→ ':''}{kindLabels[a.kind]??a.kind}{accessLabel(a)}</small>{a.value}
             <small>{a.relativePath}:{a.startLine}</small>
           </button>)}
         </li>)}</ol>
@@ -213,7 +234,7 @@ export default function SourceStructure({runId,onEvidence}: Props) {
         <table>
           <thead><tr><th>宣言種別</th><th>宣言値</th><th>出典</th></tr></thead>
           <tbody>{rows.slice(page*PAGE,(page+1)*PAGE).map(a=><tr key={a.anchorId}>
-            <td>{kindLabels[a.kind] ?? a.kind}</td>
+            <td>{kindLabels[a.kind] ?? a.kind}{accessLabel(a)}</td>
             <td>{a.value ? <><code>{a.value}</code>{a.relatedValue && <> · <code>{a.relatedValue}</code></>}</> : <span className="source-structure-warning">未解決{a.note ? `：${notes[a.note] ?? a.note}` : ''}</span>}</td>
             <td>
               {onEvidence ? <button className="secondary" type="button" onClick={()=>onEvidence(a.sourceId,a.startLine,a.endLine)}>
@@ -240,10 +261,10 @@ export default function SourceStructure({runId,onEvidence}: Props) {
       </details>}
       {data.gaps.length>0 && <details>
         <summary>自動接続しない関係 {data.gaps.length} 件</summary>
-        <ul>{data.gaps.map(gap=>{
+        <ul>{data.gaps.map((gap,i)=>{
           const anchor=anchorsById.get(gap.anchorId);
-          return <li key={gap.anchorId+gap.kind}><code>{anchor?.value}</code> {anchor?.relativePath}:{anchor?.startLine}：
-            {gap.reason==='ambiguous_static_targets' ? '候補が複数あり未確定' : '一意な静的参照先なし'}</li>;
+          return <li key={gap.anchorId+gap.kind+i}><code>{anchor?.value}</code> {anchor?.relativePath}:{anchor?.startLine}：
+            {gap.kind==='java_depth_limit' ? '呼出し追跡は 5 段まで' : gap.reason==='ambiguous_static_targets' ? '候補が複数あり未確定' : '一意な静的参照先なし'}</li>;
         })}</ul>
       </details>}
       </>}

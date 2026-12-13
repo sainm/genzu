@@ -3,6 +3,7 @@
 import argparse
 import csv
 import hashlib
+import http.client
 import io
 import json
 import re
@@ -41,11 +42,30 @@ def allow_source(path):
             and PATHS.fullmatch(path.removeprefix(ROOT)) is not None)
 
 
+def suite_bytes():
+    return (Path(__file__).resolve().parents[1] / "eval" / "shirube-blind.json").read_bytes().replace(b"\r\n", b"\n")
+
+
+def verify_scope(source, files):
+    # Compare all paths AND contents, independent of archive compression/timestamps.
+    ledger = json.loads(suite_bytes())
+    require(ledger["sampleCommit"] == PIN, "Benchmark sample pin changed")
+    require(len(files) == SOURCE_COUNT and all(map(allow_source, files)), "Source-only allowlist mismatch")
+    manifest = "".join(f"{name}\0{digest(source.read(name))}\n" for name in sorted(files))
+    require(digest(manifest.encode()) == ledger["sourceManifestSha256"], "Input does not match pinned source bytes")
+    for scenario in ledger["scenarios"]:
+        for branch in scenario["checks"]:
+            for proof in branch["proofs"]:
+                matches = [name for name in files if name.endswith("/" + proof["path"])]
+                require(len(matches) == 1 and proof["contains"].encode() in source.read(matches[0]),
+                        f"Reviewer reference is missing or ambiguous: {branch['id']}")
+
+
 def prepare(repo, dest):
     seed = subprocess.check_output(["git", "-C", str(repo), "archive", "--format=zip", PIN, ROOT])
     with zipfile.ZipFile(io.BytesIO(seed)) as source:
         keep = sorted(x for x in names(source) if allow_source(x))
-        require(len(keep) == SOURCE_COUNT, "Pinned source allowlist count changed")
+        verify_scope(source, keep)
         require(ROOT + "pom.xml" in keep and ROOT + "db/h2/ddl.sql" in keep, "Pinned sample incomplete")
         require(any(x.endswith("publication.html") for x in keep), "Expected publication screen not found")
         with dest.open("xb") as target, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as out:
@@ -63,7 +83,7 @@ def rows(archive, file):
 def check(source_path, package_path, expected_run, expected_snapshot):
     with zipfile.ZipFile(source_path) as source, zipfile.ZipFile(package_path) as book:
         included, emitted = names(source), names(book)
-        require(len(included) == SOURCE_COUNT and all(map(allow_source, included)), "Input is not a source-only Shirube ZIP")
+        verify_scope(source, included)
         require(BOOKS <= emitted, "Both Markdown and XLSX editions must be present")
         manifest = json.loads(book.read("delivery-manifest.json"))
         require(manifest["schemaVersion"] == "genzu.handoff.v2", "Unsupported delivery schema")
@@ -110,6 +130,48 @@ def check(source_path, package_path, expected_run, expected_snapshot):
                           "registeredSources": len(sources), "verifiedEvidenceRows": len(evidence)}))
 
 
+def attempt(args):
+    """No model invocation, workspace access, or network destination except local Genzu."""
+    require(1 <= args.port <= 65535 and re.fullmatch(r"[a-f0-9]{64}", args.run_id), "Bad port or Run ID")
+    root = "/api/v1/projects/workspace/runs/" + args.run_id
+
+    def call(route, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=20)
+        try:
+            conn.request("GET" if body is None else "POST", root + route,
+                         json.dumps(body).encode() if body is not None else None,
+                         {"X-Genzu-Local": "1", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            require(response.status == 200, f"Genzu HTTP {response.status} on {route}")
+            return json.loads(response.read())
+        finally:
+            conn.close()
+
+    suite = digest(suite_bytes())
+    plan = call("/generation")
+    ledger = call("/evaluations")
+    require(plan["runId"] == args.run_id and plan["scope"]["indexedCount"] == SOURCE_COUNT
+            and not plan.get("increment") and ledger["blindSuite"] == suite,
+            "Run must use all pinned sources, a fresh plan, and the same reviewer benchmark")
+    require(not plan.get("workflowRevision"), "An integrated draft exists; grade it in the Web review instead")
+    if args.command == "preflight":
+        require(not any(r["semanticAcceptance"] == "aborted" for r in ledger["history"]),
+                "An aborted trial is already recorded: use a new Run for a first attempt")
+        require(all(u["status"] == "pending" and u["attempts"] == 0 for u in plan["units"]),
+                "Work already started: do not present a resumed Run as a fresh attempt")
+        print(json.dumps({"status": "preflight_only", "modelVerified": False, "runId": args.run_id,
+                          "snapshotId": plan["snapshotId"], "suiteId": suite, "units": len(plan["units"])}))
+        return
+    require(args.snapshot_id == plan["snapshotId"], "Unexpected Snapshot")
+    record = call("/evaluations", {"suiteId": suite, "revision": call("/workflow")["revision"],
+                  "mode": "aborted", "client": args.client, "model": args.model,
+                  "execution": {"clientVersion": args.client_version, "launch": args.launch,
+                                "promptCount": args.prompts, "resumeCount": args.resumes,
+                                "elapsedSeconds": args.seconds, "note": args.reason}})
+    print(json.dumps({k:record[k] for k in ("runId", "snapshotId", "recordId", "semanticAcceptance",
+                                          "scenariosPassed", "scenariosTotal", "passed", "total")}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -121,15 +183,31 @@ def main():
     v.add_argument("delivery_zip", type=Path)
     v.add_argument("--run-id")
     v.add_argument("--snapshot-id")
+    preflight = sub.add_parser("preflight")
+    a = sub.add_parser("abort")
+    for command in (preflight, a):
+        command.add_argument("--run-id", required=True)
+        command.add_argument("--port", type=int, default=4318)
+    a.add_argument("--snapshot-id", required=True)
+    a.add_argument("--client", required=True)
+    a.add_argument("--client-version", required=True)
+    a.add_argument("--model", default="未確認")
+    a.add_argument("--launch", required=True)
+    a.add_argument("--reason", required=True)
+    a.add_argument("--seconds", type=int, required=True)
+    a.add_argument("--prompts", type=int, required=True)
+    a.add_argument("--resumes", type=int, default=0)
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(args.sample_repo, args.zip_out)
-    else:
+    elif args.command == "verify":
         check(args.source_zip, args.delivery_zip, args.run_id, args.snapshot_id)
+    else:
+        attempt(args)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
+    except (OSError, http.client.HTTPException, ValueError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         sys.exit(f"FAIL: {error}")

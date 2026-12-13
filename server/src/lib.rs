@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod business_graph;
+pub mod claim_evidence;
 pub mod coverage;
 mod delivery;
 pub mod discovery;

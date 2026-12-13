@@ -165,7 +165,7 @@ fn is_build_manifest(name: &str) -> bool {
     ) || name.ends_with(".csproj")
 }
 
-fn classification(path: &str) -> &'static str {
+pub(crate) fn classification(path: &str) -> &'static str {
     let name = basename(path);
     if path
         .split('/')
@@ -200,7 +200,7 @@ fn classification(path: &str) -> &'static str {
         }
         "java" | "kt" | "scala" | "groovy" | "go" | "rust" | "rs" | "py" | "js" | "jsx" | "ts"
         | "tsx" | "rb" | "php" | "cs" | "c" | "cc" | "cpp" | "h" | "hpp" | "swift" | "vb"
-        | "sh" | "ps1" | "bat" => "application_code",
+        | "sh" | "ps1" | "bat" | "ksh" | "job" | "mjs" | "cjs" => "application_code",
         "xml" | "yml" | "yaml" | "json" | "toml" | "ini" | "cfg" | "conf" | "properties" => {
             "configuration"
         }

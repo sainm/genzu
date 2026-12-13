@@ -83,11 +83,15 @@ async function main() {
     assert(Array.isArray(indexPage.contextAnchors));
     const controller=snap.files.find(f=>f.relativePath.endsWith('ReleaseController.java'));
     const args={sourceId:controller.sourceId,startLine:4,endLine:4};
-    const quote={...args,evidenceId:(await tool('genzu_read_source',args)).evidence.evidenceId,side:'implementation'};
+    const firstQuote=await tool('genzu_read_source',args);
+    assert.equal(firstQuote.sourceRole,'implementation');
+    const quote={...args,evidenceId:firstQuote.evidence.evidenceId,side:'implementation'};
     const row=(id,profileId,fields)=>({id,profileId,sectionId:'main',text:'未解消の指摘があると公開を中止する。',status:'observed',sourceRefs:[quote],fields});
     const book=row('business','book_overview',{purpose:'設計書を公開する。',actors:'公開担当',workflow:'承認後に公開',rules:'指摘なし',exceptions:'指摘があれば中止'});
     const tech=row('technical','technical_overview',{architecture:'Web と DB',components:'画面と Controller',sharedServices:'指摘確認',boundaries:'トランザクションの範囲は未確認'});
     const published=row('release','use_case',{useCaseId:'UC-PUB-01',title:'設計書の公開',businessBasis:'implementation',actors:'公開担当',workflow:'公開操作',rules:'指摘があれば止める',exceptions:'修正後に再試験',entry:'POST /publish',processing:'指摘確認後に公開判定',data:'公開データ',transaction:'原文からは確認できない',failure:'ブロック応答',regression:'指摘がある場合の回帰'});
+    const claimKeys=['rules','exceptions','data','transaction','failure'];
+    published.claimEvidence=Object.fromEntries(claimKeys.map(k=>[k,[quote.evidenceId]]));
     const pending={id:'retake',profileId:'use_case',sectionId:'main',text:'再試験条件は不足。',status:'unresolved',reason:'再試験の定義が未取得',sourceRefs:[],fields:{useCaseId:'UC-RETEST',title:'再試験'}};
     const cycle=snap.files.find(f=>f.relativePath.endsWith('NightlyCycle.java'));
     const outside=snap.files.find(f=>f.relativePath.endsWith('OtherTask.java'));
@@ -170,6 +174,19 @@ async function main() {
         await reject('genzu_add_generation_chapter',{chapter:{...amendment,...core,expectedRevision:2,idempotencyKey:'duplicate-chapter'}},'invalid_request');
       }
       if(u.profileId==='use_case'){
+        const secondArgs={...args,startLine:3,endLine:3};
+        const spoof={...secondArgs,evidenceId:(await tool('genzu_read_source',secondArgs)).evidence.evidenceId,side:'business'};
+        const claims=published.claimEvidence;
+        for (const attempt of [
+          {...published,claimEvidence:{}},
+          {...published,claimEvidence:{...claims,transaction:[]}},
+          {...published,claimEvidence:{...claims,transaction:[spoof.evidenceId]}},
+          {...published,claimEvidence:{...claims,transaction:[quote.evidenceId,quote.evidenceId]}},
+          {...published,claimEvidence:{...claims,fiction:[quote.evidenceId]}},
+          {...published,fields:{...published.fields,readSet:'現行版の審査結果を取得'}},
+          {...published,fields:{...published.fields,businessBasis:'documented'},sourceRefs:[quote,spoof],
+            claimEvidence:{...claims,rules:[quote.evidenceId,spoof.evidenceId]}}
+        ]) await reject('genzu_complete_generation_unit',{result:{...core,statements:[attempt]}},'invalid_request');
         for(const bad of [{rules:'TBD。'},{normalCondition:'承認済みの状態で公開を実行する。'}]){
           const invalidRow={...published,fields:{...published.fields,...bad}};
           await reject('genzu_complete_generation_unit',{result:{...core,statements:[invalidRow]}},'invalid_request');
@@ -185,6 +202,8 @@ async function main() {
     assert.equal((await resume()).nextAction,'return_to_web');
     await reject('genzu_get_run',{offset:1,expectedRevision:workflow.revision+1},'conflict');
     const rowCoverage=(await http(run+'/coverage')).rows.find(r=>r.useCaseId==='UC-PUB-01');
+    assert.equal(rowCoverage.sourceRoles[quote.evidenceId],'implementation');
+    assert.equal(rowCoverage.claimIssue,undefined);
     assert(rowCoverage.qualityFindings.some(f=>f.field==='transaction'&&!f.blocking));
     assert(rowCoverage.qualityFindings.some(f=>f.field==='regression'));
     const diag=await tool('genzu_investigate',{view:'tasks',expectedRevision:workflow.revision,statementId:rowCoverage.statementId});
@@ -253,6 +272,9 @@ async function main() {
     assert.equal(manifest.outputKind,'limited');
     assert(!zipRead(zip,'technical-design.md').includes('公開記録の保管処理'));
     assert(!zipRead(zip,'source-register.csv').includes('NightlyCycle.java'));
+    assert.match(zipRead(zip,'evidence.csv'),/data,exceptions,failure,rules,transaction/);
+    assert.match(zipRead(zip,'technical-design.md'),/対象項目：.*トランザクション・ロック/);
+    assert.match(zipRead(zip,'business-spec.md'),/対象項目：.*業務判断/);
     assert.equal((await http(run+'/deliveries'))[0].sha256.length,64);
     const remains=workflow.draft.statements.find(s=>s.fields?.useCaseId==='UC-RETEST');
     const recorded=await http(run+'/review-decisions',{expectedRevision:revis,idempotencyKey:'retake-gap',reviewer:'担当者',decisions:[

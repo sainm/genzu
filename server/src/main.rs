@@ -334,11 +334,36 @@ async fn assemble_generation(
 ) -> Api<Workflow> {
     work(move || a.repo.assemble_generation(&p, &id)).await
 }
+async fn recover_generation(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(input): Json<genzu::generation::RecoverUnits>,
+) -> Api<GenerationView> {
+    work(move || a.repo.recover_generation(&p, &id, input)).await
+}
+async fn resolve_sources(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(input): Json<genzu::generation::ResolveSources>,
+) -> Api<GenerationView> {
+    work(move || a.repo.resolve_generation_sources(&p, &id, input)).await
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RetryEpoch {
+    #[serde(default)]
+    expected_revision: u64,
+}
 async fn retry_generation(
     State(a): State<App>,
     Path((p, id, unit)): Path<(String, String, String)>,
+    Query(epoch): Query<RetryEpoch>,
 ) -> Api<GenerationView> {
-    work(move || a.repo.retry_generation_unit(&p, &id, &unit)).await
+    work(move || {
+        a.repo
+            .retry_generation_unit_at(&p, &id, &unit, epoch.expected_revision)
+    })
+    .await
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -758,6 +783,14 @@ async fn main() -> io::Result<()> {
         .route(
             "/api/v1/projects/{project}/runs/{id}/generation/assemble",
             post(assemble_generation),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/generation/recover",
+            post(recover_generation),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/generation/source-decisions",
+            post(resolve_sources),
         )
         .route(
             "/api/v1/projects/{project}/runs/{id}/generation/units/{unit}/retry",

@@ -37,6 +37,8 @@ pub struct StudioSelection {
     #[serde(default)]
     pub source_set_ids: Vec<String>,
     pub plan_revision: Option<String>,
+    #[serde(default)]
+    pub business_document_ids: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +48,8 @@ pub struct FrozenPlan {
     pub snapshot_id: String,
     pub plan_revision: String,
     pub source_set_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub business_document_ids: Vec<String>,
     pub catalog: Value,
 }
 #[derive(Deserialize)]
@@ -180,7 +184,12 @@ impl Repository {
             || stored.run_id != id
             || stored.snapshot_id != run.input.snapshot_id
             || stored.plan_revision
-                != plan_hash(&stored.snapshot_id, &stored.source_set_ids, &stored.catalog)?
+                != signed_plan_hash(
+                    &stored.snapshot_id,
+                    &stored.source_set_ids,
+                    &stored.catalog,
+                    &stored.business_document_ids,
+                )?
         {
             return Err(Error::Unavailable);
         }
@@ -255,12 +264,34 @@ impl Repository {
                 "固定資料に存在する索引済みの範囲を選んでください",
             ));
         }
+        // Only the human-selected files in this fixed scope can acquire
+        // business-document authority. A source-set name is never authority.
+        let mut docs = selection.business_document_ids;
+        docs.sort();
+        let eligible = snap
+            .files
+            .iter()
+            .filter(|f| {
+                requested.contains(&f.source_set_id)
+                    && crate::claim_evidence::SourceRole::classify(f)
+                        == crate::claim_evidence::SourceRole::ReferenceDocument
+            })
+            .map(|f| f.source_id.as_str())
+            .collect::<BTreeSet<_>>();
+        if docs.windows(2).any(|w| w[0] == w[1])
+            || docs.iter().any(|id| !eligible.contains(id.as_str()))
+        {
+            return Err(Error::Invalid(
+                "業務資料は対象範囲内の文書から重複なく指定してください。コード・テスト・対象外の資料は指定できません。",
+            ));
+        }
         let groups: Vec<_> = requested.into_iter().collect();
         if let Ok(prior) = self.run(project, &id) {
             let plan = self.frozen_plan(project, &id)?.ok_or(Error::Conflict)?;
             if prior.input != input
                 || plan.case_id != case.case_id
                 || plan.source_set_ids != groups
+                || plan.business_document_ids != docs
                 || selection
                     .plan_revision
                     .as_ref()
@@ -277,7 +308,7 @@ impl Repository {
             .filter(|p| p.is_object())
             .cloned()
             .ok_or(Error::Unavailable)?;
-        let revision = plan_hash(&input.snapshot_id, &groups, &catalog)?;
+        let revision = signed_plan_hash(&input.snapshot_id, &groups, &catalog, &docs)?;
         if selection
             .plan_revision
             .as_ref()
@@ -291,6 +322,7 @@ impl Repository {
             snapshot_id: input.snapshot_id.clone(),
             plan_revision: revision.clone(),
             source_set_ids: groups,
+            business_document_ids: docs,
             catalog,
         };
         let root = self.project(project)?;
@@ -315,6 +347,23 @@ impl Repository {
         write_json(&root.join("runs").join(&id), &run)?;
         Ok(run)
     }
+}
+
+fn signed_plan_hash(
+    snapshot: &str,
+    groups: &[String],
+    catalog: &Value,
+    docs: &[String],
+) -> Result<String> {
+    // Preserve the exact hash of pre-role plans. No designation means no
+    // document may establish a documented business basis.
+    if docs.is_empty() {
+        return plan_hash(snapshot, groups, catalog);
+    }
+    Ok(digest(
+        serde_json::to_vec(&("genzu.book-plan.v2", snapshot, groups, catalog, docs))
+            .map_err(|_| Error::Unavailable)?,
+    ))
 }
 
 pub fn plan_hash(snapshot: &str, groups: &[String], catalog: &Value) -> Result<String> {

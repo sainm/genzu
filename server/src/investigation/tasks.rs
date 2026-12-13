@@ -25,8 +25,8 @@ fn candidates(index: &Index, row: &Statement, field: &str) -> Vec<Value> {
         for fact in node.facts() {
             let useful = match field {
                 "transaction" => fact.kind == "transaction",
-                "readSet" => matches!(fact.kind.as_str(), "read" | "data"),
-                "writeSet" => matches!(fact.kind.as_str(), "write" | "data"),
+                "readSet" => fact.kind == "read",
+                "writeSet" => fact.kind == "write",
                 "data" => {
                     matches!(fact.kind.as_str(), "write" | "read" | "data")
                 }
