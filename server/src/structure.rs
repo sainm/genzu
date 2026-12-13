@@ -1,19 +1,61 @@
 //! Bounded, read-only declaration inventory. No parser execution, build, network or code evaluation.
 use super::{Error, FileMeta, MAX_LINES, Repository, Result, digest};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 mod persistence;
 mod spring_trace;
 
-const MAX_ANCHORS: usize = 600;
-const MAX_LINKS: usize = 350;
+// The transport budget is independent of the scan and the ambiguity check.
+const PAGE_ANCHORS: usize = 600;
+const PAGE_LINKS: usize = 350;
+const MAX_ANCHORS: usize = 100_000;
+const MAX_LINKS: usize = 150_000;
+#[derive(Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StructureQuery {
+    /// Zero-based page. Continue until nextPage is null.
+    pub page: Option<usize>,
+    /// Anchors per page (1–600). Links and gaps each use at most 350.
+    pub page_size: Option<usize>,
+    /// Search source set, path, declaration, or associated name across the full inventory.
+    pub search: Option<String>,
+    pub profile: Option<String>,
+}
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Paging {
+    page: usize,
+    page_size: usize,
+    page_count: usize,
+    next_page: Option<usize>,
+    matched_anchors: usize,
+    matched_links: usize,
+    matched_gaps: usize,
+    analysis_truncated: bool,
+    context_anchors: Vec<Anchor>,
+}
+pub(super) type Cache = Arc<Mutex<Option<CachedIndex>>>;
+pub(super) struct CachedIndex {
+    project: String,
+    stamps: Vec<(u64, SystemTime)>,
+    index: Arc<Structure>,
+}
+
 const MAX_UNAVAILABLE: usize = 50;
 const MAX_TOKEN: usize = 240;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Structure {
+    #[serde(flatten)]
+    paging: Paging,
+    #[serde(skip)]
+    anchor_positions: BTreeMap<String, usize>,
+    #[serde(skip)]
+    trace_links: BTreeSet<String>,
     run_id: String,
     snapshot_id: String,
     inventory_version: &'static str,
@@ -32,7 +74,7 @@ pub struct Structure {
     link_candidates_partial: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Unavailable {
     source_id: String,
@@ -40,7 +82,7 @@ struct Unavailable {
     relative_path: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Anchor {
     pub anchor_id: String,
@@ -57,7 +99,7 @@ pub struct Anchor {
     pub note: Option<&'static str>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Link {
     pub candidate_id: String,
@@ -67,7 +109,7 @@ pub struct Link {
     pub status: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Gap {
     anchor_id: String,
@@ -86,12 +128,64 @@ struct Match {
 
 impl Repository {
     pub fn structure(&self, project: &str, run_id: &str) -> Result<Structure> {
+        self.structure_page(project, run_id, StructureQuery::default())
+    }
+    pub fn structure_page(
+        &self,
+        project: &str,
+        run_id: &str,
+        q: StructureQuery,
+    ) -> Result<Structure> {
+        if !(1..=PAGE_ANCHORS).contains(&q.page_size.unwrap_or(PAGE_ANCHORS))
+            || q.search.as_ref().is_some_and(|s| s.len() > 512)
+            || q.profile.as_ref().is_some_and(|s| s.len() > 64)
+        {
+            return Err(Error::Invalid("取得件数または検索条件が範囲外です"));
+        }
+        let index = self.structure_index(project, run_id, false)?;
+        index.page(q)
+    }
+
+    // One immutable run at a time per process. Never trust a page or the cache for
+    // a graph mutation. Coalesce scans and invalidate changed or missing blobs.
+    pub(crate) fn structure_index(
+        &self,
+        project: &str,
+        run_id: &str,
+        verify: bool,
+    ) -> Result<Arc<Structure>> {
         let run = self.run(project, run_id)?;
         let s = self.snapshot(project, &run.input.snapshot_id)?;
+        let dir = self.project(project)?.join("blobs");
+        let mut cache = self
+            .structure_cache
+            .lock()
+            .map_err(|_| Error::Unavailable)?;
+        let stamps = s
+            .files
+            .iter()
+            .map(|f| {
+                let meta = std::fs::metadata(dir.join(&f.content_hash)).ok()?;
+                Some((meta.len(), meta.modified().ok()?))
+            })
+            .collect::<Option<Vec<_>>>();
+        if !verify
+            && let Some(c) = cache.as_ref()
+            && c.project == project
+            && c.index.run_id == run_id
+            && c.index.snapshot_id == s.snapshot_id
+            && stamps.as_ref() == Some(&c.stamps)
+        {
+            return Ok(c.index.clone());
+        }
+        *cache = None;
         let mut inventory = Structure {
+            paging: Paging::default(),
+            anchor_positions: BTreeMap::new(),
+            trace_links: BTreeSet::new(),
             run_id: run.run_id,
             snapshot_id: s.snapshot_id,
-            inventory_version: "literal-declarations-v4",
+            inventory_version: "literal-declarations-v5",
             indexed_count: s.files.len(),
             excluded_count: s.excluded.as_ref().map(Vec::len),
             scanned_count: 0,
@@ -165,11 +259,133 @@ impl Repository {
             trace.finish(&mut inventory);
         }
         persistence::connect(&mut inventory);
-        Ok(inventory)
+        inventory.trace_links.clear();
+        inventory.anchor_positions = inventory
+            .anchors
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.anchor_id.clone(), i))
+            .collect();
+        let index = Arc::new(inventory);
+        if let Some(stamps) = stamps
+            && index.unavailable_count == 0
+        {
+            *cache = Some(CachedIndex {
+                project: project.to_owned(),
+                stamps,
+                index: index.clone(),
+            });
+        }
+        Ok(index)
     }
 }
 
 impl Structure {
+    fn page(&self, q: StructureQuery) -> Result<Structure> {
+        let page = q.page.unwrap_or(0);
+        let size = q.page_size.unwrap_or(PAGE_ANCHORS);
+        let per_links = size.min(PAGE_LINKS);
+        let needle = q.search.unwrap_or_default().trim().to_lowercase();
+        let profile = q.profile.unwrap_or_default();
+        let all = needle.is_empty() && profile.is_empty();
+        let mut hits = BTreeSet::new();
+        let mut anchors = Vec::new();
+        let mut links = Vec::new();
+        let mut gaps = Vec::new();
+        let mut paging = Paging {
+            page,
+            page_size: size,
+            analysis_truncated: self.truncated,
+            ..Default::default()
+        };
+        for a in &self.anchors {
+            if !profile.is_empty() && a.profile != profile {
+                continue;
+            }
+            if !needle.is_empty()
+                && ![
+                    a.source_set_id.as_str(),
+                    &a.relative_path,
+                    a.value.as_deref().unwrap_or(""),
+                    a.related_value.as_deref().unwrap_or(""),
+                ]
+                .iter()
+                .any(|v| v.to_lowercase().contains(&needle))
+            {
+                continue;
+            }
+            if !all {
+                hits.insert(a.anchor_id.as_str());
+            }
+            if paging.matched_anchors / size == page {
+                anchors.push(a.clone());
+            }
+            paging.matched_anchors += 1;
+        }
+        let matches = |id: &str| all || hits.contains(id);
+        for l in &self.links {
+            if !matches(&l.from_anchor_id) && !matches(&l.to_anchor_id) {
+                continue;
+            }
+            if paging.matched_links / per_links == page {
+                links.push(l.clone());
+            }
+            paging.matched_links += 1;
+        }
+        for g in &self.gaps {
+            if !matches(&g.anchor_id) {
+                continue;
+            }
+            if paging.matched_gaps / per_links == page {
+                gaps.push(g.clone());
+            }
+            paging.matched_gaps += 1;
+        }
+        paging.page_count = 1
+            .max(paging.matched_anchors.div_ceil(size))
+            .max(paging.matched_links.div_ceil(per_links))
+            .max(paging.matched_gaps.div_ceil(per_links));
+        if page >= paging.page_count {
+            return Err(Error::Invalid("指定したページは存在しません"));
+        }
+        paging.next_page = (page + 1 < paging.page_count).then_some(page + 1);
+        // Supplemental endpoints are not part of the cursor stream. Every edge
+        // remains inspectable even when its endpoints occur on different pages.
+        let mut seen: BTreeSet<&str> = anchors.iter().map(|a| a.anchor_id.as_str()).collect();
+        for id in links
+            .iter()
+            .flat_map(|l| [&l.from_anchor_id, &l.to_anchor_id])
+            .chain(gaps.iter().map(|g| &g.anchor_id))
+        {
+            if seen.insert(id)
+                && let Some(&pos) = self.anchor_positions.get(id)
+            {
+                paging.context_anchors.push(self.anchors[pos].clone());
+            }
+        }
+        Ok(Structure {
+            run_id: self.run_id.clone(),
+            snapshot_id: self.snapshot_id.clone(),
+            inventory_version: self.inventory_version,
+            indexed_count: self.indexed_count,
+            excluded_count: self.excluded_count,
+            scanned_count: self.scanned_count,
+            unsupported_count: self.unsupported_count,
+            unavailable_count: self.unavailable_count,
+            unavailable: self.unavailable.clone(),
+            profiles: self.profiles.clone(),
+            detected_anchors: self.detected_anchors,
+            truncated: self.truncated || paging.page_count > 1,
+            link_candidates_partial: self.link_candidates_partial,
+            paging,
+            anchors,
+            links,
+            gaps,
+            anchor_positions: BTreeMap::new(),
+            trace_links: BTreeSet::new(),
+        })
+    }
+
     fn push(&mut self, profile: &'static str, file: &FileMeta, m: Match) {
         self.detected_anchors += 1;
         if self.anchors.len() == MAX_ANCHORS {
@@ -228,12 +444,13 @@ impl Structure {
                 continue;
             };
             let group = a.source_set_id.as_str();
-            let (kind, targets): (&str, Vec<&Anchor>) = match a.kind {
+            let expected;
+            let (kind, targets): (&str, &[&Anchor]) = match a.kind {
                 "jsp_form_action" if http_path(value) => (
                     "same_literal_path",
                     by_value
                         .get(&(group, "struts_action", value))
-                        .cloned()
+                        .map(Vec::as_slice)
                         .unwrap_or_default(),
                 ),
                 "struts_action" if a.related_value.is_some() => (
@@ -241,7 +458,7 @@ impl Structure {
                     a.related_value
                         .as_deref()
                         .and_then(|value| by_value.get(&(group, "java_declared_class", value)))
-                        .cloned()
+                        .map(Vec::as_slice)
                         .unwrap_or_default(),
                 ),
                 "webxml_struts_config" => {
@@ -250,17 +467,14 @@ impl Structure {
                         .relative_path
                         .strip_suffix("WEB-INF/web.xml")
                         .filter(|r| r.is_empty() || r.ends_with('/'));
-                    let expected = root.map(|r| format!("{r}{segment}"));
+                    expected = root.map(|r| format!("{r}{segment}"));
                     (
                         "literal_config_reference",
-                        self.anchors
-                            .iter()
-                            .filter(|b| {
-                                b.kind == "struts_config_file"
-                                    && b.source_set_id == group
-                                    && expected.as_deref() == Some(b.relative_path.as_str())
-                            })
-                            .collect(),
+                        expected
+                            .as_deref()
+                            .and_then(|path| by_file.get(&(group, "struts_config_file", path)))
+                            .map(Vec::as_slice)
+                            .unwrap_or_default(),
                     )
                 }
 
@@ -268,29 +482,31 @@ impl Structure {
                     "spring_prefix_composition",
                     by_file
                         .get(&(group, "spring_class_prefix", &a.relative_path))
-                        .cloned()
+                        .map(Vec::as_slice)
                         .unwrap_or_default(),
                 ),
                 "frontend_fetch_get" => (
                     "literal_http_route",
                     by_value
                         .get(&(group, "express_get", value))
-                        .cloned()
+                        .map(Vec::as_slice)
                         .unwrap_or_default(),
                 ),
                 "orm_table" => (
                     "explicit_orm_table",
                     by_value
                         .get(&(group, "sql_create_table", value))
-                        .cloned()
+                        .map(Vec::as_slice)
                         .unwrap_or_default(),
                 ),
                 _ => continue,
             };
             // A fetch or config path may map to its own file in malformed/examples. Neither is a cross-file candidate.
             let targets: Vec<_> = targets
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|b| b.source_id != a.source_id || kind == "spring_prefix_composition")
+                .take(2)
                 .collect();
             if let [b] = targets.as_slice() {
                 if self.links.len() == MAX_LINKS {
@@ -1586,7 +1802,7 @@ app.get('/dup', second);"#,
         assert_eq!(output.unavailable_count, 1);
         assert_eq!(output.scanned_count, 649);
         assert_eq!(output.detected_anchors, 649);
-        assert_eq!(output.anchors.len(), MAX_ANCHORS);
+        assert_eq!(output.anchors.len(), PAGE_ANCHORS);
         assert!(output.truncated);
         assert!(output.links.is_empty());
         assert!(output.link_candidates_partial);

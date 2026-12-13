@@ -168,6 +168,7 @@ impl Repository {
             None
         };
         let draft = view.draft.ok_or(Error::Conflict)?;
+        let quotes = self.quote_batch(project, &view.snapshot_id)?;
         if selected.is_some() {
             let plan = plan.as_ref().ok_or(Error::Conflict)?;
             for row in draft.statements.iter().filter(|s| {
@@ -177,7 +178,7 @@ impl Repository {
                 )
             }) {
                 for quote in &row.source_refs {
-                    let e = self.verified_quote(project, &view.snapshot_id, quote)?;
+                    let e = quotes.verify(quote)?;
                     if !plan.scope.source_set_ids.contains(&e.file.source_set_id) {
                         return Err(Error::Invalid("限定交付の概要根拠が指定範囲にありません"));
                     }
@@ -333,7 +334,7 @@ impl Repository {
             })
         }) {
             for r in &s.source_refs {
-                let e = self.verified_quote(project, &view.snapshot_id, r)?;
+                let e = quotes.verify(r)?;
                 if !in_scope(&e.file.source_set_id) {
                     return Err(Error::Invalid("指定範囲外の根拠は交付できません"));
                 }

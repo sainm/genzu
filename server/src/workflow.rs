@@ -434,9 +434,44 @@ impl Repository {
         snapshot: &str,
         reference: &SourceRef,
     ) -> Result<Evidence> {
-        let evidence = self.evidence(
+        self.quote_batch(project, snapshot)?.verify(reference)
+    }
+
+    pub(crate) fn quote_batch<'a>(
+        &'a self,
+        project: &'a str,
+        snapshot: &'a str,
+    ) -> Result<QuoteBatch<'a>> {
+        let files = self
+            .snapshot(project, snapshot)?
+            .files
+            .into_iter()
+            .map(|f| (f.source_id.clone(), f))
+            .collect();
+        Ok(QuoteBatch {
+            repo: self,
             project,
             snapshot,
+            files,
+        })
+    }
+}
+
+/// A single fixed manifest lookup per operation. Blob hashes and quoted lines
+/// are still checked against disk, never reused across approvals or exports.
+pub(crate) struct QuoteBatch<'a> {
+    repo: &'a Repository,
+    project: &'a str,
+    snapshot: &'a str,
+    files: BTreeMap<String, crate::FileMeta>,
+}
+impl QuoteBatch<'_> {
+    pub(crate) fn verify(&self, reference: &SourceRef) -> Result<Evidence> {
+        let file = self.files.get(&reference.source_id).ok_or(Error::Missing)?;
+        let evidence = self.repo.evidence_file(
+            self.project,
+            self.snapshot,
+            file.clone(),
             ReadRequest {
                 source_id: reference.source_id.clone(),
                 start_line: reference.start_line,
@@ -448,7 +483,8 @@ impl Repository {
         }
         Ok(evidence)
     }
-
+}
+impl Repository {
     pub(crate) fn validate_statements(
         &self,
         project: &str,
@@ -472,6 +508,7 @@ impl Repository {
         let mut ids = BTreeSet::new();
         let mut evidence = BTreeMap::new();
         let mut total_quotes = 0;
+        let quotes = self.quote_batch(project, snapshot)?;
         for s in rows {
             slug(&s.id)?;
             slug(&s.profile_id)?;
@@ -493,7 +530,7 @@ impl Repository {
                     return Err(Error::Invalid("同じ原文を重複登録できません"));
                 }
                 if let std::collections::btree_map::Entry::Vacant(e) = evidence.entry(key) {
-                    self.verified_quote(project, snapshot, r)?;
+                    quotes.verify(r)?;
                     e.insert(());
                 }
                 sides.insert(r.side);

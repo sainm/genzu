@@ -76,6 +76,10 @@ async function main() {
     assert((await rpc('tools/call',{name:'genzu_get_run',arguments:{runId:'0'.repeat(64)}})).isError);
     assert((await rpc('tools/call',{name:'genzu_list_snapshots',arguments:{}})).isError);
     assert.deepEqual((await tool('genzu_get_generation_guide')).restorationPlan,plan);
+    const indexPage=await tool('genzu_read_structure',{pageSize:1,page:0});
+    assert.equal(indexPage.pageSize,1);
+    assert(indexPage.anchors.length<=1);
+    assert(Array.isArray(indexPage.contextAnchors));
     const controller=snap.files.find(f=>f.relativePath.endsWith('ReleaseController.java'));
     const args={sourceId:controller.sourceId,startLine:4,endLine:4};
     const quote={...args,evidenceId:(await tool('genzu_read_source',args)).evidence.evidenceId,side:'implementation'};
@@ -164,6 +168,12 @@ async function main() {
         await reject('genzu_add_generation_chapter',{chapter:{...amendment,...core,idempotencyKey:'stale-revision'}},'conflict');
         await reject('genzu_add_generation_chapter',{chapter:{...amendment,...core,expectedRevision:2,idempotencyKey:'duplicate-chapter'}},'invalid_request');
       }
+      if(u.profileId==='use_case'){
+        for(const bad of [{rules:'TBD。'},{normalCondition:'承認済みの状態で公開を実行する。'}]){
+          const invalidRow={...published,fields:{...published.fields,...bad}};
+          await reject('genzu_complete_generation_unit',{result:{...core,statements:[invalidRow]}},'invalid_request');
+        }
+      }
       const statements={book_overview:[book],technical_overview:[tech],use_case:[published,pending],batch:[batch],
         implementation_map:u.unitId===earlier?[implementation]:undefined}[u.profileId];
       if (statements) await tool('genzu_complete_generation_unit',{result:{...core,statements}});
@@ -172,6 +182,10 @@ async function main() {
     assert.equal((await resume()).nextAction,'assemble');
     const {workflow}=await tool('genzu_assemble_generation');
     assert.equal((await resume()).nextAction,'return_to_web');
+    await reject('genzu_get_run',{offset:1,expectedRevision:workflow.revision+1},'conflict');
+    const rowCoverage=(await http(run+'/coverage')).rows.find(r=>r.useCaseId==='UC-PUB-01');
+    assert(rowCoverage.qualityFindings.some(f=>f.field==='transaction'&&!f.blocking));
+    assert(rowCoverage.qualityFindings.some(f=>f.field==='regression'));
     const statusUrl=base+run+'/workflow';
     const headers={'X-Genzu-Local':'1'};
     const first=await fetch(statusUrl,{headers});

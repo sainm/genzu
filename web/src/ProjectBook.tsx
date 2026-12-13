@@ -72,6 +72,9 @@ export default function ProjectBook({runId,scope,initial,onPlan,onEvidence}: Pro
   const [loaded,setLoaded] = useState(Boolean(initial));
   const [error,setError] = useState('');
   const [pollFailed,setPollFailed] = useState(false);
+  const [unitPage,setUnitPage]=useState(0);
+  const [unitStatus,setUnitStatus]=useState('');
+  const [unitSearch,setUnitSearch]=useState('');
   const [retry,setRetry] = useState(0);
   const version = useRef(0);
   const mounted = useRef(false);
@@ -146,6 +149,9 @@ export default function ProjectBook({runId,scope,initial,onPlan,onEvidence}: Pro
   }
 
   const withSource = new Map(scope.files.map(file=>[file.sourceId,file]));
+  const needle=unitSearch.trim().toLowerCase();
+  const units=plan?.units.filter(u=>(!unitStatus||u.status===unitStatus)&&(!needle||u.title.toLowerCase().includes(needle)||u.sourceIds.some((id,i)=>(withSource.get(id)?.relativePath??u.sourcePaths?.[i]??'').toLowerCase().includes(needle))))??[];
+  const current=Math.min(unitPage,Math.max(0,Math.ceil(units.length/24)-1));
   const tally = Object.fromEntries(Object.keys(statusNames).map(status=>[status,plan?.units.filter(u=>u.status===status).length ?? 0])) as Record<BatchStatus,number>;
   const profiles = [...new Set(plan?.plannedProfiles ?? plan?.units.map(u=>u.profileId) ?? [])];
   const counts = plan?.scope ?? {indexedCount:scope.files.length,excludedCount:scope.excludedCount,unclassifiedCount:undefined};
@@ -202,7 +208,14 @@ export default function ProjectBook({runId,scope,initial,onPlan,onEvidence}: Pro
       </div>
       <details className="pb-units" open={Boolean(tally.blocked)}>
         <summary>章ごとの進捗と調査対象（{plan.units.length} 件）</summary>
-        <ul>{plan.units.map(unit=><li key={unit.unitId}>
+        {plan.units.length>24 && <div className="actions">
+          <label>章・ファイル名<input type="search" value={unitSearch} onChange={e=>{setUnitSearch(e.target.value);setUnitPage(0);}}/></label>
+          <label>調査状況<select value={unitStatus} onChange={e=>{setUnitStatus(e.target.value);setUnitPage(0);}}><option value="">すべて</option>{Object.entries(statusNames).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
+          <button type="button" disabled={!current} onClick={()=>setUnitPage(current-1)}>前の担当分</button>
+          <span>{units.length?current*24+1:0}–{Math.min(units.length,(current+1)*24)} / {units.length} 件</span>
+          <button type="button" disabled={(current+1)*24>=units.length} onClick={()=>setUnitPage(current+1)}>次の担当分</button>
+        </div>}
+        <ul>{units.slice(current*24,current*24+24).map(unit=><li key={unit.unitId}>
           <div className="pb-unit-head"><strong>{unit.title}</strong><span>{statusNames[unit.status] ?? '状態不明'}</span></div>
           <p>{bookNames[unit.profileId] ?? unit.profileId} · 対象資料 {unit.sourceIds.length} 件{unit.statementCount !== undefined && unit.status === 'completed' && ` · 記述 ${unit.statementCount} 件`}</p>
           {unit.reason && <p><strong>未確認の理由：</strong>{unit.reason}</p>}

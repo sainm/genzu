@@ -12,12 +12,14 @@ use std::{
 use uuid::Uuid;
 
 const FILES_PER_UNIT: usize = 24;
-const MAX_UNITS: usize = 160;
+// Keep leases small even for full 8,000-source projects. The plan may assign
+// one file to several chapters, with room for the closing units and amendments.
+const MAX_UNITS: usize = 4096;
 const MAX_UNIT_ROWS: usize = 48;
 const MAX_ATTEMPTS: u32 = 8;
 const LEASE: u64 = 20 * 60;
-pub(crate) const MAX_BOOK_ROWS: usize = 750;
-pub(crate) const MAX_BOOK_QUOTES: usize = 2500;
+pub(crate) const MAX_BOOK_ROWS: usize = 10_000;
+pub(crate) const MAX_BOOK_QUOTES: usize = 30_000;
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -223,6 +225,7 @@ pub(crate) fn validate_use_cases(rows: &[Statement]) -> Result<()> {
             ));
         }
         if s.status == Status::Observed {
+            crate::quality::validate("use_case", fields)?;
             let basis = fields.get("businessBasis").map(String::as_str);
             if !crate::handoff::missing_template_fields("use_case", "main", fields).is_empty()
                 || !s.source_refs.iter().any(|r| r.side == Side::Implementation)
@@ -315,6 +318,11 @@ pub(crate) fn validate_dual_draft(rows: &[Statement]) -> Result<()> {
             .iter()
             .filter(|row| row.profile_id == profile)
             .collect::<Vec<_>>();
+        for s in &matches {
+            if let Some(fields) = &s.fields {
+                crate::quality::validate(profile, fields)?;
+            }
+        }
         if matches.len() != 1
             || matches.iter().any(|s| {
                 s.section_id != "main"
@@ -1217,6 +1225,7 @@ impl Repository {
                     {
                         return Err(Error::Invalid("設計書の必須項目を入力してください"));
                     }
+                    crate::quality::validate(&s.profile_id, fields)?;
                     if s.profile_id == "technical_overview"
                         && !s.source_refs.iter().any(|r| r.side == Side::Implementation)
                     {

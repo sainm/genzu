@@ -14,7 +14,7 @@ type StatementRef = { draftId: string; statementId: string; workflowRevision: nu
 type Workflow = { revision: number; draft: null | { draftId: string; statements: { id: string; text: string; sourceRefs: { evidenceId: string }[] }[] } };
 type Anchor = { anchorId: string; sourceId: string; relativePath: string; startLine: number; endLine: number; value?: string };
 type Candidate = { candidateId: string; fromAnchorId: string; toAnchorId: string; kind: string; status: string };
-type Structure = { anchors: Anchor[]; links: Candidate[]; linkCandidatesPartial: boolean };
+type Structure = { contextAnchors?:Anchor[];page:number;matchedLinks:number;anchors: Anchor[]; links: Candidate[]; linkCandidatesPartial: boolean };
 type Edge = { id: string; from: string; to: string; relation: Relation; status: Status; reason: string; evidence: Proof[]; statementRefs?: StatementRef[]; structureCandidateId?: string };
 type Graph = { runId: string; snapshotId: string; revision: number; nodes: Node[]; edges: Edge[] };
 type GraphView = Graph & { gaps?: string[]; truncated?: boolean };
@@ -66,6 +66,8 @@ function GraphPanel({runId, onEvidence, selectedEvidence, statementScope}: Props
   const [depth, setDepth] = useState(1);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
+  const [candidateSearch,setCandidateSearch]=useState('');
+  const [activeSearch,setActiveSearch]=useState('');
   const [structure, setStructure] = useState<Structure | null>(null);
   const [candidateId, selectCandidate] = useState('');
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
@@ -163,7 +165,12 @@ function GraphPanel({runId, onEvidence, selectedEvidence, statementScope}: Props
       setInspected({text:entry.text,revision:prior.revision,id:entry.id});
     });
   }
-  const anchorMap = new Map(structure?.anchors.map(a => [a.anchorId,a]));
+  const loadCandidates=(page:number,search:string)=>void action(async()=>{
+    const q=new URLSearchParams({page:String(page),search});
+    const next=await runData<Structure>(runId, page || search ? '/structure?'+q : '/structure');
+    setStructure(next);setActiveSearch(search);selectCandidate('');
+  });
+  const anchorMap = new Map([...(structure?.anchors??[]),...(structure?.contextAnchors??[])].map(a => [a.anchorId,a]));
   const selectedCandidate = structure?.links.find(c => c.candidateId === candidateId);
   const candidates = structure?.links.filter(c => c.status === 'candidate') ?? [];
   const selectableStatements = workflow?.draft?.statements.filter(s => s.sourceRefs.some(r => edge?.evidence.some(p => p.evidenceId === r.evidenceId))) ?? [];
@@ -194,8 +201,15 @@ function GraphPanel({runId, onEvidence, selectedEvidence, statementScope}: Props
     </div>}
     {graph && <details className="bz-selector" id="graph-candidates"><summary>構造索引から候補を取り込む</summary>
       <p>固定版から検出した関係だけを候補として取り込みます。根拠ありへの変更は原文を照合した後に行います。</p>
-      <button type="button" className="secondary" disabled={busy} onClick={() => void action(async () => {setStructure(await runData<Structure>(runId, '/structure')); selectCandidate('');})}>構造候補を読み出す</button>
+      <label>関係の検索（宣言値・ファイル名）<input maxLength={128} value={candidateSearch} onChange={e=>setCandidateSearch(e.target.value)}/></label>
+      <button type="button" className="secondary" disabled={busy} onClick={()=>loadCandidates(0,candidateSearch.trim())}>構造候補を読み出す</button>
       {structure && <div>
+        <p>検索対象　{activeSearch||'すべて'} · 関係 {structure.matchedLinks??structure.links.length} 件</p>
+        {structure.matchedLinks>350 && <div className="actions">
+          <button type="button" disabled={busy||!structure.page} onClick={()=>loadCandidates(structure.page-1,activeSearch)}>前の候補</button>
+          <span>{structure.page+1} / {Math.ceil(structure.matchedLinks/350)}</span>
+          <button type="button" disabled={busy||(structure.page+1)*350>=structure.matchedLinks} onClick={()=>loadCandidates(structure.page+1,activeSearch)}>次の候補</button>
+        </div>}
         {structure.linkCandidatesPartial && <p className="bz-meta">調査範囲は一部のみです。</p>}
         {!candidates.length ? <p>取り込める構造候補はありません。</p> : <>
           <label>取込候補<select value={candidateId} onChange={e => selectCandidate(e.target.value)}>

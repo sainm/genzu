@@ -83,6 +83,28 @@ async function main() {
         assert(scroll<=width,await page.title()+' overflow '+width+' / '+scroll);
       }
     }
+    // A declaration on the second page must be reachable from page one by search.
+    const post=async (pathname,body)=>{
+      const res=await fetch(url+api+pathname,{method:'POST',headers,body:JSON.stringify(body)});
+      assert(res.ok,await res.clone().text());
+      return res.json();
+    };
+    const batch=await post('/snapshots',{files:[{sourceSetId:'app',relativePath:'all.sql',
+      text:Array.from({length:650},(_,i)=>'CREATE TABLE ledger_'+i+' (id int);').join('\n')}]});
+    const large=await post('/runs',{snapshotId:batch.snapshotId,target:'仕訳帳',idempotencyKey:'bulk-browser'});
+    await page.goto(url+'/?run='+large.runId+'#source-structure');
+    const section=page.locator('#structure');
+    await section.getByRole('button',{name:'構造を抽出'}).click();
+    await section.getByText(/宣言 650 件/).waitFor();
+    assert.equal(await section.getByText(/抽出上限に達しました/).count(),0);
+    await section.getByRole('button',{name:'次の取得範囲'}).click();
+    await section.getByText('ledger_600',{exact:true}).waitFor();
+    await capture('large-project');
+    await section.getByRole('button',{name:'前の取得範囲'}).click();
+    await section.getByText('ledger_0',{exact:true}).waitFor();
+    await section.getByLabel('宣言値／ファイルで絞る').fill('ledger_649');
+    await section.getByText('ledger_649',{exact:true}).waitFor();
+    assert.equal(await section.locator('tbody tr').count(),1);
     assert.deepEqual(errors,[]);
     console.log('Passed: import preview, duplicate, named case, MyBatis and JPA evidence, 11 workspaces and 3 widths.');
   } finally {

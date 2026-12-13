@@ -13,6 +13,9 @@ mod book;
 #[path = "handoff_templates.rs"]
 mod templates;
 
+pub(crate) fn author_fields(profile: &str) -> &'static [templates::TemplateField] {
+    templates::select(profile, "main").map_or(&[], |s| s.fields)
+}
 pub fn template_schema() -> serde_json::Value {
     json!({"profiles": templates::PROFILES})
 }
@@ -464,6 +467,15 @@ fn add_reading_sheet(
                     | "入力チェック"
                     | "条件"
                     | "例外・エラー"
+                    | "開始条件"
+                    | "判断条件"
+                    | "完了条件"
+                    | "例外時の対応"
+                    | "参照対象"
+                    | "更新対象・更新条件"
+                    | "異常時の処理"
+                    | "前提条件・操作"
+                    | "期待結果"
             ) {
                 36.0
             } else {
@@ -512,6 +524,11 @@ fn add_reading_sheet(
         }
         sheet
             .set_row_height(at, height.min(400.0))
+            .map_err(|_| Error::Unavailable)?;
+    }
+    if !overview && !rows.is_empty() {
+        sheet
+            .autofilter(0, 0, rows.len() as u32, header.len() as u16 - 1)
             .map_err(|_| Error::Unavailable)?;
     }
     Ok(())
@@ -1128,7 +1145,7 @@ fn write_reading_book(
         .citations
         .iter()
         .zip(evidence_rows)
-        .filter(|(citation, _)| human.contains_statement(p, &citation.statement_id))
+        .filter(|(citation, _)| human.contains_statement(&citation.statement_id))
         .collect::<Vec<_>>();
     let mut evidence_positions = BTreeMap::new();
     for (idx, (citation, _)) in scoped.iter().enumerate() {
@@ -1148,6 +1165,16 @@ fn write_reading_book(
         true,
         &evidence_positions,
     )?;
+    for m in &human.matrices {
+        add_reading_sheet(
+            book,
+            m.title,
+            &m.header,
+            &m.rows,
+            false,
+            &evidence_positions,
+        )?;
+    }
     for chapter in &human.chapters {
         let mut header = vec!["本文"];
         header.extend(chapter.fields.iter().map(|f| f.label));

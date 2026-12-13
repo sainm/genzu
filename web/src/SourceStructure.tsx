@@ -26,6 +26,9 @@ type Structure = {
   profiles: Record<string, number>;
   detectedAnchors: number;
   anchors: Anchor[];
+  contextAnchors?: Anchor[];
+  page:number;pageCount:number;matchedAnchors:number;matchedLinks:number;matchedGaps:number;
+  analysisTruncated?:boolean;
   links: {candidateId:string; fromAnchorId:string; toAnchorId:string; kind:string}[];
   gaps: {anchorId:string; kind:string; reason:string}[];
   truncated: boolean;
@@ -115,15 +118,18 @@ export default function SourceStructure({runId,onEvidence}: Props) {
   const [request,setRequest] = useState(0);
   const [profile,setProfile] = useState('');
   const [search,setSearch] = useState('');
+  const [chunk,setChunk] = useState(0);
   const [page,setPage] = useState(0);
 
   useEffect(() => {
     if (!opened) return;
     const abort = new AbortController();
-    setData(null); setError(''); setLoading(true); setPage(0); setProfile(''); setSearch('');
+    setError(''); setLoading(true); setPage(0);
+    const params=new URLSearchParams({page:String(chunk),profile,search:search.trim()});
+    const timer=setTimeout(()=>{
     void (async () => {
       try {
-        const response = await fetch(`/api/v1/projects/workspace/runs/${encodeURIComponent(runId)}/structure`,
+        const response = await fetch(`/api/v1/projects/workspace/runs/${encodeURIComponent(runId)}/structure?${params}`,
           {headers:{'X-Genzu-Local':'1'},signal:abort.signal});
         if (!response.ok) throw new Error(`構造索引を取得できませんでした（HTTP ${response.status}）`);
         const result: Structure = await response.json();
@@ -134,19 +140,19 @@ export default function SourceStructure({runId,onEvidence}: Props) {
         if (!abort.signal.aborted) setLoading(false);
       }
     })();
-    return () => abort.abort();
-  }, [opened,request,runId]);
+    }, search ? 180 : 0);
+    return () => {clearTimeout(timer);abort.abort();};
+  }, [opened,request,runId,chunk,profile,search]);
 
-  const rs = search.trim().toLocaleLowerCase();
-  const rows = data?.anchors.filter(x => (!profile || x.profile === profile) &&
-    (!rs || `${x.sourceSetId}/${x.relativePath} ${x.value ?? ''} ${x.relatedValue ?? ''}`.toLocaleLowerCase().includes(rs))) ?? [];
-  const anchorsById = new Map(data?.anchors.map(a=>[a.anchorId,a]));
+  const rows = data?.anchors??[];
+  const endpoints = [...rows,...(data?.contextAnchors??[])];
+  const anchorsById = new Map(endpoints.map(a=>[a.anchorId,a]));
   const linkRows = data?.links.flatMap(link => {
     const from=anchorsById.get(link.fromAnchorId),to=anchorsById.get(link.toAnchorId);
     return from && to ? [{from,to,link}] : [];
   }) ?? [];
 
-  const paths=dataPaths(linkRows,rows);
+  const paths=dataPaths(linkRows,endpoints);
   return <section id="structure" className="panel source-structure">
     <div className="tag">SOURCE / STRUCTURE</div>
     <h2>ソース構造索引</h2>
@@ -166,19 +172,30 @@ export default function SourceStructure({runId,onEvidence}: Props) {
       {data.unavailableCount > 0 && <details><summary>走査できない資料</summary>
         <ul>{data.unavailable.map(x=><li key={x.sourceId}>{x.sourceSetId} / {x.relativePath}</li>)}</ul>
       </details>}
-      {data.truncated && <p className="source-structure-warning">抽出上限に達しました（宣言 {data.anchors.length} / {data.detectedAnchors} 件）。関係が表示されない場合は、関連するソースとテーブル定義をまとめて小さな単位で取り込んでください。</p>}
-      {data.linkCandidatesPartial && <p className="source-structure-warning">除外・読出不能・表示上限がある場合、構造候補の照合は部分的です。</p>}
+      {(data.analysisTruncated??data.truncated) && <p className="source-structure-warning">抽出上限に達しました（検出した宣言 {data.detectedAnchors} 件）。関係が表示されない場合は、関連するソースとテーブル定義をまとめて小さな単位で取り込んでください。</p>}
+      {data.linkCandidatesPartial && <p className="source-structure-warning">除外・読出不能・解析上限がある場合、構造候補の照合は部分的です。</p>}
       <div className="source-structure-filters">
         <label>抽出プロファイル
-          <select value={profile} onChange={event=>{setProfile(event.target.value);setPage(0);}}>
+          <select value={profile} onChange={event=>{setProfile(event.target.value);setChunk(0);setPage(0);}}>
             <option value="">すべて</option>
             {Object.entries(data.profiles).map(([k,v])=><option key={k} value={k}>{profileLabels[k] ?? k} ({v} ファイル)</option>)}
           </select>
         </label>
         <label>宣言値／ファイルで絞る
-          <input value={search} onChange={event=>{setSearch(event.target.value);setPage(0);}}/>
+          <input maxLength={128} value={search} onChange={event=>{setSearch(event.target.value);setChunk(0);setPage(0);}}/>
         </label>
       </div>
+      {loading && <p role="status">全ファイルを検索しています…</p>}
+      {!loading && !error && <>
+      <div className="actions">
+        <strong>検索結果　宣言 {data.matchedAnchors??rows.length} 件 · 関係 {data.matchedLinks??linkRows.length} 件 · 要確認 {data.matchedGaps??data.gaps.length} 件</strong>
+        {data.pageCount>1 && <>
+          <button type="button" className="secondary" disabled={!chunk} onClick={()=>setChunk(chunk-1)}>前の取得範囲</button>
+          <label>取得範囲 <select value={chunk} onChange={e=>setChunk(Number(e.target.value))}>{Array.from({length:data.pageCount},(_,i)=><option key={i} value={i}>{i+1} / {data.pageCount}</option>)}</select></label>
+          <button type="button" className="secondary" disabled={chunk+1>=data.pageCount} onClick={()=>setChunk(chunk+1)}>次の取得範囲</button>
+        </>}
+      </div>
+      {data.pageCount>1 && <p className="muted">宣言・関係・要確認事項は別々に分割されます。経路図はこの範囲の関係のみを表示します。特定の宣言を探すには上の検索欄を使ってください。</p>}
       {paths.length>0&&<section className="db-trace" aria-label="データアクセスの候補">
         <h3>処理とデータのつながり</h3>
         <p>項目を選ぶと原文が開きます。実行時の条件や更新範囲は別途確認してください。</p>
@@ -191,7 +208,7 @@ export default function SourceStructure({runId,onEvidence}: Props) {
         </li>)}</ol>
         <small>主な候補を最大 60 経路、各 12 項目まで表示します。個別の関係は下の「静的関係候補」を参照してください。</small>
       </section>}
-      {rows.length===0 && <p className="muted">該当する抽出結果はありません。宣言が存在しないことを示すものではありません。</p>}
+      {rows.length===0 && <p className="muted">この範囲に該当する宣言はありません。宣言が存在しないことを示すものではありません。</p>}
       {rows.length>0 && <div className="source-structure-scroll">
         <table>
           <thead><tr><th>宣言種別</th><th>宣言値</th><th>出典</th></tr></thead>
@@ -229,6 +246,7 @@ export default function SourceStructure({runId,onEvidence}: Props) {
             {gap.reason==='ambiguous_static_targets' ? '候補が複数あり未確定' : '一意な静的参照先なし'}</li>;
         })}</ul>
       </details>}
+      </>}
     </>}
   </section>;
 }

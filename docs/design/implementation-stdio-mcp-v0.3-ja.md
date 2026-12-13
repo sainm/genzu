@@ -8,10 +8,16 @@ Web の Run ID をローカル Agent に渡し、MCP stdio で同じ Run、固�
 
 | Tool | 引数 | 出力 |
 | --- | --- | --- |
-| `genzu_get_run` | runId | run、runPath、索引数・除外数 |
+| `genzu_get_run` | runId、offset・expectedRevision（任意） | run、runPath、索引数・除外数、workflow と当該ページの記述・照合結果 |
+| `genzu_get_generation` | runId、offset（任意） | unitCount、units、nextOffset。索引が 500 件超または計画が 48 単位超の場合は 12 単位ずつ |
+| `genzu_read_structure` | runId、page・pageSize・search・profile（任意） | anchors、contextAnchors、links、gaps、nextPage、analysisTruncated |
 | `genzu_list_sources` | runId、offset（任意） | 50 件ごとの索引対象・除外記録、nextOffset |
 | `genzu_search_source` | runId、query、limit（任意） | search。検索結果は位置案内であり根拠ではない |
 | `genzu_read_source` | runId、sourceId、startLine、endLine | evidence。Web と同一の ID、範囲、SHA-256 |
+
+構造索引の page は 0 から始め、同じフィルターで nextPage が null になるまで取得する。contextAnchors は当該ページの関係や未接続箇所の参照先であり、宣言の総件数に重複加算しない。従来の truncated は分割表示でも true になる。解析上限の到達は analysisTruncated で判定する。
+
+計画の nextOffset は `genzu_get_generation` に渡す。統合後の記述が 48 件を超える場合は 12 件ずつ返す。workflow.nextOffset を `genzu_get_run` の offset に、最初の workflow.revision を expectedRevision に指定する。版が変わった場合は conflict を返す。照合結果はそのページの記述に対応するものだけを返す。
 
 ツールは Run から Snapshot を取得し、呼出側の Snapshot 指定、任意フォルダー、URL、ファイル書込を受け付けない。現在の MCP 対象はローカル単一利用者の `workspace` プロジェクト。Run ID は認証情報ではない。この実装を共有ネットワーク上に公開しない。エディターが使うモデルへの送信は Genzu の制御外なので、社内資料での利用はその環境で許可されている場合に限る。
 

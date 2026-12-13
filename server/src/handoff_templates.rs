@@ -115,10 +115,15 @@ pub const PROFILES: &[TemplateProfile] = &[
         fields![
             useCaseId:"ユースケース ID" true, title:"名称" true,
             businessBasis:"業務記述の根拠区分" true, actors:"担当と役割" true,
-            workflow:"業務の流れ" true, rules:"業務判断" true, exceptions:"例外時の対応" true,
+            preconditions:"開始条件" false, workflow:"業務の流れ" true, rules:"業務判断" true,
+            postconditions:"完了条件・業務上の結果" false, exceptions:"例外時の対応" true,
             entry:"入口・入力" true, processing:"処理順・判定・分岐" true,
             data:"データ入出力・更新対象" true, transaction:"トランザクション・ロック" true,
+            readSet:"参照先・抽出条件" false, writeSet:"更新先・更新条件" false,
             failure:"失敗時の応答・復旧" true, regression:"保守時の回帰確認" true,
+            normalCondition:"正常系の条件・操作" false, normalExpected:"正常系の期待結果" false,
+            errorCondition:"異常系の条件・操作" false, errorExpected:"異常系の期待結果" false,
+            boundaryCondition:"境界値の条件・操作" false, boundaryExpected:"境界値の期待結果" false,
             ruleIds:"共通ルール ID（カンマ区切り）" false
         ]
     ),

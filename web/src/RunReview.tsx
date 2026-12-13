@@ -90,7 +90,7 @@ async function responseError(res: Response) {
 }
 
 function validateDraft(rows: Statement[], generated: boolean): string | undefined {
-  const rowLimit = generated ? 750 : 250, quoteLimit = generated ? 2500 : 500;
+  const rowLimit = generated ? 10000 : 250, quoteLimit = generated ? 30000 : 500;
   if (!rows.length || rows.length > rowLimit) return `記述は 1〜${rowLimit} 件にしてください。`;
   if (rows.reduce((n, row) => n + row.sourceRefs.length, 0) > quoteLimit) return `草案全体の根拠は ${quoteLimit} 件までです。`;
   for (const [i, row] of rows.entries()) {
@@ -150,8 +150,8 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
       return <div key={key}><dt>{schema.find(f=>f.key===key)?.label ?? key}</dt><dd style={{whiteSpace:'pre-wrap'}}>{shown}</dd></div>;
     })}</dl>;
     if (row.profileId === 'use_case') return <>
-      {side!=='technical' && <section><h4>業務仕様書</h4>{render(['businessBasis','actors','workflow','rules','exceptions'])}</section>}
-      {side!=='business' && <section><h4>システム詳細設計書</h4>{render(['entry','processing','data','transaction','failure','regression'])}</section>}
+      {side!=='technical' && <section><h4>業務仕様書</h4>{render(['businessBasis','actors','preconditions','workflow','rules','exceptions','postconditions'])}</section>}
+      {side!=='business' && <section><h4>システム詳細設計書</h4>{render(['entry','processing','data','readSet','writeSet','transaction','failure','regression','normalCondition','normalExpected','errorCondition','errorExpected','boundaryCondition','boundaryExpected'])}</section>}
     </>;
     const pairs = schema.length ? schema.map(f=>f.key) : Object.keys(values);
     return pairs.some(key=>values[key]?.trim()) ? render(pairs) : null;
@@ -177,6 +177,9 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
     return()=>controller.abort();
   },[root,deliveryOnly,studioRun,refreshReceipts]);
   const [refresh,setRefresh]=useState(0);
+  const [qualityOnly,setQualityOnly]=useState(false);
+  const [casePage,setCasePage]=useState(0);
+  const [caseQuery,setCaseQuery]=useState('');
   const coverage=useCoverage(runId,workflow?.snapshotId,workflow?.revision,refresh);
   useEffect(()=>{setSelectedLimited([]);setLimitedQuery('');},[workflow?.revision]);
   const [historical, setHistorical] = useState<Workflow | null>(null);
@@ -511,6 +514,8 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
     reviewFilter==='attention' ? (row.status!=='observed' && reviewed.get(row.id)!=='deferred') || (reviewBase!==null && !decisions[row.id]?.decision) : true)
     .filter(({row})=>foundFocus || !term || [row.id,row.text,...Object.values(row.fields??{})]
       .some(value=>value.toLocaleLowerCase().includes(term)));
+  const caseRows=(coverage.value?.rows??[]).filter(r=>r.useCaseId&&(!qualityOnly||r.qualityFindings?.length)&&[r.title,r.useCaseId].some(v=>v.toLowerCase().includes(caseQuery.trim().toLowerCase())));
+  const caseIndex=Math.min(casePage,Math.max(0,Math.ceil(caseRows.length/30)-1));
   const reviewGaps=coverage.value?.gaps??[];
   const pageSize=12;
   const pageCount=Math.ceil(reviewGaps.length/pageSize);
@@ -616,7 +621,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
           </div>
         </fieldset>)}
         <div className="rr-actions">
-          <button type="button" className="secondary" disabled={busy || staleDraft || rows.length >= (workflow.draft?.origin === 'generated' ? 750 : 250)} onClick={() => setRows(old => [...old, newStatement()])}>記述を追加</button>
+          <button type="button" className="secondary" disabled={busy || staleDraft || rows.length >= (workflow.draft?.origin === 'generated' ? 10000 : 250)} onClick={() => setRows(old => [...old, newStatement()])}>記述を追加</button>
           <button type="submit" disabled={busy || staleDraft || !rows.length}>草案を保存</button>
           <button type="button" className="secondary" disabled={busy} onClick={() => {
             if (rows.some(row => row.text.trim() || row.reason?.trim() || row.sourceRefs.length) &&
@@ -645,12 +650,20 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
         {studioRun && <div className="rs-review-tool">
           <div className="rs-heading"><div><h4>用例別の復元・照合状況</h4><p>検出された用例を表示します。未検出の業務がないか、原資料と照合してください。</p></div>
             <button type="button" className="secondary" disabled={!foundFocus} onClick={()=>onFocusStatement?.('')}>用例の選択を解除</button></div>
-          {coverage.value && coverage.value.rows.length>0 ? <div className="rs-coverage-scroll"><table><thead><tr><th scope="col">用例</th><th scope="col">状態</th><th scope="col">業務・例外</th><th scope="col">入口</th><th scope="col">実装</th><th scope="col">データ・失敗</th><th scope="col">根拠</th></tr></thead>
-            <tbody>{coverage.value.rows.filter(r=>r.useCaseId).map(r=><tr key={r.statementId}>
+          <div className="rr-actions">
+            <label>用例名・ID<input type="search" value={caseQuery} onChange={e=>{setCaseQuery(e.target.value);setCasePage(0);}}/></label>
+            <label><input type="checkbox" checked={qualityOnly} onChange={e=>{setQualityOnly(e.target.checked);setCasePage(0);}}/>記載内容に指摘がある用例のみ</label>
+            <button type="button" disabled={!caseIndex} onClick={()=>setCasePage(caseIndex-1)}>前の用例</button>
+            <span>{caseRows.length?caseIndex*30+1:0}–{Math.min(caseRows.length,(caseIndex+1)*30)} / {caseRows.length} 件</span>
+            <button type="button" disabled={(caseIndex+1)*30>=caseRows.length} onClick={()=>setCasePage(caseIndex+1)}>次の用例</button>
+          </div>
+          {coverage.value && coverage.value.rows.length>0 ? <div className="rs-coverage-scroll"><table><thead><tr><th scope="col">用例</th><th scope="col">状態</th><th scope="col">業務・例外</th><th scope="col">入口</th><th scope="col">実装</th><th scope="col">データ・失敗</th><th scope="col">回帰試験</th><th scope="col">根拠</th><th scope="col">記載内容の点検</th></tr></thead>
+            <tbody>{caseRows.slice(caseIndex*30,caseIndex*30+30).map(r=><tr key={r.statementId}>
               <th scope="row">{r.statementId && statementIds.has(r.statementId) ? <button type="button" className="secondary" aria-pressed={focusStatement===r.statementId} onClick={()=>onFocusStatement?.(r.statementId)}>{r.useCaseId} · {r.title}</button> : <>{r.useCaseId} · {r.title}</>}</th>
-              <td><RestorationStatus code={r.status}/></td>{['business','entry','implementation','dataFailure'].map(key=>
+              <td><RestorationStatus code={r.status}/></td>{['business','entry','implementation','dataFailure','regression'].map(key=>
                 <td key={key}>{r.facets?.[key]==='written'?'記述あり':r.facets?.[key]==='open'?'要確認':r.facets?.[key]==='missing'?'未記述':'—'}</td>)}
               <td>{r.evidenceCount}</td>
+              <td>{r.qualityFindings?.length?<details><summary>{r.qualityFindings.length} 件</summary>{r.qualityFindings.map((f,i)=><p key={i}><strong>{f.blocking?'要修正':'確認推奨'}・{f.label}</strong>　{f.action}</p>)}</details>:'—'}</td>
             </tr>)}</tbody></table></div> : <p className="muted">{coverage.status==='pending'?'照合状況を確認しています。':'確認できる用例の照合状況がありません。草案の記述は下で確認できます。'}</p>}
           {reviewGaps.length>0 && <details className="studio-extra"><summary>根拠不足と次の確認（{reviewGaps.length} 件）</summary>
             <ul>{reviewGaps.slice(page*pageSize,(page+1)*pageSize).map(gap=><li key={gap.gapId}>

@@ -240,7 +240,7 @@ impl Repository {
         if graph.revision != input.expected_revision {
             return Err(Error::Conflict);
         }
-        let index = self.structure(project, run_id)?;
+        let index = self.structure_index(project, run_id, true)?;
         let candidate = index
             .links
             .iter()

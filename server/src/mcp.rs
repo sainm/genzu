@@ -31,9 +31,26 @@ struct ResumeKey {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StructureArgs {
+    run_id: String,
+    #[serde(flatten)]
+    query: genzu::structure::StructureQuery,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RunKey {
     /// The 64-character Run ID provided by the user from the Genzu workbench.
     run_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkflowPage {
+    run_id: String,
+    /// Pass workflow.nextOffset to read the next group of statements.
+    offset: Option<usize>,
+    /// Use the original workflow.revision to avoid combining different drafts.
+    expected_revision: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -125,6 +142,13 @@ struct GenerateStart {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PlanPage {
+    run_id: String,
+    /// Advance through the plan using nextOffset until null.
+    offset: Option<usize>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct GenerateUnit {
     run_id: String,
     unit_id: String,
@@ -143,6 +167,57 @@ struct GenerateSubmit {
 struct GenerateAddChapter {
     run_id: String,
     chapter: AddGenerationChapter,
+}
+
+// Do not send every project path on each lease renewal. A claimed unit
+// remains complete, and clients can page through the plan independently.
+// Keep each statement with its review decision, even if the review was
+// submitted in a different order. Full review and export stay on the server.
+fn workflow_page(
+    mut workflow: genzu::workflow::Workflow,
+    offset: usize,
+    revision: Option<u64>,
+) -> genzu::Result<Value> {
+    if revision.is_some_and(|value| value != workflow.revision) {
+        return Err(Error::Conflict);
+    }
+    let count = workflow.draft.as_ref().map_or(0, |d| d.statements.len());
+    if offset > count {
+        return Err(Error::Invalid("記述の取得開始位置が範囲外です"));
+    }
+    let end = (offset + if count > 48 { 12 } else { 48 }).min(count);
+    if let Some(draft) = &mut workflow.draft {
+        draft.statements = draft.statements.drain(offset..end).collect();
+        if let Some(review) = &mut workflow.review {
+            let selected: std::collections::BTreeSet<_> =
+                draft.statements.iter().map(|s| s.id.as_str()).collect();
+            review
+                .decisions
+                .retain(|r| selected.contains(r.statement_id.as_str()));
+        }
+    }
+    let mut out = value(workflow)?;
+    out["statementCount"] = json!(count);
+    out["nextOffset"] = json!((end < count).then_some(end));
+    Ok(out)
+}
+
+fn plan_page(mut plan: genzu::generation::GenerationView, offset: usize) -> genzu::Result<Value> {
+    let total = plan.units.len();
+    if offset > total {
+        return Err(Error::Invalid("章の取得開始位置が範囲外です"));
+    }
+    let size = if plan.scope.indexed_count > 500 || total > 48 {
+        12
+    } else {
+        48
+    };
+    let end = (offset + size).min(total);
+    plan.units = plan.units.drain(offset..end).collect();
+    let mut out = value(plan)?;
+    out["unitCount"] = json!(total);
+    out["nextOffset"] = json!((end < total).then_some(end));
+    Ok(out)
 }
 
 fn value(v: impl serde::Serialize) -> genzu::Result<Value> {
@@ -250,7 +325,10 @@ impl LocalAgent {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
-                value(repo.start_generation(&project, &run.run_id, args.selection)?)
+                plan_page(
+                    repo.start_generation(&project, &run.run_id, args.selection)?,
+                    0,
+                )
             })
             .await)
     }
@@ -264,7 +342,10 @@ impl LocalAgent {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
-                value(repo.add_generation_chapter(&project, &run.run_id, args.chapter)?)
+                plan_page(
+                    repo.add_generation_chapter(&project, &run.run_id, args.chapter)?,
+                    0,
+                )
             })
             .await)
     }
@@ -297,15 +378,18 @@ impl LocalAgent {
     }
 
     #[tool(
-        description = "Read progress, selected source sets, plan and uncovered work of this whole-book Run. No lease keys are returned."
+        description = "Read progress, selected source sets, plan and uncovered work of this whole-book Run. Pass nextOffset as offset until null. No lease keys are returned."
     )]
     async fn genzu_get_generation(
         &self,
-        Parameters(args): Parameters<RunKey>,
+        Parameters(args): Parameters<PlanPage>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
-                value(repo.generation(&project, &run.run_id)?)
+                plan_page(
+                    repo.generation(&project, &run.run_id)?,
+                    args.offset.unwrap_or_default(),
+                )
             })
             .await)
     }
@@ -319,7 +403,8 @@ impl LocalAgent {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
-                value(repo.claim_generation_unit(&project, &run.run_id)?)
+                let claim=repo.claim_generation_unit(&project,&run.run_id)?;
+                Ok(json!({"unit":claim.unit,"leaseId":claim.lease_id,"generation":plan_page(claim.generation,0)?}))
             })
             .await)
     }
@@ -352,7 +437,10 @@ impl LocalAgent {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
-                value(repo.complete_generation_unit(&project, &run.run_id, args.result)?)
+                plan_page(
+                    repo.complete_generation_unit(&project, &run.run_id, args.result)?,
+                    0,
+                )
             })
             .await)
     }
@@ -366,7 +454,10 @@ impl LocalAgent {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
-                value(repo.retry_generation_unit(&project, &run.run_id, &args.unit_id)?)
+                plan_page(
+                    repo.retry_generation_unit(&project, &run.run_id, &args.unit_id)?,
+                    0,
+                )
             })
             .await)
     }
@@ -381,21 +472,21 @@ impl LocalAgent {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
                 let workflow = repo.assemble_generation(&project, &run.run_id)?;
-                Ok(json!({"workflow":workflow,"reviewPath":format!("/?run={}#review",run.run_id)}))
+                Ok(json!({"workflow":workflow_page(workflow,0,None)?,"reviewPath":format!("/?run={}#review",run.run_id)}))
             })
             .await)
     }
 
     #[tool(
-        description = "Read deterministic structure anchors, candidate links and gaps on this Run's fixed sources. Candidate is not a verified business conclusion; read exact evidence before making any observation."
+        description = "Search all fixed declarations, candidate links and gaps. Pass nextPage as page until null, retaining filters. Join endpoints using anchors plus contextAnchors. analysisTruncated indicates actual scan limits. Candidate is not a verified business conclusion; read exact evidence before making any observation."
     )]
     async fn genzu_read_structure(
         &self,
-        Parameters(args): Parameters<RunKey>,
+        Parameters(args): Parameters<StructureArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
-                value(repo.structure(&project, &run.run_id)?)
+                value(repo.structure_page(&project, &run.run_id, args.query)?)
             })
             .await)
     }
@@ -444,7 +535,7 @@ impl LocalAgent {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
                 let claim = repo.claim(&project, &run.run_id, args.change)?;
-                Ok(json!(claim))
+                Ok(json!({"attemptId":claim.attempt_id,"workflow":workflow_page(claim.workflow,0,None)?}))
             })
             .await)
     }
@@ -460,7 +551,7 @@ impl LocalAgent {
             .run_query(args.run_id, move |repo, project, run| {
                 let workflow =
                     repo.submit(&project, &run.run_id, args.draft, Some(&args.attempt_id))?;
-                Ok(json!({"workflow":workflow,"reviewPath":format!("/?run={}#review",run.run_id)}))
+                Ok(json!({"workflow":workflow_page(workflow,0,None)?,"reviewPath":format!("/?run={}#review",run.run_id)}))
             })
             .await)
     }
@@ -486,18 +577,18 @@ impl LocalAgent {
     }
 
     #[tool(
-        description = "Read a Genzu workbench Run and its fixed Snapshot ID. This does not claim the Run or approve any design."
+        description = "Read a Genzu workbench Run and its fixed Snapshot ID. For a paged draft, pass workflow.nextOffset as offset and workflow.revision as expectedRevision until nextOffset is null. This does not claim the Run or approve any design."
     )]
     async fn genzu_get_run(
         &self,
-        Parameters(args): Parameters<RunKey>,
+        Parameters(args): Parameters<WorkflowPage>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
-            .run_query(args.run_id, |repo, project, run| {
+            .run_query(args.run_id, move |repo, project, run| {
                 let snapshot = repo.snapshot(&project, &run.input.snapshot_id)?;
                 Ok(json!({
                     "run":run,
-                    "workflow":repo.workflow(&project, &run.run_id)?,
+                    "workflow":workflow_page(repo.workflow(&project, &run.run_id)?,args.offset.unwrap_or_default(),args.expected_revision)?,
                     "indexedCount":snapshot.files.len(),
                     "excludedCount":snapshot.excluded.as_ref().map(Vec::len),
                     "declaredVcsOrigins":snapshot.vcs_origins.iter().filter(|v| v.resolved_from.is_none()).collect::<Vec<_>>(),

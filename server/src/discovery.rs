@@ -134,7 +134,7 @@ impl Repository {
                 continue;
             };
             crate::structure::entry_lines(&f.relative_path, &src, |line, end, kind, label| {
-                if entries.len() >= 5000 {
+                if entries.len() >= 16_000 {
                     incomplete = true;
                     return;
                 }
