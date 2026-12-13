@@ -1,3 +1,4 @@
+import Investigation from './Investigation';
 import { useEffect, useRef, useState } from 'react';
 import './project-book.css';
 import {LocalAgentHandoff, type AgentStage} from './LocalAgent';
@@ -5,6 +6,7 @@ import {LocalAgentHandoff, type AgentStage} from './LocalAgent';
 export type GenerationPhase = 'planned' | 'in_progress' | 'ready_to_assemble' | 'assembled';
 type BatchStatus = 'pending' | 'leased' | 'completed' | 'blocked';
 type Unit = {
+  incrementKind?:string;
   unitId: string;
   title: string;
   profileId: string;
@@ -16,7 +18,7 @@ type Unit = {
   statementCount?: number;
   reason?: string;
 };
-export type Generation = {runId: string; snapshotId: string; phase: GenerationPhase; units: Unit[]; plannedProfiles?: string[];
+export type Generation = {increment?:{baseRunId:string;reusedUnits:number;affectedFiles:number};runId: string; snapshotId: string; phase: GenerationPhase; units: Unit[]; plannedProfiles?: string[];
   scope?: {sourceSetIds: string[]; indexedCount: number; excludedCount?: number | null; unclassifiedCount?: number};
   workflowRevision?: number | null; uncoveredCount?: number;
   planRevision?: number; planAdditions?: {
@@ -31,6 +33,7 @@ type Scope = {
   excludedCount?: number;
 };
 type Props = {
+  caseId?:string;
   runId: string;
   scope: Scope;
   initial: Generation | null;
@@ -64,7 +67,7 @@ export async function getGeneration(runId: string, opts: {start?: boolean; sourc
   return data as Generation;
 }
 
-export default function ProjectBook({runId,scope,initial,onPlan,onEvidence}: Props) {
+export default function ProjectBook({caseId,runId,scope,initial,onPlan,onEvidence}: Props) {
   const [plan,setPlan] = useState<Generation|null>(initial);
   const [busy,setBusy] = useState(false);
   const mutating = useRef(false);
@@ -179,6 +182,12 @@ export default function ProjectBook({runId,scope,initial,onPlan,onEvidence}: Pro
       <button type="button" disabled={busy || !loaded} onClick={()=>void mutate(()=>getGeneration(runId,{start:true}))}>{busy ? '計画を準備中…' : 'この範囲で一式作成を開始'}</button>
     </div>}
     {plan && <>
+      {plan.increment&&<p role="status">差分調査を適用済み　比較元 {plan.increment.baseRunId.slice(0,12)} · 要確認 {plan.increment.affectedFiles} ファイル · 草案に再利用 {plan.increment.reusedUnits} 単位</p>}
+      <Investigation runId={runId} caseId={caseId} onEvidence={onEvidence} onApply={!busy&&!plan.increment&&plan.phase==='planned'?(baseRunId,baseRevision)=>void mutate(async()=>{
+        const r=await fetch(actionPath+'/increment',{method:'POST',headers:{'X-Genzu-Local':'1','Content-Type':'application/json'},body:JSON.stringify({baseRunId,baseRevision})});
+        if(!r.ok)throw Error('計画を更新できません。調査の開始状況と比較元の版をご確認ください。');
+        return r.json();
+      }):undefined}/>
       <LocalAgentHandoff runId={runId} snapshotId={scope.snapshotId} stage={agentStage}/>
       <div className="pb-phase">
         <strong>章ごとの作成状況</strong>
@@ -216,7 +225,7 @@ export default function ProjectBook({runId,scope,initial,onPlan,onEvidence}: Pro
           <button type="button" disabled={(current+1)*24>=units.length} onClick={()=>setUnitPage(current+1)}>次の担当分</button>
         </div>}
         <ul>{units.slice(current*24,current*24+24).map(unit=><li key={unit.unitId}>
-          <div className="pb-unit-head"><strong>{unit.title}</strong><span>{statusNames[unit.status] ?? '状態不明'}</span></div>
+          <div className="pb-unit-head"><strong>{unit.incrementKind==='reused'?'［再利用］':unit.incrementKind==='affected'?'［優先調査］':''}{unit.title}</strong><span>{statusNames[unit.status] ?? '状態不明'}</span></div>
           <p>{bookNames[unit.profileId] ?? unit.profileId} · 対象資料 {unit.sourceIds.length} 件{unit.statementCount !== undefined && unit.status === 'completed' && ` · 記述 ${unit.statementCount} 件`}</p>
           {unit.reason && <p><strong>未確認の理由：</strong>{unit.reason}</p>}
           {unit.status === 'blocked' && plan.phase !== 'assembled' && <button type="button" className="secondary" disabled={busy}

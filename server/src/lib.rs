@@ -4,8 +4,10 @@ pub mod coverage;
 mod delivery;
 pub mod discovery;
 pub mod document_extract;
+pub mod evaluation;
 pub mod generation;
 pub mod handoff;
+pub mod investigation;
 pub mod project_profile;
 mod quality;
 pub mod restoration;
@@ -277,6 +279,7 @@ pub struct Run {
 pub struct Repository {
     root: PathBuf,
     structure_cache: structure::Cache,
+    logic_cache: investigation::Cache,
 }
 impl Repository {
     pub fn open(root: PathBuf) -> Result<Self> {
@@ -284,6 +287,7 @@ impl Repository {
         Ok(Self {
             root,
             structure_cache: Default::default(),
+            logic_cache: Default::default(),
         })
     }
 

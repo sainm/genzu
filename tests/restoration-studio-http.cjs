@@ -26,14 +26,15 @@ async function main() {
       return res.json();
     }
     const make=(relativePath,text)=>({relativePath,text,sourceSetId:'app'});
-    const snap=await http('/snapshots',{files:[
+    const originalFiles=[
       make('pom.xml','<project><modelVersion>4.0.0</modelVersion><artifactId>demo</artifactId></project>\n'),
       make('src/main/resources/templates/publication.html','<form th:action="@{/publish}" method="post"></form>\n'),
       make('src/main/java/ReleaseController.java','@Controller\nclass ReleaseController {\n@PostMapping("/publish")\nString publish(){ if (hasOpenFinding()) return "blocked"; return "publication"; }\n}\n'),
       make('db/schema.sql','CREATE TABLE change_release (id INTEGER);\n'),
       make('src/main/java/NightlyCycle.java','class NightlyCycle { void execute() { releases.archiveClosed(); } }\n'),
       {relativePath:'archive/OtherTask.java',text:'class OtherTask { void execute() {} }\n',sourceSetId:'outside'}
-    ],excluded:[]});
+    ];
+    const snap=await http('/snapshots',{files:originalFiles,excluded:[]});
     const legacy=await http('/runs',{snapshotId:snap.snapshotId,target:'旧 Run',idempotencyKey:'legacy-studio-policy'});
     assert.equal((await http('/runs/'+legacy.runId+'/coverage')).studioRequired,true);
     await http('/runs/'+legacy.runId+'/export?kind=handoff&revision=0',undefined,422);
@@ -186,6 +187,26 @@ async function main() {
     const rowCoverage=(await http(run+'/coverage')).rows.find(r=>r.useCaseId==='UC-PUB-01');
     assert(rowCoverage.qualityFindings.some(f=>f.field==='transaction'&&!f.blocking));
     assert(rowCoverage.qualityFindings.some(f=>f.field==='regression'));
+    const diag=await tool('genzu_investigate',{view:'tasks',expectedRevision:workflow.revision,statementId:rowCoverage.statementId});
+    assert(diag.items.find(t=>t.field==='regression').candidates.some(c=>c.fact.condition==='hasOpenFinding()' && c.fact.action.includes('blocked')));
+    await reject('genzu_investigate',{view:'tasks',expectedRevision:workflow.revision+1},'conflict');
+    await reject('genzu_investigate',{view:'changes',baseRunId:legacy.runId},'invalid_request');
+    const logic=await tool('genzu_investigate',{view:'logic'});
+    assert.equal(logic.files,5);
+    assert(!JSON.stringify(logic).includes('OtherTask'));
+    // Exercise the human gate on isolated mock data. No model calls or real acceptance.
+    const evalUrl=run+'/evaluations';
+    const inputEval={mode:'live',client:'synthetic-test',model:'mock-only',traceSha256:'1'.repeat(64),
+      revision:workflow.revision,useCaseId:'UC-PUB-01',rubric:{name:'テスト専用',checks:[{id:'branch',label:'公開時の判定',fields:['rules'],
+      allOf:[['指摘']],proofs:[{path:'ReleaseController.java',contains:'hasOpenFinding()'}]}]}};
+    const grading=await http(evalUrl,inputEval);
+    assert.equal(grading.semanticAcceptance,'pending_review');
+    assert.equal(grading.checks[0].proofs[0].matchLine,4);
+    const review={evaluationId:grading.evaluationId,reviewer:'テスト専用',traceVerified:true,decisions:{branch:{accepted:false,reason:'モデル受入には使用しない'}}};
+    await http(evalUrl,{...inputEval,review:{...review,traceVerified:false}},422);
+    await http(evalUrl,{...inputEval,model:'other',review},409);
+    assert.equal((await http(evalUrl,{...inputEval,review})).semanticAcceptance,'rejected');
+    assert.equal((await http(run+'/workflow')).revision,workflow.revision);
     const statusUrl=base+run+'/workflow';
     const headers={'X-Genzu-Local':'1'};
     const first=await fetch(statusUrl,{headers});
@@ -250,6 +271,57 @@ async function main() {
     assert.equal(fixed.workflow.draft.origin,'generated');
     assert.equal(fixed.workflow.state,'review_ready');
     assert.equal(fixed.workflow.review.decisions.length,3,'unchanged confirmation retained, changed case needs a new review');
+    const mapStatement=fixed.workflow.draft.statements.find(s=>s.profileId==='implementation_map'&&s.status==='observed');
+    const checked=await http(run+'/review-decisions',{expectedRevision:fixed.workflow.revision,idempotencyKey:'check-map',reviewer:'担当者',
+       decisions:[{statementId:mapStatement.id,decision:'confirmed'}]});
+    const nextSnap=await http('/snapshots',{files:originalFiles.map(f=>f.relativePath.endsWith('schema.sql')?{...f,text:f.text+'CREATE TABLE backup_log (id INT);\n'}:f),excluded:[]});
+    const nextRun=async (snapshotId,key)=>{
+      await http('/cases/'+started.caseId+'/snapshots',{snapshotId});
+      const r=await http('/runs',{snapshotId,target:'次版',idempotencyKey:key,studio:{caseId:started.caseId,sourceSetIds:['app']}});
+      await http('/runs/'+r.runId+'/generation',{});
+      return '/runs/'+r.runId;
+    };
+    const path2=await nextRun(nextSnap.snapshotId,'next-studio');
+    const changes=await http(path2+'/investigation?view=changes&baseRunId='+started.runId);
+    assert.equal(changes.changes.modified,1);
+    assert.equal(changes.reusedJava,2);
+    await http(path2+'/investigation?view=changes&baseRunId='+legacy.runId,undefined,409);
+    const reuse={baseRunId:started.runId,baseRevision:checked.revision};
+    await http(path2+'/generation/increment',{...reuse,baseRevision:0},409);
+    const increment=await http(path2+'/generation/increment',reuse);
+    assert.equal(increment.increment.reusedUnits,1,JSON.stringify(increment.increment));
+    assert.equal(increment.units.find(u=>u.profileId==='use_case').status,'pending');
+    assert(increment.units.some(u=>u.incrementKind==='affected'));
+    assert.deepEqual((await http(path2+'/generation/increment',reuse)).increment,increment.increment);
+    assert.equal((await http(path2+'/workflow')).review,null);
+    const javaChain=[make('web/pom.xml','<project/>'),make('service/pom.xml','<project/>'),make('web/src/main/java/CartController.java','class CartController { CartService service; }'),
+       make('service/src/main/java/CartService.java','class CartService { CartDao dao; }'),
+       make('service/src/main/java/CartDao.java','class CartDao { int price(){ return 5; } }')];
+    const v1=await nextRun((await http('/snapshots',{files:javaChain,excluded:[]})).snapshotId,'chain-1');
+    const v2=await nextRun((await http('/snapshots',{files:javaChain.slice(0,-1),excluded:[]})).snapshotId,'chain-2');
+    const impacts=await http(v2+'/investigation?view=changes&baseRunId='+v1.split('/').pop());
+    assert.equal(impacts.changes.deleted,1);
+    assert.equal(impacts.modules,2);
+    assert(impacts.items.some(i=>i.path.endsWith('CartController.java')&&i.kind==='dependent'&&i.via.endsWith('CartService.java')));
+    if(process.env.CHROMIUM_BIN){
+      const {chromium}=require('playwright');
+      browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN});
+      const page=await browser.newPage();
+      page.setDefaultTimeout(9000);
+      const origin=line.replace('Genzu: ','');
+      await page.goto(origin+'/?run='+started.runId+'#book');
+      await page.getByText('業務ロジックと変更の影響',{exact:true}).click();
+      await page.getByRole('button',{name:'条件と処理',exact:true}).click();
+      await page.locator('.iv-proof code').getByText('hasOpenFinding()',{exact:true}).waitFor();
+      if(process.env.GENZU_PREVIEWS)await page.locator('#book .iv-panel').screenshot({path:path.join(process.env.GENZU_PREVIEWS,'logic.png')});
+      await page.goto(origin+'/?run='+started.runId+'#review');
+      await page.getByText('品質診断と補足調査',{exact:true}).click();
+      await page.locator('.iv-panel article').filter({hasText:'回帰試験'}).getByText(/関連する原文候補/).first().click();
+      if(process.env.GENZU_PREVIEWS)await page.locator('#review details.iv-panel[open]').screenshot({path:path.join(process.env.GENZU_PREVIEWS,'diagnosis.png')});
+      await page.locator('.iv-proof button:visible').first().click();
+      await page.getByRole('dialog').getByText(/hasOpenFinding/).waitFor();
+      await browser.close();browser=undefined;
+    }
     const historic=await http(run+'/deliveries/'+limited.deliveryId+'/download');
     assert.deepEqual(historic.bytes,limited.bytes);
     console.log('Passed: managed plan amendments, same-Run synthesis, draft chapter, partial review, scoped ZIP, durable re-download.');

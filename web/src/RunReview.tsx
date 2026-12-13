@@ -1,3 +1,5 @@
+import Evaluation from './Evaluation';
+import Investigation from './Investigation';
 import {Discovery} from './Discovery';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import './run-review.css';
@@ -635,6 +637,8 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
         (workflow.state==='scope_frozen'||workflow.state==='investigating') && <LocalAgentRepair runId={runId} snapshotId={workflow.snapshotId}
           count={workflow.review.decisions.filter(d=>d.decision==='rejected'||d.decision==='deferred').length}
           active={workflow.state==='investigating' && (workflow.leaseUntil??0)>Date.now()/1000}/>}
+      {studioRun&&!deliveryOnly&&workflow.draft?.origin==='generated'&&<Evaluation key={'eval-'+workflow.revision} runId={runId} revision={workflow.revision} onEvidence={onEvidence} cases={workflow.draft.statements.flatMap(s=>s.profileId==='use_case'&&s.fields?.useCaseId?[{id:s.fields.useCaseId,name:s.fields.title??''}]:[])}/>}
+      {studioRun&&!deliveryOnly&&workflow.draft&&<Investigation key={workflow.revision} runId={runId} revision={workflow.revision} onEvidence={onEvidence} onFocus={onFocusStatement}/>}
       {studioRun&&coverage.value?.discovery&&<Discovery key={coverage.value.discovery.inventoryHash} audit={coverage.value.discovery} revision={workflow.revision} root={root} open={onEvidence} refresh={()=>setRefresh(x=>x+1)}/>}
       {statements.length > 0 && <div className="rr-current">
         <div className="rr-title-line"><h3>{wholeBook ? '設計書一式の草案' : '保存済みの草案'}</h3><span className="rr-pill">{wholeBook ? '固定版から統合' : workflow.draft?.origin === 'agent' ? 'ローカル Agent 提出' : '人の入力'}</span></div>

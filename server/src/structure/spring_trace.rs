@@ -6,13 +6,13 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Debug)]
-struct Token {
-    text: String,
-    line: usize,
-    end: usize,
-    literal: bool,
+pub(crate) struct Token {
+    pub(crate) text: String,
+    pub(crate) line: usize,
+    pub(crate) end: usize,
+    pub(crate) literal: bool,
 }
-fn tokens(source: &str) -> Option<Vec<Token>> {
+pub(crate) fn tokens(source: &str) -> Option<Vec<Token>> {
     let b = source.as_bytes();
     let mut i = 0;
     let mut line = 1;
@@ -96,7 +96,7 @@ fn literal(t: &Token) -> Option<&str> {
     };
     t.text.strip_prefix(quote)?.strip_suffix(quote)
 }
-fn pairs(t: &[Token]) -> Option<Vec<usize>> {
+pub(crate) fn pairs(t: &[Token]) -> Option<Vec<usize>> {
     let mut out = vec![usize::MAX; t.len()];
     let mut stack = Vec::new();
     for (i, v) in t.iter().enumerate().filter(|(_, v)| !v.literal) {

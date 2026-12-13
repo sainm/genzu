@@ -1,0 +1,133 @@
+.iv-panel {
+  margin: 18px 0;
+  border-radius: 12px;
+  padding: 16px 18px;
+  background: #f6fafb;
+  border: 1px solid #ccdee4;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  color: #214358;
+}
+.iv-panel summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: #075c55;
+}
+.iv-panel .iv-nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
+.iv-panel .iv-nav input {
+  width: min(350px, 100%);
+  min-width: 0;
+}
+.iv-panel .iv-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(137px, 100%), 1fr));
+  gap: 8px;
+}
+.iv-panel .iv-metrics div {
+  padding: 12px;
+  border: 1px solid #d7e7e7;
+  border-radius: 8px;
+  background: white;
+}
+.iv-panel .iv-metrics strong {
+  display: block;
+  font-size: 1.4rem;
+}
+.iv-panel .iv-list {
+  max-height: 540px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+.iv-panel article {
+  background: white;
+  border-bottom: 1px solid #daeaed;
+  padding: 14px;
+}
+.iv-panel .iv-tag {
+  display: inline-block;
+  padding: 4px 9px;
+  background: #def1ea;
+  color: #095d4e;
+  font-size: 13px;
+  border-radius: 5px;
+}
+.iv-panel .iv-proof {
+  display: grid;
+  gap: 7px;
+  justify-items: start;
+  margin: 9px 0;
+}
+.iv-panel .iv-proof code {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.iv-panel .iv-proof button {
+  white-space: normal;
+  text-align: left;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.iv-panel .iv-warning {
+  background: #fff2d6;
+  color: #764200;
+  padding: 12px;
+}
+.iv-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  align-items: end;
+  border: 0;
+  min-width: 0;
+  padding: 8px 0;
+  gap: 14px;
+}
+.iv-form label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.iv-panel .iv-form :is(input, select) {
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+}
+.iv-panel .iv-form .iv-nav {
+  margin: 0;
+}
+.iv-panel details {
+  margin: 10px 0;
+}
+
+.iv-upload {
+  position: relative;
+  display: block;
+  padding: 9px 12px;
+  border: 1px dashed #6a9497;
+  background: white;
+  border-radius: 7px;
+  color: #105a56;
+}
+.iv-upload input {
+  opacity: 0;
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+  height: 100%;
+}
+.iv-upload:focus-within {
+  outline: 2px solid #096960;
+  outline-offset: 2px;
+}
+.iv-panel .iv-form + .iv-nav,
+.iv-panel p + button {
+  margin-top: 8px;
+}
+.iv-list article p {
+  margin: 6px 0;
+}

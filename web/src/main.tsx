@@ -579,7 +579,7 @@ function App() {
       {!snap && workspace==='profile' && <section className="panel"><p>固定版を読み込むと鳥瞰を表示します。</p><a href="#intake">資料を取り込む</a></section>}
       <div className="rs-workspace" hidden={workspace!=='agent'}><AgentSetup key={run?.runId} runId={run?.runId}/></div>
       {run && <>
-        {snap && <div className="rs-workspace" hidden={workspace!=='book'}><ProjectBook key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
+        {snap && <div className="rs-workspace" hidden={workspace!=='book'}><ProjectBook caseId={run.caseId} key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
           scope={{snapshotId:snap.snapshotId,target:run.input.target,files:snap.files,excludedCount:snap.excluded?.length}}
           onPlan={plan=>setBookPhase(plan?.phase)} onEvidence={openEvidence}/></div>}
         <div className="rs-workspace" hidden={workspace!=='review' && workspace!=='deliver'}>

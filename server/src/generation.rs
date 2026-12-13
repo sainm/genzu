@@ -103,7 +103,24 @@ pub struct Scope {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Increment {
+    pub base_run_id: String,
+    pub base_revision: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncrementResult {
+    pub base_run_id: String,
+    pub base_revision: u64,
+    pub affected_files: usize,
+    pub reused_units: usize,
+    pub partial: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GenerationUnit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub increment_kind: Option<String>,
     pub unit_id: String,
     pub title: String,
     pub profile_id: String,
@@ -121,6 +138,8 @@ pub struct GenerationUnit {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub increment: Option<IncrementResult>,
     pub run_id: String,
     pub snapshot_id: String,
     pub phase: Phase,
@@ -160,6 +179,8 @@ struct UnitRecord {
 }
 #[derive(Serialize, Deserialize)]
 struct Book {
+    #[serde(default)]
+    increment: Option<IncrementResult>,
     run_id: String,
     snapshot_id: String,
     scope: Scope,
@@ -401,6 +422,7 @@ impl Book {
             .filter(|u| u.status == UnitStatus::Blocked)
             .count();
         GenerationView {
+            increment: self.increment.clone(),
             run_id: self.run_id.clone(),
             snapshot_id: self.snapshot_id.clone(),
             phase,
@@ -603,6 +625,7 @@ fn classify(file: &FileMeta, source: &str) -> Vec<&'static str> {
 fn make_unit(index: usize, profile: &Profile, files: &[&FileMeta], title: String) -> UnitRecord {
     UnitRecord {
         view: GenerationUnit {
+            increment_kind: None,
             unit_id: format!("piece-{index:04}"),
             title,
             profile_id: profile.id.into(),
@@ -825,25 +848,41 @@ impl Repository {
             section: "main",
         };
         let mut units = Vec::new();
-        for profile in PROFILES {
-            if let Some(files) = groups.get(profile.id) {
-                for (i, part) in files.chunks(FILES_PER_UNIT).enumerate() {
+        let modules = crate::project_profile::module_paths(&snap.files);
+        let split_modules =
+            selected.len() > 500 && modules.values().collect::<BTreeSet<_>>().len() <= 128;
+        for (key, profile) in PROFILES
+            .iter()
+            .map(|p| (p.id, p))
+            .chain(std::iter::once(("triage", &triage)))
+        {
+            let Some(files) = groups.get(key) else {
+                continue;
+            };
+            let mut buckets = BTreeMap::<&str, Vec<&FileMeta>>::new();
+            for f in files {
+                let module = if split_modules {
+                    modules[&f.source_id].as_str()
+                } else {
+                    ""
+                };
+                buckets.entry(module).or_default().push(f)
+            }
+            for (module, items) in buckets {
+                for (i, part) in items.chunks(FILES_PER_UNIT).enumerate() {
+                    let label = if module.is_empty() {
+                        profile.title.into()
+                    } else {
+                        format!("{module} · {}", profile.title)
+                    };
                     units.push(make_unit(
                         units.len() + 1,
                         profile,
                         part,
-                        format!("{} · {}", profile.title, i + 1),
+                        format!("{label} · {}", i + 1),
                     ));
                 }
             }
-        }
-        for (i, part) in groups["triage"].chunks(FILES_PER_UNIT).enumerate() {
-            units.push(make_unit(
-                units.len() + 1,
-                &triage,
-                part,
-                format!("{} · {}", triage.title, i + 1),
-            ));
         }
         units.push(make_unit(
             units.len() + 1,
@@ -868,6 +907,7 @@ impl Repository {
             ));
         }
         let next = Book {
+            increment: None,
             run_id: id.into(),
             snapshot_id: base.snapshot_id,
             additions: Vec::new(),
@@ -1051,6 +1091,175 @@ impl Repository {
         Ok(book.view(time))
     }
 
+    /// Apply once before the first lease. A reused chapter becomes an unreviewed
+    /// draft on the new snapshot. Never copy the previous approval or lease.
+    pub fn apply_increment(&self, p: &str, id: &str, input: Increment) -> Result<GenerationView> {
+        use crate::workflow::{DecisionKind, Origin};
+        let previous = self.workflow(p, &input.base_run_id)?;
+        if previous.revision != input.base_revision
+            || !matches!(previous.state, State::Reviewed | State::ReviewReady)
+        {
+            return Err(Error::Conflict);
+        }
+        let draft = previous
+            .draft
+            .as_ref()
+            .filter(|d| d.origin == Origin::Generated)
+            .ok_or(Error::Conflict)?;
+        let delta = self.impact(p, id, Some(&input.base_run_id))?;
+        let prior = self.read_book(
+            &self.generation_db(p, &input.base_run_id, false)?,
+            p,
+            &input.base_run_id,
+        )?;
+        let prior_units: BTreeMap<_, _> = prior
+            .units
+            .iter()
+            .filter(|u| {
+                u.view.status == UnitStatus::Completed
+                    && !u.rows.is_empty()
+                    && closing_unit(&u.view.profile_id).is_none()
+            })
+            .map(|u| {
+                (
+                    (&u.view.profile_id, &u.view.section_id, &u.view.source_ids),
+                    u,
+                )
+            })
+            .collect();
+        let confirmations: BTreeSet<_> = previous
+            .review
+            .iter()
+            .flat_map(|r| &r.decisions)
+            .filter(|d| d.decision == DecisionKind::Confirmed)
+            .map(|d| &d.statement_id)
+            .collect();
+        let approved: BTreeMap<_, _> = draft
+            .statements
+            .iter()
+            .filter(|r| r.status == Status::Observed && confirmations.contains(&r.id))
+            .map(|r| (&r.id, r))
+            .collect();
+        let mut conn = self.generation_db(p, id, false)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let mut book = self.read_book(&tx, p, id)?;
+        if let Some(existing) = &book.increment {
+            return if existing.base_run_id == input.base_run_id
+                && existing.base_revision == input.base_revision
+            {
+                Ok(book.view(now()?))
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        self.check_generation_active(p, &book)?;
+        if book.scope.source_set_ids != prior.scope.source_set_ids
+            || book
+                .units
+                .iter()
+                .any(|u| u.view.attempts != 0 || u.view.status != UnitStatus::Pending)
+            || !book.additions.is_empty()
+        {
+            return Err(Error::Conflict);
+        }
+        let snapshot = self.snapshot(p, &book.snapshot_id)?;
+        let files: BTreeMap<_, _> = snapshot.files.iter().map(|f| (&f.source_id, f)).collect();
+        let quotes = self.quote_batch(p, &prior.snapshot_id)?;
+        let mut stats = IncrementResult {
+            base_run_id: input.base_run_id,
+            base_revision: input.base_revision,
+            affected_files: delta.changes.len(),
+            reused_units: 0,
+            partial: delta.partial(),
+        };
+        let mut total = 0;
+        let mut refs = 0;
+        for u in &mut book.units {
+            if closing_unit(&u.view.profile_id).is_some() {
+                continue;
+            }
+            if u.view
+                .source_ids
+                .iter()
+                .any(|k| delta.changes.contains_key(k))
+            {
+                u.view.increment_kind = Some("affected".into());
+                continue;
+            }
+            if stats.partial {
+                continue;
+            }
+            let Some(prior_unit) =
+                prior_units.get(&(&u.view.profile_id, &u.view.section_id, &u.view.source_ids))
+            else {
+                continue;
+            };
+            let mut rows = vec![];
+            for (i, row) in prior_unit.rows.iter().enumerate() {
+                let old_id = format!("{}-{:02}", prior_unit.view.unit_id, i + 1);
+                let Some(confirmed) = approved.get(&old_id) else {
+                    break;
+                };
+                let mut old = row.clone();
+                old.id = old_id;
+                if encode(&old)? != encode(*confirmed)?
+                    || row.source_refs.is_empty()
+                    || row
+                        .source_refs
+                        .iter()
+                        .any(|r| delta.changes.contains_key(&r.source_id))
+                {
+                    break;
+                }
+                let mut next = row.clone();
+                for r in &mut next.source_refs {
+                    let proof = quotes.verify(r)?;
+                    let f = files.get(&r.source_id).ok_or(Error::Conflict)?;
+                    if f.content_hash != proof.file.content_hash
+                        || !book.scope.source_set_ids.contains(&f.source_set_id)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    let fresh = self.evidence_file(
+                        p,
+                        &book.snapshot_id,
+                        (*f).clone(),
+                        crate::ReadRequest {
+                            source_id: r.source_id.clone(),
+                            start_line: r.start_line,
+                            end_line: r.end_line,
+                        },
+                    )?;
+                    if fresh.excerpt_hash != proof.excerpt_hash {
+                        return Err(Error::Conflict);
+                    }
+                    r.evidence_id = fresh.evidence_id;
+                }
+                rows.push(next);
+            }
+            if rows.len() == prior_unit.rows.len() {
+                total += rows.len();
+                refs += rows.iter().map(|r| r.source_refs.len()).sum::<usize>();
+                u.rows = rows;
+                u.view.statement_count = u.rows.len();
+                u.view.status = UnitStatus::Completed;
+                u.view.increment_kind = Some("reused".into());
+                stats.reused_units += 1;
+            }
+        }
+        if total > MAX_BOOK_ROWS
+            || refs > MAX_BOOK_QUOTES
+            || self.workflow(p, &stats.base_run_id)?.revision != stats.base_revision
+        {
+            return Err(Error::Conflict);
+        }
+        book.increment = Some(stats);
+        Self::write_book(&tx, &book)?;
+        tx.commit().map_err(db_error)?;
+        Ok(book.view(now()?))
+    }
     pub fn claim_generation_unit(&self, project: &str, id: &str) -> Result<UnitClaim> {
         let time = now()?;
         let mut conn = self.generation_db(project, id, false)?;
@@ -1082,12 +1291,17 @@ impl Repository {
             .map(|u| u.view.unit_id.clone());
         let mut unit = None;
         let mut lease_id = None;
-        if let Some(u) = book.units.iter_mut().find(|u| {
-            u.view.status == UnitStatus::Pending
-                && (closing_unit(&u.view.profile_id).is_none()
-                    || (!ordinary_active
-                        && first_closing.as_deref() == Some(u.view.unit_id.as_str())))
-        }) {
+        if let Some(u) = book
+            .units
+            .iter_mut()
+            .filter(|u| {
+                u.view.status == UnitStatus::Pending
+                    && (closing_unit(&u.view.profile_id).is_none()
+                        || (!ordinary_active
+                            && first_closing.as_deref() == Some(u.view.unit_id.as_str())))
+            })
+            .min_by_key(|u| u.view.increment_kind.as_deref() != Some("affected"))
+        {
             let secret = Uuid::new_v4().to_string();
             u.view.attempts += 1;
             u.view.status = UnitStatus::Leased;

@@ -71,6 +71,24 @@ fn exercise(n: usize) {
     if n > 3000 {
         assert!(plan.units.len() > 160);
     }
+    let report = repo
+        .investigation("workspace", &run, Default::default())
+        .unwrap();
+    assert_eq!(report["files"], 2 * n + 2);
+    assert_eq!(report["parsedJava"], n);
+    assert_eq!(report["dependencies"], 2 * n - 1);
+    let focused = repo
+        .investigation(
+            "workspace",
+            &run,
+            genzu::investigation::Query {
+                view: Some("logic".into()),
+                search: Some(format!("orders_{}", n - 1)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(focused["matched"].as_u64().unwrap() >= 2);
     let started = Instant::now();
     let mut page = 0;
     let mut ids = BTreeSet::new();

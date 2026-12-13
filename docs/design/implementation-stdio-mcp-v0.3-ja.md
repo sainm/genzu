@@ -53,3 +53,16 @@ node tests/workbench-mcp.cjs
 ```
 
 この検証は MCP プロトコルと Web の連携確認であり、VS Code Copilot の実機確認ではない。AI 内蔵実行は対象外。企業向け認証・権限管理と実クライアントの受入は、このローカル実装では提供・検証していない。
+
+## 固定範囲を対象とした補足調査
+
+`genzu_investigate` は runId と view（modules、logic、dependencies、tasks）を受け取り、20 件ずつ返す。次ページでは同じ条件に offset と expectedRevision を付ける。logic と dependencies は module、layer、sourceId、search で、tasks は statementId と search で絞り込める。処理候補は証拠ではない。開始行と終了行を使い `genzu_read_source` で引用を確定する。比較元の指定、調査計画への反映、受入評価は Web の操作に分離している。
+
+| Run 配下の API | 用途 |
+| --- | --- |
+| GET investigation?view=changes&baseRunId=… | 同じ案件・同じ資料群の変更点と間接影響を確認する |
+| POST generation/increment | baseRunId と baseRevision を確認し、最初の作業取得前に差分計画を保存する |
+| GET evaluations | 評価基準の例と当該調査の評価履歴を読む |
+| POST evaluations | revision、useCaseId、client、model、mode、rubric と実行記録の traceSha256 を照合する。人の判定時は同じ入力に review を加える |
+
+評価用 API は初回統合時の版、草案ハッシュ、対象用例と基準を評価 ID に含める。照合中の版変更や別のモデルの評価 ID に対する判定は conflict で拒否する。結果はデータ領域の evaluations に追記し、確認時は記録のハッシュを検証する。
