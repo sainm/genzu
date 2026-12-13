@@ -693,6 +693,19 @@ impl Trace {
                 }
             }
         }
+        let mut tables = BTreeMap::new();
+        for a in output
+            .anchors
+            .iter()
+            .filter(|a| a.kind == "sql_create_table")
+        {
+            if let Some(name) = &a.value {
+                tables
+                    .entry((a.source_set_id.clone(), name.to_ascii_lowercase()))
+                    .or_insert_with(Vec::new)
+                    .push(a.anchor_id.clone());
+            }
+        }
         let mut method_nodes = BTreeMap::new();
         let mut queue = VecDeque::new();
         for (template, forms) in &self.templates {
@@ -849,19 +862,11 @@ impl Trace {
                 };
                 if let Some(id) = id {
                     link(output, &src, &id, "jdbc_literal_sql");
-                    let ddl: Vec<_> = output
-                        .anchors
-                        .iter()
-                        .filter(|a| {
-                            a.source_set_id == j.file.source_set_id
-                                && a.kind == "sql_create_table"
-                                && a.value
-                                    .as_deref()
-                                    .is_some_and(|v| v.eq_ignore_ascii_case(table))
-                        })
-                        .map(|a| a.anchor_id.clone())
-                        .collect();
-                    if let [target] = ddl.as_slice() {
+                    let ddl = tables
+                        .get(&(j.file.source_set_id.clone(), table.to_ascii_lowercase()))
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    if let [target] = ddl {
                         link(output, &id, target, "literal_sql_table");
                     } else {
                         gap(output, &id, "literal_sql_table", !ddl.is_empty());
@@ -969,11 +974,11 @@ fn push(
     output.anchors.get(at).map(|a: &Anchor| a.anchor_id.clone())
 }
 fn link(output: &mut Structure, from: &str, to: &str, kind: &'static str) {
-    if output
-        .links
-        .iter()
-        .any(|v| v.from_anchor_id == from && v.to_anchor_id == to && v.kind == kind)
-    {
+    let candidate_id = digest(format!(
+        "genzu.structure.candidate.v1\0{}\0{from}\0{to}\0{kind}",
+        output.snapshot_id
+    ));
+    if !output.trace_links.insert(candidate_id.clone()) {
         return;
     }
     if output.links.len() >= MAX_LINKS {
@@ -981,10 +986,6 @@ fn link(output: &mut Structure, from: &str, to: &str, kind: &'static str) {
         output.link_candidates_partial = true;
         return;
     }
-    let candidate_id = digest(format!(
-        "genzu.structure.candidate.v1\0{}\0{from}\0{to}\0{kind}",
-        output.snapshot_id
-    ));
     output.links.push(super::Link {
         candidate_id,
         from_anchor_id: from.into(),

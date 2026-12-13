@@ -27,6 +27,8 @@ jobs:
       - run: cargo fmt --manifest-path server/Cargo.toml --check
       - run: cargo build --manifest-path server/Cargo.toml --locked
       - run: cargo test --manifest-path server/Cargo.toml --locked
+      - if: runner.os == 'Linux'
+        run: cargo test --manifest-path server/Cargo.toml --locked --test large_project -- --ignored
       - run: python -m pip install openpyxl==3.1.5
       - run: python tests/smoke.py
       - run: python tests/template_delivery_smoke.py

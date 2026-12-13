@@ -190,6 +190,30 @@ async function main() {
     const late = {...proposed,attemptId:retryClaim.attemptId,draft:{...proposed.draft,expectedRevision:5,idempotencyKey:'late-1'}};
     assert.equal((await tool('genzu_submit_draft', late, true)).code,'conflict');
     assert.equal((await (await http('/workflow')).json()).state, 'cancelled');
+    const bulk = await page.request.post(url + api + '/snapshots', {
+      headers:{'X-Genzu-Local':'1'},
+      data:{files:Array.from({length:530},(_,i)=>({sourceSetId:'app',relativePath:'Order'+i+'.java',text:'class Order'+i+' {}'})),excluded:[]}
+    });
+    assert.ok(bulk.ok());
+    const snapshotId=(await bulk.json()).snapshotId;
+    const started=(await rpc('tools/call',{name:'genzu_create_run',arguments:{snapshotId,target:'受注管理',idempotencyKey:'agent-bulk'}})).result.structuredContent;
+    const bulkId=started.run.runId;
+    let plan=await tool('genzu_start_generation',{runId:bulkId,selection:{sourceSetIds:[]}});
+    const expected=plan.unitCount;
+    assert.equal(plan.units.length,12);
+    const ids=new Set(),files=new Set();
+    for(;;){
+      for(const unit of plan.units){
+        assert(!ids.has(unit.unitId));
+        ids.add(unit.unitId);
+        unit.sourceIds.forEach(id=>files.add(id));
+      }
+      if(plan.nextOffset===null)break;
+      assert.equal(plan.nextOffset,ids.size);
+      plan=await tool('genzu_get_generation',{runId:bulkId,offset:plan.nextOffset});
+    }
+    assert.equal(ids.size,expected);
+    assert.equal(files.size,530);
     await unlink(path.join(data, 'workspace', 'blobs', locator.file.contentHash));
     assert.equal((await tool('genzu_search_source', {query: 'unique text'}, true)).code, 'source_unavailable');
     assert.deepEqual(pageErrors, []);

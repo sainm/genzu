@@ -175,6 +175,14 @@ async function main(){
     const dbRange=await evidence(ddl,lineAt(ddl,'CREATE TABLE change_release'),lineAt(ddl,'CREATE TABLE change_release')+11);
     const sampleData={useCaseId:'UC-PUB-01',title:'承認済みの修訂版を公開する',
      businessBasis:sourceOnly?'implementation':'documented',actors:'確認担当者は品質チェックを実施する。修正担当者は指摘事項に対応し、公開担当者は公開条件の充足を確認して公開を実行する。',
+     preconditions:'公開対象の版を特定し、当該版の品質チェック結果、指摘事項および承認状況を確認できること。',
+     postconditions:'すべての公開条件を満たした場合に限り、対象版の公開記録が 1 件追加される。',
+     readSet:'現行版の必須チェック項目と実行結果、指摘の対応状況、承認情報を参照する。',
+     writeSet:'公開条件を満たす場合、change_release に対象版の公開記録を 1 件登録する。',
+     normalCondition:'必須チェックに合格し、現行版が承認済みである。再試験に合格し、最後の指摘を CLOSED に変更した後、公開を実行する。',
+     normalExpected:'対象版の公開記録が change_release に 1 件追加される。',
+     errorCondition:'必須チェックが合格、現行版が承認済みの状態で、任意チェックに起因する指摘を OPEN、READY の順に設定し、それぞれ公開を実行する。',
+     errorExpected:'いずれも OPEN_FINDING を理由に公開が拒否され、対象版の公開記録は増加しない。',
      workflow:'対象版を確定し、必須チェックの合格と現行版の承認を確認する。すべての指摘事項を解消した後、公開記録を登録する。',
      rules:'必須チェックに合格し、現行版が承認済みであっても、任意チェックの不合格に起因する指摘が未完了の場合は公開を許可しない。',
      exceptions:'修正後に再試験を行い、合格を確認する。該当する指摘を完了状態に更新し、公開処理を再実行する。',
@@ -263,6 +271,16 @@ async function main(){
   await page.getByText('草案が Web に戻りました',{exact:true}).waitFor();
   assert.equal(merged.workflow.draft.origin,'generated');
   const draft=merged.workflow.draft;
+  assert.equal(draft.statements.length,12);
+  let offset=merged.workflow.nextOffset;
+  while(offset!==null){
+    assert.equal(offset,draft.statements.length);
+    const part=await tool('genzu_get_run',{offset,expectedRevision:merged.workflow.revision});
+    assert.equal(part.workflow.draft.draftId,draft.draftId);
+    draft.statements.push(...part.workflow.draft.statements);
+    offset=part.workflow.nextOffset;
+  }
+  assert.equal(new Set(draft.statements.map(s=>s.id)).size,merged.workflow.statementCount);
   assert(draft.statements.length>=75);
   assert.equal(draft.statements[0].profileId,'book_overview');
   assert(draft.statements.some(x=>x.profileId==='book_coverage'&&x.status==='unresolved'));
@@ -297,6 +315,28 @@ async function main(){
   assert.equal(output.subarray(0,4).toString('hex'),'504b0304');
   const outputPath=path.join(tmp,'delivery.zip');
   await writeFile(outputPath,output);
+  execFileSync('python3',['-c',`
+import sys, io, zipfile, openpyxl
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    for title, sheets in [('business-spec',['業務判断一覧']),('technical-design',['データ入出力一覧','回帰試験観点'])]:
+        md = archive.read(title+'.md').decode().split('## 残課題・確認事項')[0]
+        book = openpyxl.load_workbook(io.BytesIO(archive.read(title+'.xlsx')))
+        for name in sheets:
+            assert '## '+name in md
+            sheet = book[name]
+            assert sheet.auto_filter.ref and sheet.freeze_panes == 'A2'
+            for row in list(sheet.rows)[1:]:
+                assert row[0].value == 'UC-PUB-01'
+                assert row[-1].hyperlink.location.startswith("'根拠'!A")
+                assert book['根拠'][row[-1].hyperlink.location.split('!')[1]].value == row[-1].value
+        if title=='business-spec':
+            assert 'change_release' not in md and '回帰試験観点' not in book.sheetnames
+        else:
+            tests=book['回帰試験観点']
+            assert tests.max_row==3 and tests['B2'].value=='正常系' and tests['B3'].value=='異常系'
+            assert 'CLOSED' in tests['C2'].value and '1 件' in tests['D2'].value
+            assert 'READY' in tests['C3'].value and 'OPEN_FINDING' in tests['D3'].value
+`,outputPath]);
   const manifest=JSON.parse(execFileSync('python3',['-c',
     'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("delivery-manifest.json"))',outputPath],{encoding:'utf8'}));
   assert.deepEqual(manifest.scope.declaredVcsOrigins,expectedOrigins);

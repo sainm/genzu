@@ -33,6 +33,8 @@ pub struct Coverage {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoverageRow {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quality_findings: Vec<crate::quality::Finding>,
     pub use_case_id: Option<String>,
     pub title: String,
     /// confirmed, review_pending, deferred, rejected, candidate, unresolved, conflict
@@ -130,6 +132,7 @@ impl Repository {
                     .collect::<BTreeSet<_>>();
                 // Repeated evidence has the same immutable evidence ID; verify once.
                 let mut checked = BTreeMap::new();
+                let quotes = self.quote_batch(project, &view.snapshot_id)?;
                 for row in draft
                     .statements
                     .iter()
@@ -138,7 +141,8 @@ impl Repository {
                     for r in &row.source_refs {
                         let key = (&r.evidence_id, &r.source_id, r.start_line, r.end_line);
                         let ok = *checked.entry(key).or_insert_with(|| {
-                            self.verified_quote(project, &view.snapshot_id, r)
+                            quotes
+                                .verify(r)
                                 .is_ok_and(|e| in_scope(&e.file.source_set_id))
                         });
                         if !ok {
@@ -282,6 +286,12 @@ pub(crate) fn report(
                 }
             };
             CoverageRow {
+                quality_findings: row
+                    .fields
+                    .as_ref()
+                    .filter(|_| row.status == Status::Observed)
+                    .map(|fields| crate::quality::inspect(&row.profile_id, fields))
+                    .unwrap_or_default(),
                 use_case_id: (row.profile_id == "use_case")
                     .then(|| field("useCaseId"))
                     .flatten(),
@@ -323,6 +333,16 @@ pub(crate) fn report(
                         ("entry", present(&["entry"])),
                         ("implementation", present(&["processing"])),
                         ("dataFailure", present(&["data", "transaction", "failure"])),
+                        (
+                            "regression",
+                            present(&[
+                                "regression",
+                                "normalCondition",
+                                "normalExpected",
+                                "errorCondition",
+                                "errorExpected",
+                            ]),
+                        ),
                     ]
                     .into_iter()
                     .collect()
@@ -347,6 +367,13 @@ pub(crate) fn report(
         d.origin == Origin::Generated
             && crate::generation::validate_dual_draft(&d.statements).is_ok()
     });
+    if rows
+        .iter()
+        .any(|r| r.quality_findings.iter().any(|f| f.blocking))
+    {
+        reasons.push("文書品質の指摘に未修正の項目があります。仮記載・重複・試験条件と期待結果の対応を確認してください。".into());
+        formal = false;
+    }
     let reviewed = view.state == State::Reviewed && view.review.is_some();
     let assembled = generation
         .is_some_and(|g| g.snapshot_id == view.snapshot_id && g.workflow_revision.is_some());

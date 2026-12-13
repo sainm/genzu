@@ -4,7 +4,7 @@ use crate::{
     Error, Result,
     business_graph::{Graph, Relation, RelationStatus},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn marker(row: &StatementRow) -> bool {
     row.profile_id == "book_overview" && row.section_id == "main"
@@ -94,6 +94,8 @@ impl Edition {
                 "useCaseId"
                     | "businessBasis"
                     | "actors"
+                    | "preconditions"
+                    | "postconditions"
                     | "workflow"
                     | "rules"
                     | "exceptions"
@@ -105,6 +107,8 @@ impl Edition {
                     | "entry"
                     | "processing"
                     | "data"
+                    | "readSet"
+                    | "writeSet"
                     | "transaction"
                     | "failure"
                     | "regression"
@@ -114,7 +118,15 @@ impl Edition {
     }
 }
 
+pub(super) struct Matrix {
+    pub title: &'static str,
+    pub header: Vec<&'static str>,
+    pub rows: Vec<Row>,
+}
+
 pub(super) struct Book<'a> {
+    pub matrices: Vec<Matrix>,
+    accepted: BTreeSet<&'a str>,
     pub edition: Edition,
     pub summary: Vec<Row>,
     pub chapters: Vec<Chapter<'a>>,
@@ -324,7 +336,127 @@ impl<'a> Book<'a> {
                     .join("\n"),
             ]);
         }
+        let mut matrices = Vec::new();
+        if edition != Edition::Legacy {
+            let mut decisions = Matrix {
+                title: "業務判断一覧",
+                header: vec![
+                    "ユースケース ID",
+                    "業務名",
+                    "開始条件",
+                    "判断条件",
+                    "完了条件",
+                    "例外時の対応",
+                    "照合番号",
+                ],
+                rows: vec![],
+            };
+            let mut data = Matrix {
+                title: "データ入出力一覧",
+                header: vec![
+                    "ユースケース ID",
+                    "処理名",
+                    "参照対象",
+                    "更新対象・更新条件",
+                    "トランザクション・ロック",
+                    "異常時の処理",
+                    "照合番号",
+                ],
+                rows: vec![],
+            };
+            let mut tests = Matrix {
+                title: "回帰試験観点",
+                header: vec![
+                    "ユースケース ID",
+                    "区分",
+                    "前提条件・操作",
+                    "期待結果",
+                    "照合番号",
+                ],
+                rows: vec![],
+            };
+            let mut notes = Matrix {
+                title: "記載内容の確認事項",
+                header: vec!["ユースケース ID", "項目", "次の確認", "照合番号"],
+                rows: vec![],
+            };
+            for (s, _) in chapters
+                .iter()
+                .flat_map(|c| &c.rows)
+                .filter(|(s, _)| s.profile_id == "use_case")
+            {
+                let text = |key: &str| Self::field_value(s, key).trim();
+                let val = |key: &str| {
+                    if text(key).is_empty() {
+                        "記載なし".to_owned()
+                    } else {
+                        text(key).to_owned()
+                    }
+                };
+                let reference = &references[s.id.as_str()];
+                let id = val("useCaseId");
+                if edition == Edition::Business {
+                    decisions.rows.push(vec![
+                        id.clone(),
+                        val("title"),
+                        val("preconditions"),
+                        val("rules"),
+                        val("postconditions"),
+                        val("exceptions"),
+                        reference.clone(),
+                    ]);
+                } else {
+                    if !text("readSet").is_empty() || !text("writeSet").is_empty() {
+                        data.rows.push(vec![
+                            id.clone(),
+                            val("title"),
+                            val("readSet"),
+                            val("writeSet"),
+                            val("transaction"),
+                            val("failure"),
+                            reference.clone(),
+                        ]);
+                    }
+                    for (label, cond, expected) in crate::quality::TESTS {
+                        if !text(cond).is_empty()
+                            && !text(expected).is_empty()
+                            && text(cond) != text(expected)
+                        {
+                            tests.rows.push(vec![
+                                id.clone(),
+                                label.into(),
+                                val(cond),
+                                val(expected),
+                                reference.clone(),
+                            ]);
+                        }
+                    }
+                }
+                for issue in crate::quality::inspect("use_case", &s.fields) {
+                    if edition.case_field(issue.field) {
+                        notes.rows.push(vec![
+                            id.clone(),
+                            issue.label.into(),
+                            issue.action.into(),
+                            reference.clone(),
+                        ]);
+                    }
+                }
+            }
+            matrices.extend(
+                [decisions, data, tests, notes]
+                    .into_iter()
+                    .filter(|m| !m.rows.is_empty()),
+            );
+        }
         let mut result = Self {
+            matrices,
+            accepted: p
+                .statements
+                .iter()
+                .filter(|s| edition.accepts(s))
+                .map(|s| s.id.as_str())
+                .collect(),
             edition,
             summary,
             chapters,
@@ -381,11 +513,8 @@ impl<'a> Book<'a> {
         }
     }
 
-    pub fn contains_statement(&self, p: &Package, id: &str) -> bool {
-        self.edition == Edition::Legacy
-            || p.statements
-                .iter()
-                .any(|s| s.id == id && self.edition.accepts(s))
+    pub fn contains_statement(&self, id: &str) -> bool {
+        self.edition == Edition::Legacy || self.accepted.contains(id)
     }
 
     fn render_markdown(&self, p: &Package) -> String {
@@ -440,6 +569,25 @@ impl<'a> Book<'a> {
                 out.push_str("> 照合番号　");
                 block(&mut out, &ids.replace('\n', "、"));
             }
+        }
+        for matrix in &self.matrices {
+            out.push_str(&format!("## {}\n\n", matrix.title));
+            out.push_str(&format!(
+                "| {} |\n|{}\n",
+                matrix.header.join(" | "),
+                " --- |".repeat(matrix.header.len())
+            ));
+            for row in &matrix.rows {
+                out.push_str("| ");
+                out.push_str(
+                    &row.iter()
+                        .map(|cell| literal(&cell.replace(['\r', '\n'], " ")))
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+                out.push_str(" |\n");
+            }
+            out.push('\n');
         }
         if !self.chapters.is_empty() {
             out.push_str(if self.edition == Edition::Business {
@@ -572,7 +720,7 @@ impl<'a> Book<'a> {
         for e in p
             .citations
             .iter()
-            .filter(|e| self.contains_statement(p, &e.statement_id))
+            .filter(|e| self.contains_statement(&e.statement_id))
         {
             out.push_str("- ");
             out.push_str(&self.references[e.statement_id.as_str()]);

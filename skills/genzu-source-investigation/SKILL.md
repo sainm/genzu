@@ -49,3 +49,12 @@ Web からの引継ぎと別クライアントでの再開時は、利用者か�
 - システム詳細設計書は同一のユースケース ID ごとに、起点、入力検証、分岐、永続化、処理結果、異常時の復旧、回帰確認の順に整理する。「適切に処理する」などの抽象表現で済ませない。仕様上の要求と実装から観察した挙動を区別する。
 - genzu_read_structure で候補を取得し、必ず対象の原文を照合する。MyBatis は Mapper の完全修飾名と XML の namespace、メソッドと文 ID、注釈 SQL、include 先、条件分岐、結果マッピングを確認する。JPA は Repository の型引数、エンティティ名、テーブル・列・結合、JPQL とネイティブ SQL の別を確認する。
 - 操作種別、更新対象、抽出条件、トランザクション境界は根拠がある範囲だけ記載する。動的に決まる表名、暗黙の命名規則、派生メソッドの生成 SQL、実行時のロック・ロールバックを断定しない。未解決の条件は確認先・確認方法とともに残課題にする。
+
+## 大規模な固定版の調査と執筆
+
+- 計画の一覧は `genzu_get_generation` の `nextOffset` を次の `offset` に渡し、null になるまで確認する。1 回の取得件数は全体件数ではない。作業は claim が返した unit に従い、通常の資料調査は最大 24 ファイルずつ進める。用例を多数提出するときは 1 回 48 記述以内で partial を使う。
+- `genzu_read_structure` は search と profile で絞り、同じ条件で nextPage を page に渡す。anchors と contextAnchors を anchorId で照合する。後者は接続先の補足であり件数に加算しない。analysisTruncated または linkCandidatesPartial が true のときは欠落の範囲を記録し、関係が存在しないと断言しない。
+- 業務仕様書は「誰が、どの条件で、何を判断し、結果がどう変わるか」を記述する。use_case の preconditions、postconditions に開始・完了時の状態を区別して記載する。例外時は利用者が取れる次の操作を示す。SQL やクラス名はシステム詳細設計書側に置く。
+- システム詳細設計書は readSet に参照対象と抽出条件、writeSet に更新対象・更新条件・件数を書く。MyBatis の動的分岐・共通 SQL、JPA のエンティティ・クエリ・トランザクション設定は呼出元から原文まで照合する。暗黙の命名規則や実行時設定を推測で補わない。
+- 回帰試験は normalCondition と normalExpected、errorCondition と errorExpected、境界が根拠で特定できる場合は boundaryCondition と boundaryExpected を対で書く。条件に初期状態・入力・操作、期待結果に画面表示・戻り値・更新件数などの判定基準を置く。根拠が不足する組は両方を省略し、未確認事項と確認先を残す。定型句や同じ文章の転記で欄を埋めない。
+- 統合後の草案は workflow.nextOffset が null になるまで `genzu_get_run` で取得できる。offset に次の位置、expectedRevision に最初の workflow.revision を必ず指定する。版が変わった場合は再取得し、異なる版の記述と判断を混在させない。

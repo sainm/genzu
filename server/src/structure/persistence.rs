@@ -464,6 +464,34 @@ pub(super) fn connect(out: &mut Structure) {
         return;
     }
     let anchors = &out.anchors;
+    // Index both the Java type and JPQL alias, without counting the same
+    // declaration twice. Physical table names use the existing ASCII fold.
+    let mut index = std::collections::BTreeMap::new();
+    for b in anchors {
+        if !matches!(b.profile, "jpa" | "mybatis" | "sql") {
+            continue;
+        }
+        let Some(name) = b.value.as_deref() else {
+            continue;
+        };
+        let mut keys = std::collections::BTreeSet::from([if b.kind == "sql_create_table" {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_owned()
+        }]);
+        if b.kind == "jpa_entity" {
+            if let Some(alias) = &b.related_value {
+                keys.insert(alias.clone());
+            }
+            keys.insert(name.rsplit('.').next().unwrap_or(name).to_owned());
+        }
+        for key in keys {
+            index
+                .entry((b.source_set_id.as_str(), b.kind, key))
+                .or_insert_with(Vec::new)
+                .push(b);
+        }
+    }
     for a in anchors {
         let Some(value) = a.value.as_deref() else {
             continue;
@@ -473,11 +501,19 @@ pub(super) fn connect(out: &mut Structure) {
                            target: &str,
                            reverse: bool,
                            accept: &dyn Fn(&Anchor, &str) -> bool| {
-            let mut peers = anchors.iter().filter(|b| {
-                b.kind == target
-                    && b.source_set_id == a.source_set_id
-                    && b.value.as_deref().is_some_and(|v| accept(b, v))
-            });
+            let key = if reverse || kind == "repository_entity" {
+                owner.unwrap_or_default().to_owned()
+            } else if target == "sql_create_table" {
+                value.to_ascii_lowercase()
+            } else {
+                value.to_owned()
+            };
+            let mut peers = index
+                .get(&(a.source_set_id.as_str(), target, key))
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|b| b.value.as_deref().is_some_and(|v| accept(b, v)));
             let first = peers.next();
             if let Some(b) = first
                 && peers.next().is_none()
@@ -531,11 +567,19 @@ pub(super) fn connect(out: &mut Structure) {
                     ("statement_result", "mybatis_result_map")
                 };
                 resolve(kind, target, false, &|_, v| v == value);
-                let definition = if anchors.iter().any(|b| {
-                    b.source_id == a.source_id
-                        && b.kind == "mybatis_fragment"
-                        && b.value.as_deref() == owner
-                }) {
+                let definition = if index
+                    .get(&(
+                        a.source_set_id.as_str(),
+                        "mybatis_fragment",
+                        owner.unwrap_or_default().to_owned(),
+                    ))
+                    .into_iter()
+                    .flatten()
+                    .any(|b| {
+                        b.source_id == a.source_id
+                            && b.kind == "mybatis_fragment"
+                            && b.value.as_deref() == owner
+                    }) {
                     "mybatis_fragment"
                 } else {
                     "mybatis_statement"

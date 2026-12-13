@@ -19,9 +19,9 @@
 
 `GET /api/v1/projects/{projectId}/runs/{runId}/structure`。各関係は `candidateId`、`kind`、両側の `anchorId`、`status=candidate` を返し、アンカーは source ID と原文の行範囲を返す。同じ Run で候補の ID は安定する。変換版の異なる索引を再生成する場合は安定性を保証しない。対応する静的接続先が複数／なしの場合は `gaps` とし、別のソース群にある一致を代用しない。除外資料・読出不能・親版の不明な範囲があれば候補の網羅性は保証されない。
 
-返却上限は宣言 600 件、候補 350 件、未接続 350 件、読出不能のパス一覧 50 件。走査した結果の宣言数は保持し、上限で宣言の一意性を確認できないときは自動接続しない。Java の入れ子判定は 1 ファイル 20,000 行以内。これは実案件の全言語・全規模・性能を保証するものではない。
+1 ページの既定値は宣言 600 件、候補 350 件、未接続 350 件。読出不能のパス一覧は先頭 50 件。固定版を通して同名の定義を照合し、絞り込みとページ分割はその後に行う。宣言 100,000 件、関係 150,000 件が解析上限。走査した結果の宣言数は保持し、上限で宣言の一意性を確認できないときは自動接続しない。Java の入れ子判定は 1 ファイル 20,000 行以内。これは実案件の全言語・全規模・性能を保証するものではない。
 
-検証：`cargo test --locked --manifest-path server/Cargo.toml structure`。Chromium を使う操作試験は `node tests/source_structure_browser.cjs`。複数モジュールの旧 Java Web、新規 Spring、JS/TS、ORM/DDL、曖昧な参照先、650 ファイルでの上限、固定版の証拠クリックを対象とする。
+検証：`cargo test --locked --manifest-path server/Cargo.toml structure`。Chromium を使う操作試験は `node tests/source_structure_browser.cjs`。複数モジュールの旧 Java Web、新規 Spring、JS/TS、ORM/DDL、曖昧な参照先、650 件の宣言をまたぐ検索、固定版の証拠クリックを対象とする。
 
 実プロジェクト例：Shirube の公開フォームから公開 Controller → Service → 版判定（ReleasePolicy）および JDBC の公開記録 → `change_release` DDL の候補列を確認する。各辺は同じ固定版を参照し、Graph に取り込んでも候補のまま扱う。実行時の呼出・画面の動作を保証するものではない。
 

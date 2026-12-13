@@ -15,7 +15,7 @@ type ProjectProfile = {
   relations?:{fromModuleId:string;toModuleId:string;kind:string;status:string;evidence:ProfileEvidence[]}[];
   plan:{catalogVersion:string;entries:PlanEntry[]};
 };
-export type CoverageRow = {useCaseId:string|null;title:string;status:string;evidenceCount:number;profileId?:string;statementId:string;facets?:Record<string,string>};
+export type CoverageRow = {useCaseId:string|null;title:string;status:string;evidenceCount:number;profileId?:string;statementId:string;qualityFindings?:{field:string;label:string;action:string;blocking:boolean}[];facets?:Record<string,string>};
 export type Coverage = {studioRequired?:boolean;discovery?:import("./Discovery").Inventory;discoveryComplete?:boolean;runId:string;snapshotId:string;revision:number;rows:CoverageRow[];formalAllowed:boolean;limitedAllowed:boolean;
   reasons:string[];gaps?:{gapId:string;reason:string;nextAction?:string;statementIds:string[];useCaseIds:string[];blocking:boolean}[]};
 type FetchState<T> = {value:T|null;status:'pending'|'ready'|'unavailable'|'legacy';message?:string};

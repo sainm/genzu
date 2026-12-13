@@ -558,8 +558,9 @@ async fn query_graph(
 async fn structure(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
+    Query(q): Query<genzu::structure::StructureQuery>,
 ) -> Api<genzu::structure::Structure> {
-    work(move || a.repo.structure(&p, &id)).await
+    work(move || a.repo.structure_page(&p, &id, q)).await
 }
 async fn static_file(dir: PathBuf, name: String, mime: &'static str) -> Response {
     tokio::task::spawn_blocking(move || match std::fs::read(dir.join(name)) {

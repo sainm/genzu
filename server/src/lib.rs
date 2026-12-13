@@ -7,6 +7,7 @@ pub mod document_extract;
 pub mod generation;
 pub mod handoff;
 pub mod project_profile;
+mod quality;
 pub mod restoration;
 pub mod search_index;
 pub mod structure;
@@ -275,11 +276,15 @@ pub struct Run {
 #[derive(Clone)]
 pub struct Repository {
     root: PathBuf,
+    structure_cache: structure::Cache,
 }
 impl Repository {
     pub fn open(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root).map_err(|_| Error::Unavailable)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            structure_cache: Default::default(),
+        })
     }
 
     fn project(&self, project: &str) -> Result<PathBuf> {
@@ -493,19 +498,30 @@ impl Repository {
     }
 
     pub fn evidence(&self, project: &str, id: &str, req: ReadRequest) -> Result<Evidence> {
+        let snap = self.snapshot(project, id)?;
+        let file = snap
+            .files
+            .into_iter()
+            .find(|f| f.source_id == req.source_id)
+            .ok_or(Error::Missing)?;
+        self.evidence_file(project, id, file, req)
+    }
+
+    pub(crate) fn evidence_file(
+        &self,
+        project: &str,
+        id: &str,
+        file: FileMeta,
+        req: ReadRequest,
+    ) -> Result<Evidence> {
         hash_id(&req.source_id)?;
-        if req.start_line == 0
+        if req.source_id != file.source_id
+            || req.start_line == 0
             || req.end_line < req.start_line
             || req.end_line - req.start_line >= MAX_LINES
         {
             return Err(Error::Invalid("引用行の範囲が不正です"));
         }
-        let s = self.snapshot(project, id)?;
-        let file = s
-            .files
-            .into_iter()
-            .find(|f| f.source_id == req.source_id)
-            .ok_or(Error::Missing)?;
         if req.end_line > file.lines {
             return Err(Error::Invalid("存在しない行が指定されています"));
         }
