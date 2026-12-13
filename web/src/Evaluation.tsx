@@ -26,6 +26,8 @@ type RecordRow = {
   unlocated?: number;
   onePrompt?: boolean;
   priorAbort?: boolean;
+  additionalInputs?: string[];
+  latestDraft?: {revision: number; passed: number; total: number};
   evaluationId: string;
   recordId: string;
   gradedRecordId?: string;
@@ -318,6 +320,11 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
           <h4>
             機械照合 {report.passed} / {report.total} 項目一致　{status[report.semanticAcceptance]}
           </h4>
+          {report.initialRevision != null && <p>
+            初回統合 版{report.initialRevision} の結果です。
+            {report.latestDraft && <>修正後（版{report.latestDraft.revision}）は {report.latestDraft.passed} / {report.latestDraft.total} 項目一致。初回の判定には含めません。</>}
+            {Boolean(report.additionalInputs?.length) && <>追加調査・再開・変更の記録があり、初回のみの成功とは扱いません。</>}
+          </p>}
           {report.scenarios && <>
             <div className="iv-metrics">
               <div><strong>{report.scenariosPassed} / {report.scenariosTotal}</strong>全分岐が一致した業務</div>
@@ -449,6 +456,7 @@ export default function Evaluation({ runId, revision, cases, onEvidence }: Props
               <span>
                 {h.rubric.name} · {h.rubricSha256.slice(0, 10)} · {h.passed}/{h.total} ·{' '}
                 {status[h.semanticAcceptance]}
+                {h.latestDraft && <> · 修正後 {h.latestDraft.passed}/{h.latestDraft.total}</>}
               </span>
               {h.semanticAcceptance==='pending_review'&&h.revision===revision&&!history.some(r=>r.gradedRecordId===h.recordId)&&(
                 <button type="button" className="secondary" disabled={busy} onClick={()=>{reset();setReport(h);}}>

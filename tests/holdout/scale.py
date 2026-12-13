@@ -42,11 +42,12 @@ def use_case(key, proof):
                   rules=f'停止中でなく、金額が 0 以上 {limit} 以下のときだけ許可する。',
                   exceptions='停止中、上限超過または負の金額なら否決する。',
                   entry=f'Limit{key}.accepts', processing='負額を除外後、区分 0 の条件を判定する。',
-                  data='引数 type、amount、suspended を参照する。', transaction='呼出元の更新単位は未確認。',
+                  data='引数 type、amount、suspended を参照する。', transaction='この判定処理は書込みを行わない。',
+                  writeOutcome='read_only',
                   failure='条件外では false を返す。', regression=f'停止なしで {limit} は可、{limit+1} は不可。')
     return dict(id='case-' + key, profileId='use_case', sectionId='main', status='observed',
                 fields=fields, text=fields['title'], sourceRefs=[proof],
-                claimEvidence={k: [proof['evidenceId']] for k in ('rules', 'exceptions', 'data', 'transaction', 'failure')})
+                claimEvidence={k: [proof['evidenceId']] for k in ('workflow', 'entry', 'processing', 'rules', 'exceptions', 'data', 'transaction', 'failure', 'writeOutcome')})
 
 
 def generate(tool, snap, plan):

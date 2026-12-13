@@ -157,7 +157,9 @@ def attempt(args):
     if args.command == "preflight":
         require(not any(r["semanticAcceptance"] == "aborted" for r in ledger["history"]),
                 "An aborted trial is already recorded: use a new Run for a first attempt")
-        require(all(u["status"] == "pending" and u["attempts"] == 0 for u in plan["units"]),
+        require(plan.get("planRevision") == 1 and not plan.get("startRevision")
+                and all(u["status"] == "pending" and u["attempts"] == 0
+                        and not u.get("retryCount") for u in plan["units"]),
                 "Work already started: do not present a resumed Run as a fresh attempt")
         print(json.dumps({"status": "preflight_only", "modelVerified": False, "runId": args.run_id,
                           "snapshotId": plan["snapshotId"], "suiteId": suite, "units": len(plan["units"])}))

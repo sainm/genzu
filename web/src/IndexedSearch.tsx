@@ -16,10 +16,10 @@ type Page = {
   nextCursor: string | null;
 };
 
-type Props = { snapshotId: string; busy: boolean; onHit: (sourceId: string, line: number) => void };
+type Props = { runId?:string; snapshotId: string; busy: boolean; onHit: (sourceId: string, line: number) => void };
 const empty: Criteria = { query: '', sourceSetId: '', pathPrefix: '', extension: '' };
 
-export default function IndexedSearch({ snapshotId, busy, onHit }: Props) {
+export default function IndexedSearch({ runId, snapshotId, busy, onHit }: Props) {
   const [draft, setDraft] = useState(empty);
   const [result, setResult] = useState<{ page: Page; criteria: Criteria; start: number }>();
   const [loading, setLoading] = useState(false);
@@ -29,7 +29,7 @@ export default function IndexedSearch({ snapshotId, busy, onHit }: Props) {
   useEffect(() => {
     setResult(undefined); setError(''); setLoading(false);
     return () => { pending.current?.abort(); };
-  }, [snapshotId]);
+  }, [snapshotId,runId]);
 
   async function find(criteria: Criteria, cursor?: string, start = 1) {
     pending.current?.abort();
@@ -43,7 +43,8 @@ export default function IndexedSearch({ snapshotId, busy, onHit }: Props) {
         ...(criteria.pathPrefix.trim() && {pathPrefix:criteria.pathPrefix.trim()}),
         ...(criteria.extension.trim() && {extension:criteria.extension.trim()}),
       };
-      const response = await fetch(`/api/v1/projects/workspace/snapshots/${encodeURIComponent(snapshotId)}/indexed-search`, {
+      const path=runId?'runs/'+encodeURIComponent(runId):'snapshots/'+encodeURIComponent(snapshotId);
+      const response = await fetch(`/api/v1/projects/workspace/${path}/indexed-search`, {
         method:'POST', headers:{'X-Genzu-Local':'1', 'Content-Type':'application/json'},
         body:JSON.stringify(body), signal:req.signal,
       });
@@ -77,7 +78,7 @@ export default function IndexedSearch({ snapshotId, busy, onHit }: Props) {
         {page.excludedInScopeCount === null ? ' · 取込範囲の記録なし' : page.excludedInScopeCount > 0 ? ` · 除外 ${page.excludedInScopeCount} 件は未検索` : ''}
         {page.unavailableCount > 0 && ` · 読取不能 ${page.unavailableCount} 件は未検索`}
       </p>
-      <p className="muted">検索済み {page.searchedCount} / 対象ファイル {page.matchedScopeCount} 件（固定版全体 {page.indexedCount} 件）</p>
+      <p className="muted">検索済み {page.searchedCount} / 対象ファイル {page.matchedScopeCount} 件（{runId?'今回の範囲':'固定版全体'} {page.indexedCount} 件）</p>
       <ul className="hits">{page.hits.map(h => <li key={h.file.sourceId + ':' + h.line}><button className="hit" disabled={disabled} onClick={()=>onHit(h.file.sourceId,h.line)}><strong>{h.file.sourceSetId} / {h.file.relativePath}:{h.line}</strong><span>{h.excerpt}</span></button></li>)}</ul>
       {Boolean(page.nextCursor || result.start > 1) && <div className="actions">
         {result.start > 1 && <button className="secondary" disabled={disabled || changed} onClick={()=>void find(result.criteria)}>最初の結果</button>}

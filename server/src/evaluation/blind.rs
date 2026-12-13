@@ -1,9 +1,9 @@
 //! Reviewer-only benchmark. The denominator and the input fingerprint ship
 //! together, independently of the generated UC IDs. Not exposed to MCP.
-use super::{Decision, Proof, match_quotes, valid};
+use super::{Decision, Proof, additional_inputs, draft_hash, match_quotes, valid, valid_trace};
 use crate::{
     Error, Evidence, Repository, Result, Snapshot, digest,
-    workflow::{Origin, Statement, Status},
+    workflow::{Draft, Statement, Status},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -258,22 +258,26 @@ impl Repository {
                 "基準と一致するコード限定の全資料を、新規 Run で評価してください",
             ));
         }
-        if self.workflow(p, id)?.revision != input.revision {
+        let current = self.workflow(p, id)?;
+        if current.revision != input.revision {
             return Err(Error::Conflict);
         }
+        let first = self.first_assembly(p, id, &generation, &current)?;
+        let initial_revision = first.as_ref().map(|(rev, _)| *rev);
+        let draft = first.as_ref().map(|(_, d)| d);
         let aborted = input.mode == "aborted";
         let live = input.mode == "live";
         let fixture = input.mode == "fixture";
         if (!live && !fixture && !aborted)
             || !valid(&input.client)
             || !valid(&input.model)
-            || (aborted != generation.workflow_revision.is_none())
+            || (aborted != draft.is_none())
             || (fixture && (input.execution.is_some() || input.trace_sha256.is_some()))
             || (live && input.trace_sha256.is_none())
             || input
                 .trace_sha256
                 .as_deref()
-                .is_some_and(|s| crate::hash_id(s).is_err())
+                .is_some_and(|s| !valid_trace(s))
             || (!fixture
                 && input.execution.as_ref().is_none_or(|e| {
                     !valid(&e.client_version)
@@ -286,42 +290,49 @@ impl Repository {
                 "試行の区分・版・実行記録・入力回数・所要秒数と中断理由を確認してください",
             ));
         }
-        let draft = if let Some(rev) = generation.workflow_revision {
-            Some(
-                self.workflow_at(p, id, rev)?
-                    .draft
-                    .filter(|d| d.origin == Origin::Generated)
-                    .ok_or(Error::Conflict)?,
-            )
-        } else {
-            None
-        };
         let batch = self.quote_batch(p, &generation.snapshot_id)?;
-        let mut rows = Vec::new();
-        if let Some(d) = &draft {
-            for row in d.statements.iter().filter(|s| s.profile_id == "use_case") {
-                rows.push((
-                    row,
-                    row.source_refs
-                        .iter()
-                        .map(|r| batch.verify(r))
-                        .collect::<Result<Vec<_>>>()?,
-                ));
-            }
-        }
         let suite = suite()?;
-        let (scenarios, checks) = grade(&suite, &rows)?;
+        let score = |draft: Option<&Draft>| -> Result<_> {
+            let mut rows = Vec::new();
+            if let Some(d) = &draft {
+                for row in d.statements.iter().filter(|s| s.profile_id == "use_case") {
+                    rows.push((
+                        row,
+                        row.source_refs
+                            .iter()
+                            .map(|r| batch.verify(r))
+                            .collect::<Result<Vec<_>>>()?,
+                    ));
+                }
+            }
+            let (scenarios, checks) = grade(&suite, &rows)?;
+            Ok((scenarios, checks, rows.len()))
+        };
+        let (scenarios, checks, generated) = score(draft)?;
+        let mut latest = None;
+        if let Some(updated) = current
+            .draft
+            .as_ref()
+            .filter(|d| draft.is_some_and(|initial| initial.draft_id != d.draft_id))
+        {
+            let (new_scenarios, new_checks, uc_count) = score(Some(updated))?;
+            latest = Some(
+                json!({"revision":current.revision,"draftId":updated.draft_id,"draftSha256":draft_hash(updated),
+                "passed":new_checks.iter().filter(|c|c["passed"]==true).count(),"total":new_checks.len(),
+                "scenariosPassed":new_scenarios.iter().filter(|c|c["complete"]==true).count(),
+                "scenariosTotal":new_scenarios.len(),"generatedUseCases":uc_count}),
+            );
+        }
         let passed = checks.iter().filter(|c| c["passed"] == true).count();
         let complete = scenarios.iter().filter(|s| s["complete"] == true).count();
         let unlocated = checks.iter().filter(|c| c["useCaseId"].is_null()).count();
-        let generated = rows.len();
-        let hash = draft.as_ref().map(|d| digest(json!(d).to_string()));
+        let hash = draft.map(draft_hash);
         let key = digest(
             json!([
                 "genzu.blind.1",
                 id,
                 generation.snapshot_id,
-                generation.workflow_revision,
+                initial_revision,
                 hash,
                 input
             ])
@@ -342,20 +353,43 @@ impl Repository {
                 .ok_or(Error::Unavailable)?
                 .iter()
                 .any(|r| r["semanticAcceptance"] == "aborted");
+        let mut extra = additional_inputs(&generation, &current, draft);
+        if prior_abort {
+            extra.push("prior_abort");
+        }
+        if input
+            .execution
+            .as_ref()
+            .is_some_and(|e| e.resume_count > 0 || e.prompt_count > 1)
+        {
+            extra.push("reported_continuation");
+        }
         let one_prompt = live
-            && !prior_abort
+            && extra.is_empty()
             && input
                 .execution
                 .as_ref()
                 .is_some_and(|e| e.prompt_count == 1 && e.resume_count == 0);
-        let report = json!({"evaluationId":key,"runId":id,"snapshotId":generation.snapshot_id,"initialRevision":generation.workflow_revision,
-            "revision":input.revision,"draftId":draft.map(|d|d.draft_id),"draftSha256":hash,"suiteId":input.suite_id,
+        let blocked_now = generation
+            .units
+            .iter()
+            .filter(|u| u.status == crate::generation::UnitStatus::Blocked)
+            .count();
+        // One immutable book_coverage marker is generated per blocked original unit.
+        let blocked_first = draft.map_or(blocked_now, |d| {
+            d.statements
+                .iter()
+                .filter(|s| s.profile_id == "book_coverage")
+                .count()
+        });
+        let report = json!({"evaluationId":key,"runId":id,"snapshotId":generation.snapshot_id,"initialRevision":initial_revision,
+            "revision":input.revision,"draftId":draft.map(|d|&d.draft_id),"draftSha256":hash,"suiteId":input.suite_id,
             "client":input.client,"model":input.model,"mode":input.mode,"traceSha256":input.trace_sha256,
             "rubric":suite,"rubricSha256":input.suite_id,"execution":input.execution,"onePrompt":one_prompt,"priorAbort":prior_abort,
             "scenarios":scenarios,"scenariosPassed":complete,"scenariosTotal":scenarios.len(),
             "unlocated":unlocated,"checks":checks,"passed":passed,"total":checks.len(),"mechanicalPass":passed==checks.len(),
-            "semanticAcceptance":status,"generatedUseCases":generated,"units":generation.units.len(),
-            "blockedUnits":generation.units.iter().filter(|u|u.status==crate::generation::UnitStatus::Blocked).count()});
+            "semanticAcceptance":status,"generatedUseCases":generated,"latestDraft":latest,"additionalInputs":extra,"units":generation.units.len(),
+            "blockedUnits":blocked_first,"currentBlockedUnits":blocked_now});
         self.persist_evaluation(p, id, input.revision, report)
     }
 }

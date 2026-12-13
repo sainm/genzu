@@ -3,10 +3,11 @@ import { readVcs, type VcsSystem, type VcsOrigin } from './VcsSource';
 
 type Props<T> = {
   busy: boolean;
+  beforeImport:()=>boolean;
   run: (request: { system: VcsSystem; url: string; sourceSetId: string; revision?: string; cp932: boolean }) => Promise<T>;
   onImported: (snapshot: T) => void;
 };
-export function RepositoryImport<T>({busy, run, onImported}: Props<T>) {
+export function RepositoryImport<T>({busy, beforeImport, run, onImported}: Props<T>) {
   const [system, setSystem] = useState<VcsSystem>('git');
   const [url, setUrl] = useState('');
   const [revision, setRevision] = useState('');
@@ -19,7 +20,7 @@ export function RepositoryImport<T>({busy, run, onImported}: Props<T>) {
   const setType = (type: VcsSystem) => { setSystem(type); setRevision(''); setError(''); };
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (disabled || !url.trim()) return;
+    if (disabled || !url.trim() || !beforeImport()) return;
     setError('');
     setPending(true);
     try {

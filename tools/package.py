@@ -28,6 +28,7 @@ with ZipFile(output, "x", ZIP_DEFLATED) as bundle:
                         'set "GENZU_WEB_DIR=%~dp0web\\dist"\r\n"%~dp0genzu.exe"\r\npause\r\n')
     else:
         bundle.writestr("start.sh", '#!/bin/sh\nset -eu\ncd "$(dirname "$0")"\n'
+                        'if [ ! -x ./genzu ]; then chmod u+x ./genzu; fi\n'
                         'export GENZU_REQUIRE_STUDIO=1 GENZU_WEB_DIR="$PWD/web/dist"\n'
                         'export GENZU_DATA_DIR="${GENZU_DATA_DIR:-$HOME/.local/share/genzu}"\nexec ./genzu\n')
 digest = hashlib.sha256(output.read_bytes()).hexdigest()

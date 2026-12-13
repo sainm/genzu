@@ -58,12 +58,18 @@ async function main(){
       return route.fulfill({json:run});
     });
     await page.route(`**${API}/runs/${runId}`, route=>route.fulfill({json:run}));
+    await page.route(`**${API}/runs/${runId}/sources`, route=>route.fulfill({json:snapshot}));
+    // The Run is mocked; its one-file source quote still comes from the real server.
+    await page.route(`**${API}/runs/${runId}/read`, route=>{
+      assert.equal(route.request().postDataJSON().sourceId,snapshot.files[0].sourceId);
+      return route.continue({url:origin+API+'/snapshots/'+snapshot.snapshotId+'/read'});
+    });
     await page.route(`**${API}/runs/${runId}/generation`, route=>{
       if(route.request().method()==='POST'){
         const src=snapshot.files[0].sourceId;
         generation={runId,snapshotId:snapshot.snapshotId,phase:'assembled',units:[],scope:{sourceSetIds:['source-01'],indexedCount:1,excludedCount:0}};
         workflow={runId,snapshotId:snapshot.snapshotId,revision:6,state:'review_ready',
-          draft:{origin:'generated',statements:[
+          draft:{draftId:'current',origin:'generated',statements:[
             {id:'ship-1',profileId:'use_case',sectionId:'main',text:'受注を引継ぐ',status:'observed',fields:{useCaseId:'UC-SHIP-01',title:'受注を引継ぐ',rules:'出荷可能な場合に引継ぐ',entry:'POST /ship'},sourceRefs:[{sourceId:src,startLine:1,endLine:1,evidenceId:'a'.repeat(64),side:'implementation'}]},
             {id:'other-2',profileId:'use_case',sectionId:'main',text:'別用例',status:'unresolved',fields:{useCaseId:'UC-OTHER-02',title:'別用例',entry:'POST /other'},sourceRefs:[]},
           ]}};
@@ -71,7 +77,19 @@ async function main(){
       return generation?route.fulfill({json:generation}):route.fulfill({status:404,json:{}});
     });
     await page.route(`**${API}/runs/${runId}/workflow`,route=>workflow?route.fulfill({json:workflow}):route.fulfill({status:404,json:{}}));
-    await page.route(`**${API}/runs/${runId}/graph`,route=>route.fulfill({json:{runId,snapshotId:snapshot.snapshotId,revision:0,nodes:[],edges:[]}}));
+    // A repair reuses the statement ID, but the graph still points to the
+    // prior draft. Only an explicit link to the current draft should count.
+    let currentLinked=false;
+    await page.route(`**${API}/runs/${runId}/graph`,route=>route.fulfill({json:{
+      runId,snapshotId:snapshot.snapshotId,revision:currentLinked?2:1,
+      nodes:[{id:'from',label:'承認',kind:'process'},{id:'to',label:'引継ぎ',kind:'process'}],
+      edges:[{id:'edge',from:'from',to:'to',relation:'references',status:'observed',evidence:[],
+        statementRefs:[{draftId:'older',statementId:'ship-1',workflowRevision:2},
+          ...(currentLinked?[{draftId:'current',statementId:'ship-1',workflowRevision:5}]:[])]}]
+    }}));
+    await page.route(`**${API}/runs/${runId}/workflow?revision=2`,route=>route.fulfill({json:{
+      ...workflow,revision:2,draft:{draftId:'older',statements:[{id:'ship-1',text:'旧版の受注引継ぎ'}]}
+    }}));
     await page.route(`**${API}/runs/${runId}/coverage`,route=>route.fulfill({json:{
       runId,snapshotId:snapshot.snapshotId,revision:workflow.revision,formalAllowed:false,limitedAllowed:reviewed>0,reasons:['別用例は根拠不足'],
       gaps:Array.from({length:13},(_,i)=>({gapId:'gap-'+i,reason:'未解決項目 '+(i+1),useCaseIds:[],statementIds:['other-2'],blocking:true})),
@@ -87,10 +105,17 @@ async function main(){
       workflow={...workflow,revision:7,review:{reviewer:req.reviewer,decisions:req.decisions}};
       return route.fulfill({json:workflow});
     });
+    const receiptId='7'.repeat(64), olderId='9'.repeat(64);
+    const receipt={deliveryId:receiptId,mode:'limited',revision:7,useCaseIds:['UC-SHIP-01'],sha256:pin,issuedAt:1797116400,bytes:23};
+    await page.route(`**${API}/runs/${runId}/deliveries`,route=>route.fulfill({json:limited?[
+      receipt,{...receipt,deliveryId:olderId,useCaseIds:['UC-OTHER-01']},
+      {...receipt,deliveryId:'6'.repeat(64),useCaseIds:undefined}]:[]}));
+    await page.route(`**${API}/runs/${runId}/deliveries/${olderId}/download`,route=>route.fulfill({
+      status:200,headers:{'x-genzu-delivery-id':olderId},contentType:'application/zip',body:Buffer.from('earlier zip response')}));
     await page.route(`**${API}/runs/${runId}/deliveries/limited`,route=>{
       assert.deepEqual(route.request().postDataJSON(),{revision:7,useCaseIds:['UC-SHIP-01']});
       limited++;
-      return route.fulfill({status:200,contentType:'application/zip',body:Buffer.from('local test zip response')});
+      return route.fulfill({status:200,headers:{'x-genzu-delivery-id':receiptId},contentType:'application/zip',body:Buffer.from('local test zip response')});
     });
     await page.goto(origin);
     assert.equal(await page.getByRole('heading',{name:'ソースを取り込む'}).count(),1);
@@ -129,6 +154,18 @@ async function main(){
     assert.equal(await page.getByText('POST /other',{exact:true}).count(),0);
     await page.getByRole('button',{name:'この用例の関係グラフ',exact:true}).click();
     await page.getByText('この用例と固定版の根拠で結ばれた関係は、まだ登録されていません。',{exact:true}).waitFor();
+    const graph=page.locator('#graph');
+    const edge=graph.getByRole('button',{name:'承認から引継ぎ：参照する（根拠あり）',exact:true});
+    assert.equal(await edge.count(),0);
+    await graph.getByText(/旧稿の関連（1 件/).click();
+    await graph.getByRole('button',{name:'旧稿の記述を確認'}).click();
+    await graph.getByText('旧版の受注引継ぎ',{exact:true}).waitFor();
+    currentLinked=true;
+    await graph.getByRole('button',{name:'再読込',exact:true}).click();
+    await edge.click();
+    const detail=graph.locator('.bz-detail');
+    await detail.getByText(/設計記述: ship-1（改訂 5）/).waitFor();
+    assert.equal(await detail.getByText(/設計記述: ship-1（改訂 2）/).count(),0);
     await page.getByRole('link',{name:'同じ用例の照合に戻る',exact:true}).click();
     await page.getByText('POST /ship',{exact:true}).waitFor();
     await page.getByRole('button',{name:'照合を開始',exact:true}).click();
@@ -151,8 +188,15 @@ async function main(){
     await page.getByRole('checkbox',{name:'UC-SHIP-01 · 受注を引継ぐ',exact:true}).check();
     const download=page.waitForEvent('download');
     await page.getByRole('button',{name:'限定交付 ZIP',exact:true}).click();
-    await download;
+    assert.equal((await download).suggestedFilename(),'genzu-limited-444444444444-r7-777777777777.zip');
     assert.equal(limited,1);
+    await page.getByText('発行済みパッケージ（3 件）',{exact:true}).click();
+    const earlier=page.locator('article.rs-claim').filter({hasText:'UC-OTHER-01'});
+    await earlier.getByText('999999999999',{exact:true}).waitFor();
+    await page.getByText(/旧記録：発行時の範囲/).waitFor();
+    const redownload=page.waitForEvent('download');
+    await earlier.getByRole('button',{name:/保存済み ZIP/}).click();
+    assert.equal((await redownload).suggestedFilename(),'genzu-limited-444444444444-r7-999999999999.zip');
     await page.setViewportSize({width:390,height:850});
     const panel=await page.locator('#deliver').boundingBox();
     assert(panel.x>=0 && panel.x+panel.width<=390);
@@ -161,7 +205,7 @@ async function main(){
     const rule={id:'rule-01',profileId:'business_rule',sectionId:'主処理',text:'出荷可否を判定する',
       status:'observed',fields:{ruleId:'BR-SHIP',title:'出荷の許可',condition:'在庫あり',outcome:'出荷を許可'},
       sourceRefs:original.draft.statements[0].sourceRefs};
-    workflow={...original,revision:8,draft:{origin:'generated',statements:[{...original.draft.statements[0],sourceRefs:[]},rule]}};
+    workflow={...original,revision:8,draft:{draftId:'current',origin:'generated',statements:[{...original.draft.statements[0],sourceRefs:[]},rule]}};
     const coverageRoute=`**${API}/runs/${runId}/coverage`;
     const ruleCoverage=route=>route.fulfill({json:{runId,snapshotId:snapshot.snapshotId,revision:workflow.revision,
       formalAllowed:false,limitedAllowed:false,reasons:['未確認の共通ルール'],rows:[
@@ -190,9 +234,11 @@ async function main(){
     await page.getByRole('button',{name:'照合入力を閉じる'}).click();
     await page.unroute(coverageRoute,ruleCoverage);
     // A valid implementation quote on another field cannot be used to fill the missing transaction reference.
-    const item={...original.draft.statements[0],claimEvidence:Object.fromEntries(
-      ['rules','exceptions','data','failure'].map(k=>[k,['a'.repeat(64)]]))};
-    workflow={...original,revision:9,state:'review_ready',review:null,draft:{origin:'generated',statements:[item]}};
+    const item={...original.draft.statements[0],
+      fields:{...original.draft.statements[0].fields,writeOutcome:'verified',retryPolicy:'verified',retryWhen:'応答途絶なら直ちに再送する。'},
+      claimEvidence:Object.fromEntries(
+      ['workflow','entry','processing','rules','exceptions','data','failure','writeOutcome','retryPolicy','retryWhen'].map(k=>[k,['a'.repeat(64)]]))};
+    workflow={...original,revision:9,state:'review_ready',review:null,draft:{draftId:'current',origin:'generated',statements:[item]}};
     let outOfDate=true;
     const missingClaim=route=>route.fulfill({json:{runId,snapshotId:snapshot.snapshotId,revision:outOfDate?8:9,
       formalAllowed:false,limitedAllowed:false,reasons:['用例に根拠不足'],rows:[
@@ -211,6 +257,9 @@ async function main(){
     await page.getByRole('button',{name:'システム詳細設計書を表示',pressed:true}).waitFor();
     assert(await page.getByLabel('処置',{exact:true}).locator('option[value="confirmed"]').evaluate(option=>option.disabled));
     await page.getByRole('button',{name:'照合入力を閉じる'}).click();
+    const preview=page.locator('#review .rr-card').filter({hasText:'UC-SHIP-01'}).first();
+    await preview.getByText(/再送保留（安全上の注意）/).waitFor();
+    assert.doesNotMatch(await preview.innerText(),/直ちに再送する|条件付きで再実行可|更新結果の判定方法を確認済み/);
     await page.unroute(coverageRoute,missingClaim);
     workflow=original;
     // An otherwise eligible Run still requires an independent human inventory.

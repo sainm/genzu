@@ -130,10 +130,25 @@ fn make_fixture_with_rule(
             BTreeMap::from_iter(fields.iter().map(|(a, b)| (a.to_string(), b.to_string())))
         }),
         claim_evidence: if p == "use_case" {
-            ["rules", "exceptions", "data", "transaction", "failure"]
-                .into_iter()
-                .map(|key| (key.to_owned(), vec![code.evidence_id.clone()]))
-                .collect()
+            [
+                "workflow",
+                "rules",
+                "exceptions",
+                "entry",
+                "processing",
+                "data",
+                "transaction",
+                "failure",
+                "writeSet",
+                "writeOutcome",
+                "retryPolicy",
+                "reconcileBy",
+                "reconcileAt",
+                "retryWhen",
+            ]
+            .into_iter()
+            .map(|key| (key.to_owned(), vec![code.evidence_id.clone()]))
+            .collect()
         } else {
             BTreeMap::new()
         },
@@ -191,6 +206,15 @@ fn make_fixture_with_rule(
                     ("useCaseId", "UC-PUB-01"),
                     ("title", "承認済み改訂を公開"),
                     ("businessBasis", "implementation"),
+                    ("writeSet", "承認済みの版を公開記録へ追加する。"),
+                    ("writeOutcome", "verified"),
+                    ("reconcileBy", "設計書番号と対象の改訂番号"),
+                    ("reconcileAt", "公開記録の対象版を照合する。"),
+                    ("retryPolicy", "prohibited"),
+                    (
+                        "retryWhen",
+                        "重複を防ぐため再送せず、記録の有無を公開担当に確認する。",
+                    ),
                     ("actors", "担当者"),
                     ("workflow", "承認後に公開する"),
                     ("rules", "指摘未解消は不可"),
@@ -542,6 +566,7 @@ fn studio_requires_independent_inventory_before_formal_issue() {
         reviewer: "確認担当".into(),
         basis: "業務一覧 2026".into(),
         exclusions: BTreeMap::new(),
+        bindings: BTreeMap::new(),
     };
     assert!(f.repo.attest_discovery(PROJ, &f.id, check.clone()).is_err());
     check.expected.pop();
@@ -624,8 +649,126 @@ fn confirmed_linked_rule_is_in_both_formal_and_limited_packages() {
         }
         assert!(business.contains("BR-PUBLISH"));
         assert!(business.contains("公開前の確認"));
-        assert!(read(&mut zip, "technical-design.md").contains("BR-PUBLISH"));
+        let tech = read(&mut zip, "technical-design.md");
+        assert!(tech.contains("[共通ルール BR-PUBLISH](#br-publish)"));
+        assert!(!tech.contains("business-spec.md#br-publish"));
+        for phrase in [
+            "公開前の確認",
+            "公開対象の設計書",
+            "現行版を承認済み",
+            "公開手順へ進む",
+        ] {
+            assert!(tech.contains(phrase), "{phrase}");
+        }
+        let mut xlsx = Vec::new();
+        zip.by_name("technical-design.xlsx")
+            .unwrap()
+            .read_to_end(&mut xlsx)
+            .unwrap();
+        let mut workbook = zip::ZipArchive::new(Cursor::new(xlsx)).unwrap();
+        assert!(read(&mut workbook, "xl/workbook.xml").contains("業務規則"));
+        assert!(read(&mut workbook, "xl/sharedStrings.xml").contains("公開手順へ進む"));
+        let index = read(&mut zip, "appendix/trace-index.md");
+        let (forward, reverse) = index.split_once("## 資料から用例へ").unwrap();
+        for section in [forward, reverse] {
+            let indirect = section
+                .lines()
+                .find(|line| line.contains("Public.md"))
+                .unwrap();
+            assert!(indirect.contains("共通ルール BR\\-PUBLISH 経由（間接）"));
+            assert!(!indirect.contains("uc-other-01"));
+            assert!(
+                section
+                    .lines()
+                    .any(|line| line.contains("ReleaseService.java") && line.contains("直接"))
+            );
+        }
     }
+    let independent = f
+        .repo
+        .limited_delivery(PROJ, &f.id, f.reviewed, vec!["UC-OTHER-01".into()])
+        .unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(independent)).unwrap();
+    for file in [
+        "technical-design.md",
+        "business-spec.md",
+        "appendix/trace-index.md",
+        "source-register.csv",
+    ] {
+        let text = read(&mut zip, file);
+        assert!(
+            !text.contains("公開前の確認")
+                && !text.contains("BR-PUBLISH")
+                && !text.contains("Public.md"),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn receipt_scope_comes_from_the_exact_package_and_v1_is_never_rewritten() {
+    let f = make_fixture_with_rule(false, true, true, Some(false));
+    let mut issued = Vec::new();
+    for uc in ["UC-PUB-01", "UC-OTHER-01"] {
+        let bytes = f
+            .repo
+            .limited_delivery(PROJ, &f.id, f.reviewed, vec![uc.into()])
+            .unwrap();
+        assert!(
+            f.repo
+                .retain_delivery(PROJ, &f.id, f.reviewed, "formal", &bytes)
+                .is_err()
+        );
+        assert!(
+            f.repo
+                .retain_delivery(PROJ, &f.id, f.reviewed + 1, "limited", &bytes)
+                .is_err()
+        );
+        let receipt = f
+            .repo
+            .retain_delivery(PROJ, &f.id, f.reviewed, "limited", &bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.use_case_ids.as_ref().unwrap(), &[uc]);
+        let repeat = f
+            .repo
+            .retain_delivery(PROJ, &f.id, f.reviewed, "limited", &bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(repeat.delivery_id, receipt.delivery_id);
+        issued.push((receipt, bytes));
+    }
+    assert_ne!(issued[0].0.delivery_id, issued[1].0.delivery_id);
+    assert_eq!(f.repo.issued_deliveries(PROJ, &f.id).unwrap().len(), 2);
+    let (first, blob) = &issued[0];
+    let dir = f._dir.0.join(PROJ).join("issued-deliveries").join(&f.id);
+    // Model a pre-upgrade on-disk receipt. Reading it must not migrate the bytes.
+    let mut old = serde_json::to_value(first).unwrap();
+    let legacy_id = genzu::digest(format!(
+        "genzu.issued-delivery.v1\0{}\0{}\0limited\0{}",
+        f.id, f.reviewed, first.sha256
+    ));
+    old.as_object_mut().unwrap().remove("useCaseIds");
+    old["deliveryId"] = serde_json::json!(legacy_id);
+    let original = serde_json::to_vec_pretty(&old).unwrap();
+    std::fs::write(dir.join(&legacy_id), &original).unwrap();
+    let (previous, download) = f.repo.download_issued(PROJ, &f.id, &legacy_id).unwrap();
+    assert!(previous.use_case_ids.is_none());
+    assert_eq!(&download, blob);
+    assert_eq!(f.repo.issued_deliveries(PROJ, &f.id).unwrap().len(), 3);
+    assert_eq!(std::fs::read(dir.join(&legacy_id)).unwrap(), original);
+    let mut changed = serde_json::to_value(first).unwrap();
+    changed["useCaseIds"] = serde_json::json!(["UC-OTHER-01"]);
+    std::fs::write(
+        dir.join(&first.delivery_id),
+        serde_json::to_vec(&changed).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        f.repo
+            .download_issued(PROJ, &f.id, &first.delivery_id)
+            .is_err()
+    );
 }
 
 #[test]
@@ -678,7 +821,77 @@ fn pre_claim_review_stays_readable_but_cannot_authorize_a_new_delivery() {
         .delivery(PROJ, &f.id, f.reviewed, OutputKind::Draft, None)
         .unwrap();
     let mut zip = zip::ZipArchive::new(Cursor::new(draft)).unwrap();
-    assert!(read(&mut zip, "business-spec.md").contains("項目別根拠の再照合が必要"));
+    let business = read(&mut zip, "business-spec.md");
+    assert!(business.contains("項目別根拠の再照合が必要"));
+    assert!(business.contains("再送保留（安全上の注意）"));
+    assert!(!business.contains("更新結果の判定方法を確認済み"));
+}
+
+#[test]
+fn unsupported_retry_in_an_old_draft_is_not_offered_as_an_instruction() {
+    let f = make_fixture_with_rule(false, true, false, Some(false));
+    let path = f
+        ._dir
+        .0
+        .join(PROJ)
+        .join("workflow")
+        .join(&f.id)
+        .join(f.reviewed.to_string());
+    let mut event: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let row = event["view"]["draft"]["statements"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["fields"]["useCaseId"] == "UC-PUB-01")
+        .unwrap();
+    row["fields"]["transaction"] = serde_json::json!("確定範囲は未確認。");
+    row["fields"]["retryPolicy"] = serde_json::json!("verified");
+    row["fields"]["retryWhen"] = serde_json::json!("応答途絶なら直ちに再送する。");
+    let persisted = serde_json::to_vec(&event).unwrap();
+    std::fs::write(&path, &persisted).unwrap();
+    let repo = Repository::open(f._dir.0.clone()).unwrap();
+    let coverage = repo.coverage(PROJ, &f.id).unwrap();
+    assert!(!coverage.formal_allowed && coverage.limited_allowed);
+    let publication = coverage
+        .rows
+        .iter()
+        .find(|r| r.use_case_id.as_deref() == Some("UC-PUB-01"))
+        .unwrap();
+    assert_eq!(publication.status, "unresolved");
+    assert!(
+        publication
+            .quality_findings
+            .iter()
+            .any(|issue| issue.blocking && issue.field == "transaction")
+    );
+    assert!(
+        repo.limited_delivery(PROJ, &f.id, f.reviewed, vec!["UC-PUB-01".into()])
+            .is_err()
+    );
+    assert!(
+        repo.limited_delivery(PROJ, &f.id, f.reviewed, vec!["UC-OTHER-01".into()])
+            .is_ok()
+    );
+    let draft = repo
+        .delivery(PROJ, &f.id, f.reviewed, OutputKind::Draft, None)
+        .unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(draft)).unwrap();
+    for name in ["business-spec", "technical-design"] {
+        let md = read(&mut zip, &format!("{name}.md"));
+        let mut xlsx = Vec::new();
+        zip.by_name(&format!("{name}.xlsx"))
+            .unwrap()
+            .read_to_end(&mut xlsx)
+            .unwrap();
+        let mut workbook = zip::ZipArchive::new(Cursor::new(xlsx)).unwrap();
+        let cells = read(&mut workbook, "xl/sharedStrings.xml");
+        for output in [md, cells] {
+            assert!(output.contains("再送保留（安全上の注意）"));
+            assert!(!output.contains("直ちに再送する") && !output.contains("条件付きで再実行可"));
+        }
+    }
+    assert_eq!(persisted, std::fs::read(path).unwrap());
 }
 
 #[test]
@@ -945,4 +1158,88 @@ fn source_only_shared_rule_needs_scoped_implementation_and_a_checked_identity() 
         assert!(matches!(submit(bad_id), Err(Error::Invalid(_))));
     }
     submit("BR-PUB").unwrap();
+}
+
+#[test]
+fn manually_changing_the_use_case_roster_reopens_both_overviews_not_independent_cases() {
+    let f = make_fixture_with_rule(false, true, true, Some(false));
+    assert!(f.repo.coverage(PROJ, &f.id).unwrap().limited_allowed);
+    let opened = f
+        .repo
+        .end_or_reopen(
+            PROJ,
+            &f.id,
+            Change {
+                expected_revision: f.reviewed,
+                idempotency_key: "reopen-roster".into(),
+            },
+            true,
+        )
+        .unwrap();
+    let mut statements = opened.draft.unwrap().statements;
+    // The normal draft editor can correct the canonical UC ID in place.
+    for row in &mut statements {
+        if let Some(id) = row.fields.as_mut().and_then(|f| f.get_mut("useCaseId"))
+            && id == "UC-OTHER-01"
+        {
+            *id = "UC-INQUIRY-01".into();
+        }
+    }
+    let changed = f
+        .repo
+        .submit(
+            PROJ,
+            &f.id,
+            genzu::workflow::Submit {
+                expected_revision: opened.revision,
+                idempotency_key: "correct-roster".into(),
+                statements,
+            },
+            None,
+        )
+        .unwrap();
+    let report = f.repo.coverage(PROJ, &f.id).unwrap();
+    assert!(
+        !report.limited_allowed,
+        "the old overviews describe another set of use cases"
+    );
+    assert!(
+        f.repo
+            .limited_delivery(PROJ, &f.id, changed.revision, vec!["UC-PUB-01".into()])
+            .is_err()
+    );
+    let mut summaries = vec![];
+    for row in report.rows {
+        if matches!(
+            row.profile_id.as_str(),
+            "book_overview" | "technical_overview"
+        ) {
+            assert_eq!(row.status, "review_pending");
+            summaries.push(Decision {
+                statement_id: row.statement_id,
+                decision: DecisionKind::Confirmed,
+                reason: None,
+                next_owner: None,
+                next_action: None,
+            });
+        } else if row.use_case_id.as_deref() == Some("UC-INQUIRY-01") {
+            assert_eq!(row.status, "review_pending");
+        } else {
+            assert_eq!(row.status, "confirmed");
+        }
+    }
+    assert_eq!(summaries.len(), 2);
+    f.repo
+        .review_increment(
+            PROJ,
+            &f.id,
+            ReviewInput {
+                expected_revision: changed.revision,
+                idempotency_key: "confirm-roster".into(),
+                reviewer: "確認担当".into(),
+                decisions: summaries,
+            },
+        )
+        .unwrap();
+    assert!(f.repo.coverage(PROJ, &f.id).unwrap().limited_allowed);
 }

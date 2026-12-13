@@ -2,9 +2,13 @@ import {useState} from 'react';
 import './local-agent.css';
 
 type Setup = {command:string;args:['mcp'];env:{GENZU_DATA_DIR:string}};
-export type AgentStage = 'waiting' | 'claimed' | 'paused' | 'stale' | 'assemble' | 'review';
+export type AgentStage = 'waiting' | 'claimed' | 'paused' | 'stale' | 'assemble' | 'review' | 'blocked' | 'cancelled' | 'repair' | 'check-plan';
 
 const stages: Record<AgentStage,{title:string;text:string;step:number}> = {
+  blocked:{title:'Web で留保の解消が必要です',text:'必要な章の作成が止まっています。下の「留保の理由を確認」で対象を開き、根拠を確認してから再試行に戻してください。',step:1},
+  cancelled:{title:'この作業は取り消されました',text:'この Run は再開できません。別の調査が必要な場合は、固定版と調査範囲を確認してください。',step:-1},
+  repair:{title:'差戻し・留保箇所のみ再調査できます',text:'草案を開き、対象の記述と理由を確認してから再調査を依頼してください。',step:2},
+  'check-plan':{title:'作成計画を確認してください',text:'この画面で最新の状態を取得してから、作成計画を確認してください。',step:0},
   waiting:{title:'Agent の受付待ち',text:'下のボタンでこの Run を開き、Agent の入力欄で送信してください。',step:1},
   claimed:{title:'Agent が作業を取得済み',text:'別の Agent を開かず、この画面で草案が戻るのを待てます。',step:1},
   paused:{title:'続きの作業を受付待ち',text:'稼働中の作業は確認できません。元の Agent で同じ Run の続きを依頼してください。',step:1},
@@ -130,7 +134,8 @@ export function LocalAgentHandoff({runId,snapshotId,stage}:{runId:string;snapsho
   const [copyState,setCopyState]=useState('');
   const content=stages[stage];
   const idsValid=/^[0-9a-f]{64}$/.test(runId) && /^[0-9a-f]{64}$/.test(snapshotId);
-  const prompt=idsValid ? agentPrompt(runId,snapshotId) : '';
+  const canLaunch=stage==='waiting'||stage==='paused';
+  const prompt=idsValid && canLaunch ? agentPrompt(runId,snapshotId) : '';
   const query=`prompt=${encodeURIComponent(prompt)}`;
   async function copy() {
     try { await navigator.clipboard.writeText(prompt); setCopyState('この Run の依頼文をコピーしました。'); }
@@ -138,20 +143,20 @@ export function LocalAgentHandoff({runId,snapshotId,stage}:{runId:string;snapsho
   }
   return <section className="la-handoff" aria-labelledby="la-handoff-heading">
     <div className="la-kicker">WEB → AGENT → WEB</div>
-    <h3 id="la-handoff-heading">この Run をローカル Agent に渡す</h3>
+    <h3 id="la-handoff-heading">{canLaunch?'この Run をローカル Agent に渡す':'この Run の次の操作'}</h3>
     <ol className="la-steps" aria-label="Agent 連携の進み具合">
       {['Web で作成','Agent で作業','Web で草案確認'].map((text,index)=><li key={text}
         className={index<content.step ? 'la-done' : undefined} aria-current={index===content.step ? 'step' : undefined}>
         <span aria-hidden="true">{index<content.step ? '✓' : index+1}</span>{text}</li>)}
     </ol>
     <div className="la-status" role="status" aria-live="polite"><strong>{content.title}</strong><p>{content.text}</p></div>
-    {prompt && stage!=='review' && <>
-      {(stage==='waiting' || stage==='paused') && <div className="la-launch">
+    {prompt && <>
+      <div className="la-launch">
         <a className="la-action" href={`vscode://agents/new?${query}`}>Copilot でこの Run を開く</a>
         <a className="la-action la-secondary" href={`codex://threads/new?${query}`}>Codex でこの Run を開く</a>
         <ClientCommands prompt={prompt}/>
-      </div>}
-      {(stage==='waiting' || stage==='paused') && <p className="la-help">デスクトップ連携に対応していない場合は依頼文をコピーしてください。CLI は貼り付けたコマンドを実行すると依頼が開始されます。</p>}
+      </div>
+      <p className="la-help">デスクトップ連携に対応していない場合は依頼文をコピーしてください。CLI は貼り付けたコマンドを実行すると依頼が開始されます。</p>
       <details><summary>接続だけ確認する・別の Agent に引き継ぐ</summary>
         <p>以下を Agent に渡してください。作業取得や文書の変更は行いません。</p>
         <code>{`genzu_resume のみを runId=${runId} snapshotId=${snapshotId} で呼び、nextAction と進捗を報告して停止してください。`}</code>
@@ -185,7 +190,7 @@ export function LocalAgentRepair({runId,snapshotId,active,count}:{runId:string;s
   return <section className="la-handoff" aria-label="差戻し・留保の再調査">
     <h3>同じ固定版で再調査</h3>
     {active?<p role="status">Agent が再調査を取得しました。草案が戻るまでこのページで確認できます。</p>:<>
-      <p>差戻し・留保の {count} 件が対象です。確認済みの他の記述は、この依頼では変更しません。</p>
+      <p>差戻し・留保の {count} 件が対象です。修正する本文は対象の記述だけです。共通ルールの変更時は、関連する用例と概要を再確認します。用例とルールの対応が不明な場合や、概要自体を変更した場合は全件の再確認が必要です。</p>
       <div className="la-launch"><a className="la-action" href={`vscode://agents/new?${query}`}>Copilot で再調査する</a>
         <a className="la-action la-secondary" href={`codex://threads/new?${query}`}>Codex で再調査する</a><ClientCommands prompt={prompt}/></div>
       <details><summary>Agent が開けないとき</summary><button type="button" className="secondary" onClick={()=>void copy()}>再調査の依頼をコピー</button><pre>{prompt}</pre>{message&&<p role="status">{message}</p>}</details>

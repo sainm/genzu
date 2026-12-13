@@ -189,6 +189,15 @@ fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
                     ("useCaseId", "UC-PUB-01"),
                     ("title", "公開判定"),
                     ("businessBasis", "implementation"),
+                    ("writeSet", "承認済みの版を公開記録へ追加する。"),
+                    ("writeOutcome", "verified"),
+                    ("reconcileBy", "設計書番号と対象の改訂番号"),
+                    ("reconcileAt", "公開記録の対象版を照合する。"),
+                    ("retryPolicy", "prohibited"),
+                    (
+                        "retryWhen",
+                        "重複を防ぐため再送せず、記録の有無を公開担当に確認する。",
+                    ),
                     ("actors", "公開担当"),
                     ("workflow", "確認して公開"),
                     ("rules", "指摘が残ると止める"),
@@ -196,8 +205,8 @@ fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
                     ("entry", "POST /release"),
                     ("processing", "受付後に公開条件を再照合"),
                     ("data", "release を更新"),
-                    ("transaction", "実行環境では未確認"),
-                    ("failure", "失敗時の復旧は未確認"),
+                    ("transaction", "指摘がなければ公開記録を 1 件追加する。"),
+                    ("failure", "拒否時は公開記録を追加しない。"),
                     ("regression", "許可・拒否の両分岐を比べる"),
                 ],
             ),
@@ -226,10 +235,25 @@ fn one_run_resumes_validates_scope_merges_and_requires_human_approval() {
                 reason: None,
                 source_refs: vec![quote(&repo, source)],
                 claim_evidence: if u.profile_id == "use_case" {
-                    ["rules", "exceptions", "data", "transaction", "failure"]
-                        .into_iter()
-                        .map(|key| (key.to_owned(), vec![quote(&repo, source).evidence_id]))
-                        .collect()
+                    [
+                        "workflow",
+                        "rules",
+                        "exceptions",
+                        "entry",
+                        "processing",
+                        "data",
+                        "transaction",
+                        "failure",
+                        "writeSet",
+                        "writeOutcome",
+                        "retryPolicy",
+                        "reconcileBy",
+                        "reconcileAt",
+                        "retryWhen",
+                    ]
+                    .into_iter()
+                    .map(|key| (key.to_owned(), vec![quote(&repo, source).evidence_id]))
+                    .collect()
                 } else {
                     BTreeMap::new()
                 },

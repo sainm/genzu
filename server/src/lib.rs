@@ -502,14 +502,50 @@ impl Repository {
         Ok(body)
     }
 
+    /// Read-only projection. Keep the original Snapshot ID for evidence; never
+    /// persist a projected manifest as an independent fixed version.
+    pub fn run_snapshot(&self, project: &str, run_id: &str) -> Result<Snapshot> {
+        self.run_projection(project, run_id, None)
+    }
+
+    fn run_projection(
+        &self,
+        project: &str,
+        run_id: &str,
+        requested_group: Option<&str>,
+    ) -> Result<Snapshot> {
+        let run = self.run(project, run_id)?;
+        let mut snapshot = self.snapshot(project, &run.input.snapshot_id)?;
+        if let Some(groups) = self.run_source_sets(project, run_id)? {
+            if requested_group.is_some_and(|id| !groups.contains(id)) {
+                return Err(Error::Invalid("この Run の対象資料群を指定してください"));
+            }
+            snapshot.files.retain(|f| groups.contains(&f.source_set_id));
+            if let Some(excluded) = &mut snapshot.excluded {
+                excluded.retain(|f| groups.contains(&f.source_set_id));
+            }
+            snapshot
+                .vcs_origins
+                .retain(|v| groups.contains(&v.source_set_id));
+        }
+        Ok(snapshot)
+    }
+
+    pub fn run_evidence(&self, project: &str, run_id: &str, req: ReadRequest) -> Result<Evidence> {
+        self.quote_from(project, self.run_snapshot(project, run_id)?, req)
+    }
+
     pub fn evidence(&self, project: &str, id: &str, req: ReadRequest) -> Result<Evidence> {
-        let snap = self.snapshot(project, id)?;
+        self.quote_from(project, self.snapshot(project, id)?, req)
+    }
+
+    fn quote_from(&self, project: &str, snap: Snapshot, req: ReadRequest) -> Result<Evidence> {
         let file = snap
             .files
             .into_iter()
             .find(|f| f.source_id == req.source_id)
             .ok_or(Error::Missing)?;
-        self.evidence_file(project, id, file, req)
+        self.evidence_file(project, &snap.snapshot_id, file, req)
     }
 
     pub(crate) fn evidence_file(
@@ -574,7 +610,15 @@ impl Repository {
         })
     }
 
+    pub fn run_search(&self, project: &str, run_id: &str, req: SearchRequest) -> Result<Search> {
+        self.search_in(project, self.run_snapshot(project, run_id)?, req)
+    }
+
     pub fn search(&self, project: &str, id: &str, req: SearchRequest) -> Result<Search> {
+        self.search_in(project, self.snapshot(project, id)?, req)
+    }
+
+    fn search_in(&self, project: &str, snap: Snapshot, req: SearchRequest) -> Result<Search> {
         let query = req.query.trim();
         let limit = req.limit.unwrap_or(20);
         if query.is_empty() || query.len() > 300 || !(1..=MAX_HITS).contains(&limit) {
@@ -582,7 +626,6 @@ impl Repository {
         }
         let mut hits = Vec::new();
         let mut truncated = false;
-        let snap = self.snapshot(project, id)?;
         let indexed_count = snap.files.len();
         let excluded_count = snap.excluded.as_ref().map(Vec::len);
         'files: for file in snap.files {
@@ -612,7 +655,7 @@ impl Repository {
             }
         }
         Ok(Search {
-            snapshot_id: id.into(),
+            snapshot_id: snap.snapshot_id,
             status: if hits.is_empty() {
                 "no_match"
             } else {

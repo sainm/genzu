@@ -11,11 +11,13 @@ use std::{
     time::SystemTime,
 };
 
-const SCANNER: &str = "project-profile-v2";
+const SCANNER: &str = "project-profile-v3";
 const CATALOG: &str = "reconstruction-v0.4";
 const MAX_EXAMPLES: usize = 8;
-const MAX_MODULES: usize = 128;
-const MAX_RELATIONS: usize = 256;
+// The web client pages modules and edges. Limit the expensive evidence payload only,
+// not the number of source groups inspected, the total count, or the generation plan.
+const MAX_RELATIONS: usize = 4096;
+const MAX_MANIFEST_ENTRIES: usize = 4096;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +29,7 @@ pub struct ProjectProfile {
     pub file_kinds: Vec<FileKind>,
     pub modules: Vec<ProjectModule>,
     pub relations: Vec<ModuleRelation>,
+    pub relation_count: usize,
     pub claims: Vec<ProfileClaim>,
     pub gaps: Vec<ProfileGap>,
     pub plan: BookPlan,
@@ -213,6 +216,7 @@ struct Source<'a> {
     snapshot_id: &'a str,
     file: &'a FileMeta,
     body: &'a str,
+    lines: std::cell::OnceCell<Vec<&'a str>>,
 }
 
 impl Source<'_> {
@@ -222,12 +226,12 @@ impl Source<'_> {
         if first > last || last - first >= crate::MAX_LINES {
             return None;
         }
+        // A manifest may supply thousands of edges. Never rescan the first N
+        // lines of the same file for every single declaration.
         let excerpt = self
-            .body
-            .lines()
-            .skip(first - 1)
-            .take(last - first + 1)
-            .collect::<Vec<_>>()
+            .lines
+            .get_or_init(|| self.body.lines().collect())
+            .get(first - 1..last)?
             .join("\n");
         let excerpt_hash = digest(excerpt);
         let evidence_id = digest(format!(
@@ -277,6 +281,8 @@ struct BuildScan {
     maven_declared_children: Vec<(String, ProfileEvidence)>,
     maven_identity: Option<(String, String)>,
     maven_dependencies: Vec<(String, String, ProfileEvidence)>,
+    maven_parent: Option<(String, String, ProfileEvidence)>,
+    omitted_declarations: usize,
 }
 #[derive(Default)]
 struct Pom {
@@ -284,8 +290,10 @@ struct Pom {
     group: String,
     artifact: String,
     parent_group: String,
+    parent: Option<(String, String, usize, usize)>,
+    omitted: usize,
     children: Vec<(String, usize)>,
-    // Group, artifact, start and end lines of the dependency or parent block.
+    // A parent contributes inherited settings, not an application dependency.
     coordinates: Vec<(String, String, usize, usize)>,
 }
 
@@ -345,8 +353,12 @@ fn pom(body: &str) -> Option<Pom> {
                 match (chain.len(), last, prev) {
                     (2, "groupId", "project") => out.group = val,
                     (2, "artifactId", "project") => out.artifact = val,
-                    (3, "module", "modules") if out.children.len() < MAX_MODULES => {
-                        out.children.push((val, text_line))
+                    (3, "module", "modules") => {
+                        if out.children.len() < MAX_MANIFEST_ENTRIES {
+                            out.children.push((val, text_line))
+                        } else {
+                            out.omitted += 1;
+                        }
                     }
                     (3, "groupId", "parent") => {
                         out.parent_group = val.clone();
@@ -377,9 +389,14 @@ fn pom(body: &str) -> Option<Pom> {
                     && let Some((g, a, begin)) = current.take()
                     && !g.is_empty()
                     && !a.is_empty()
-                    && out.coordinates.len() < 1024
                 {
-                    out.coordinates.push((g, a, begin, end_line));
+                    if n == "parent" {
+                        out.parent = Some((g, a, begin, end_line));
+                    } else if out.coordinates.len() < MAX_MANIFEST_ENTRIES {
+                        out.coordinates.push((g, a, begin, end_line));
+                    } else {
+                        out.omitted += 1;
+                    }
                 }
             }
             Event::DocType(_) => return None,
@@ -587,6 +604,17 @@ fn inspect(src: &Source<'_>, path: &str, kind: &str, out: &mut ModuleAccum, buil
                     build.maven_identity = Some((group, p.artifact));
                 }
             }
+            build.omitted_declarations += p.omitted;
+            if let Some((g, a, first, last)) = p.parent {
+                if let Some(proof) = src.proof(first, last) {
+                    if let Some(k) = classify_artifact(&g, &a) {
+                        put(signals, k, Some(proof.clone()));
+                    }
+                    build.maven_parent = Some((g, a, proof));
+                } else {
+                    build.omitted_declarations += 1;
+                }
+            }
             for (child, line) in p.children {
                 if let Some(proof) = src.proof(line, line) {
                     build.maven_declared_children.push((child, proof));
@@ -598,6 +626,8 @@ fn inspect(src: &Source<'_>, path: &str, kind: &str, out: &mut ModuleAccum, buil
                 }
                 if let Some(proof) = src.proof(first, last) {
                     build.maven_dependencies.push((g, a, proof));
+                } else {
+                    build.omitted_declarations += 1;
                 }
             }
         } else {
@@ -1184,12 +1214,9 @@ struct ProfileInputs {
     kinds: BTreeMap<&'static str, usize>,
 }
 
-fn make_relations(
-    build: &BTreeMap<ModuleKey, BuildScan>,
-    shown: &BTreeSet<ModuleKey>,
-) -> Vec<ModuleRelation> {
+fn make_relations(build: &BTreeMap<ModuleKey, BuildScan>) -> (Vec<ModuleRelation>, usize) {
     let mut relations = vec![];
-    let mut seen = BTreeSet::new();
+    let mut count = 0;
     let mut identities = BTreeMap::<(&str, &str, &str), Option<&ModuleKey>>::new();
     for (key, build) in build {
         if let Some((g, a)) = &build.maven_identity {
@@ -1200,15 +1227,13 @@ fn make_relations(
         }
     }
     for (from, origin) in build {
-        if !shown.contains(from) {
-            continue;
-        }
+        let mut seen = BTreeSet::new();
         let mut add = |to: &ModuleKey, k: &'static str, p: &ProfileEvidence| {
-            if from != to
-                && shown.contains(to)
-                && relations.len() < MAX_RELATIONS
-                && seen.insert((from.clone(), to.clone(), k))
-            {
+            if from == to || !seen.insert((to.clone(), k)) {
+                return;
+            }
+            count += 1;
+            if relations.len() < MAX_RELATIONS {
                 relations.push(ModuleRelation {
                     from_module_id: module_id(from),
                     to_module_id: module_id(to),
@@ -1236,13 +1261,18 @@ fn make_relations(
                 add(&child, "contains_module", proof);
             }
         }
+        if let Some((g, a, proof)) = &origin.maven_parent
+            && let Some(Some(to)) = identities.get(&(from.0.as_str(), g, a))
+        {
+            add(to, "inherits_parent", proof);
+        }
         for (g, a, proof) in &origin.maven_dependencies {
             if let Some(Some(to)) = identities.get(&(from.0.as_str(), g, a)) {
                 add(to, "declared_dependency", proof);
             }
         }
     }
-    relations
+    (relations, count)
 }
 
 fn architecture(snapshot: &str, modules: &BTreeMap<ModuleKey, ModuleAccum>) -> Vec<ProfileClaim> {
@@ -1402,7 +1432,13 @@ impl Repository {
         let group_ids: BTreeSet<&str> = source_set_ids.iter().map(String::as_str).collect();
         for &g in &group_ids {
             slug(g)?;
-            if !snapshot.files.iter().any(|f| f.source_set_id == g) {
+            if !snapshot.files.iter().any(|f| f.source_set_id == g)
+                && !snapshot
+                    .excluded
+                    .iter()
+                    .flatten()
+                    .any(|f| f.source_set_id == g)
+            {
                 return Err(Error::Invalid("索引済みの資料群に含まれない範囲です。"));
             }
         }
@@ -1412,6 +1448,11 @@ impl Repository {
             .iter()
             .filter(|f| included(&f.source_set_id))
             .collect();
+        if all_files.is_empty() && !group_ids.is_empty() {
+            return Err(Error::Invalid(
+                "索引済みの資料を含む範囲を選択してください。",
+            ));
+        }
         let excluded_count = snapshot
             .excluded
             .as_ref()
@@ -1476,6 +1517,7 @@ impl Repository {
                 snapshot_id,
                 file: f,
                 body: &body,
+                lines: std::cell::OnceCell::new(),
             };
             if is_build_manifest(basename(&path)) && body.trim().is_empty() {
                 data.missing_proof_manifests += 1;
@@ -1511,30 +1553,27 @@ impl Repository {
             .map(Vec::len)
             .unwrap_or(0);
 
-        let shown: BTreeSet<_> = data.modules.keys().take(MAX_MODULES).cloned().collect();
-        let modules = shown
+        let modules = data
+            .modules
             .iter()
-            .map(|key| {
-                let m = &data.modules[key];
-                ProjectModule {
-                    module_id: module_id(key),
-                    label: if key.1.is_empty() {
-                        key.0.clone()
-                    } else {
-                        basename(&key.1).into()
-                    },
-                    path: if key.1.is_empty() {
-                        ".".into()
-                    } else {
-                        key.1.clone()
-                    },
-                    source_set_id: key.0.clone(),
-                    roles: m.roles.iter().cloned().collect(),
-                    source_count: m.source_count,
-                }
+            .map(|(key, m)| ProjectModule {
+                module_id: module_id(key),
+                label: if key.1.is_empty() {
+                    key.0.clone()
+                } else {
+                    basename(&key.1).into()
+                },
+                path: if key.1.is_empty() {
+                    ".".into()
+                } else {
+                    key.1.clone()
+                },
+                source_set_id: key.0.clone(),
+                roles: m.roles.iter().cloned().collect(),
+                source_count: m.source_count,
             })
             .collect();
-        let relations = make_relations(&data.build, &shown);
+        let (relations, relation_count) = make_relations(&data.build);
         let mut claims = vec![];
         for &(key, kind, label) in TECHNOLOGIES {
             if let Some(proofs) = signals.get(key) {
@@ -1594,11 +1633,19 @@ impl Repository {
                 0,
             );
         }
-        if data.modules.len() > shown.len() {
+        if relation_count > relations.len() {
             gap(
-                "module_display_limit",
-                "表示上限を超えたモジュールは鳥瞰図に含まれません。",
-                data.modules.len() - shown.len(),
+                "relation_display_limit",
+                "参照候補の一部は表示上限を超えています。資料群を絞って確認してください。",
+                relation_count - relations.len(),
+            );
+        }
+        let omitted = data.build.values().map(|b| b.omitted_declarations).sum();
+        if omitted > 0 {
+            gap(
+                "manifest_relation_limit",
+                "宣言件数または根拠範囲の上限により、集計できなかった宣言があります。",
+                omitted,
             );
         }
         if data.invalid_manifests + data.missing_proof_manifests > 0 {
@@ -1674,6 +1721,7 @@ impl Repository {
                 .collect(),
             modules,
             relations,
+            relation_count,
             claims,
             gaps,
             plan: BookPlan {
@@ -1691,8 +1739,11 @@ impl Repository {
     }
 }
 
-/// Resolve every file, including modules outside the bounded UI preview.
-pub(crate) fn module_paths(files: &[FileMeta]) -> BTreeMap<String, String> {
+/// Resolve only the requested source groups, independent of the UI preview.
+pub(crate) fn module_paths<'a>(
+    files: impl IntoIterator<Item = &'a FileMeta>,
+) -> BTreeMap<String, String> {
+    let files: Vec<_> = files.into_iter().collect();
     let roots = files
         .iter()
         .filter(|f| {

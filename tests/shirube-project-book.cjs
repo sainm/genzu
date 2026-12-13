@@ -155,7 +155,8 @@ async function main(){
   const release=find('/publication.html'), controller=find('/ChangeReleaseController.java'),
     service=find('/ChangeReleaseService.java'), rules=find('/ReleasePolicy.java'), ddl=find('/db/h2/ddl.sql'),
     design=sourceOnly?null:find('/docs/design-change-ja.md'), fix=find('/ChangeRemediationService.java');
-  const rp=await matching(release,'この版を公開'), ct=await matching(controller,'@RequestMapping("/changes/{id}/publication")'),
+  const rp=await evidence(release,lineAt(release,'公開判定・追跡'),lineAt(release,'この版を公開')),
+    ct=await evidence(controller,lineAt(controller,'@RequestMapping("/changes/{id}/publication")'),lineAt(controller,'service.publish(')),
     sv=await matching(service,'changes.publish('), rule=await matching(rules,'OPEN_FINDING'),
     spec=design?[await matching(design,'公開には、確定済み','business')]:[], fs=await matching(fix,'FindingStatus.CLOSED');
   let partialObserved=false,unitCount=0;
@@ -189,6 +190,8 @@ async function main(){
    }else if(u.profileId==='use_case'){
     const policyRange=await evidence(rules,lineAt(rules,'for (Check check : checks)'),lineAt(rules,'return List.copyOf'));
     const serviceRange=await evidence(service,lineAt(service,'@Transactional'),lineAt(service,'changes.publish(')+1);
+    const repository=find('/ChangeRepository.java');
+    const insertRange=await evidence(repository,lineAt(repository,'void publish('),lineAt(repository,'INSERT INTO change_release')+2);
     const dbRange=await evidence(ddl,lineAt(ddl,'CREATE TABLE change_release'),lineAt(ddl,'CREATE TABLE change_release')+11);
     const sampleData={useCaseId:'UC-PUB-01',title:'承認済みの修訂版を公開する',
      businessBasis:sourceOnly?'implementation':'documented',actors:'確認担当者は品質チェックを実施する。修正担当者は指摘事項に対応し、公開担当者は公開条件の充足を確認して公開を実行する。',
@@ -196,6 +199,8 @@ async function main(){
      postconditions:'すべての公開条件を満たした場合に限り、対象版の公開記録が 1 件追加される。',
      readSet:'現行版の必須チェック項目と実行結果、指摘の対応状況、承認情報を参照する。',
      writeSet:'公開条件を満たす場合、change_release に対象版の公開記録を 1 件登録する。',
+     writeOutcome:'verified',reconcileBy:'変更申請番号と対象版',reconcileAt:'「公開判定・追跡」で公開版と担当者を確認する。必要なら変更申請ごとの公開記録（申請番号と版の組合せは一意）を照合する。',
+     retryPolicy:'prohibited',retryWhen:'応答途絶時の安全措置として再送を止める。公開記録があれば完了と扱い、なければ処理中の可能性もあるため公開担当者に照会する。',
      normalCondition:'必須チェックに合格し、現行版が承認済みである。再試験に合格し、最後の指摘を CLOSED に変更した後、公開を実行する。',
      normalExpected:'対象版の公開記録が change_release に 1 件追加される。',
      errorCondition:'必須チェックが合格、現行版が承認済みの状態で、任意チェックに起因する指摘を OPEN、READY の順に設定し、それぞれ公開を実行する。',
@@ -203,21 +208,24 @@ async function main(){
      workflow:'対象版を確定し、必須チェックの合格と現行版の承認を確認する。すべての指摘事項を解消した後、公開記録を登録する。',
      rules:'必須チェックに合格し、現行版が承認済みであっても、任意チェックの不合格に起因する指摘が未完了の場合は公開を許可しない。',
      exceptions:'修正後に再試験を行い、合格を確認する。該当する指摘を完了状態に更新し、公開処理を再実行する。',
-     entry:'公開フォーム（Thymeleaf）から POST /changes/{id}/publication を呼び出す。コントローラーは対象版（rev）と公開担当者（publisher）を受け付ける。',
+     entry:'POST /changes/{id}/publication を呼び出す。コントローラーは対象版（rev）と公開担当者（publisher）を受け付ける。',
      processing:'対象版の公開条件を再評価する。必須チェックの不合格（CHECK_FAILED）と未完了の指摘（OPEN_FINDING）を個別に判定する。必須チェックに合格しても、任意チェックに起因する指摘が未完了であれば OPEN_FINDING と判定する。',
      data:'現行版のチェック項目、実行結果、指摘および承認情報を取得する。公開条件をすべて満たす場合に限り、change_release に 1 件登録する。',
      transaction:'サービス層の @Transactional 適用範囲内で変更と設計書をロックし、公開条件を再検証する。',
      failure:'公開条件を満たさない場合は RELEASE_BLOCKED とし、最初に検出した理由を返す。公開記録の INSERT は実行しない。',
      regression:'必須チェック合格・現行版承認済みを前提とする。任意チェックに係る指摘が OPEN または READY の場合は公開記録が追加されず、再試験合格後に CLOSED となった場合は 1 件追加されることを確認する。'
     };
-    make('公開の判定・対応を両冊で照合する。',sampleData,[...spec,ct,policyRange,serviceRange,dbRange,fs]);
+    make('公開の判定・対応を両冊で照合する。',sampleData,[...spec,ct,rp,policyRange,serviceRange,insertRange,dbRange,fs]);
     const cite=(...refs)=>refs.map(ref=>ref.evidenceId);
     rows.at(-1).claimEvidence={
+      workflow: cite(policyRange,serviceRange), entry: cite(ct), processing: cite(policyRange,serviceRange),
       rules: cite(...spec,policyRange), exceptions: cite(policyRange,fs),
-      preconditions: cite(policyRange), postconditions: cite(serviceRange,dbRange),
-      data: cite(serviceRange,dbRange), readSet: cite(serviceRange,policyRange),
-      writeSet: cite(serviceRange,dbRange), transaction: cite(serviceRange), failure: cite(policyRange,serviceRange),
-      normalCondition: cite(policyRange,fs), normalExpected: cite(serviceRange,dbRange),
+      preconditions: cite(policyRange), postconditions: cite(serviceRange,insertRange,dbRange),
+      data: cite(serviceRange,insertRange,dbRange), readSet: cite(serviceRange,policyRange),
+      writeSet: cite(serviceRange,insertRange,dbRange), transaction: cite(serviceRange), failure: cite(policyRange,serviceRange),
+      writeOutcome: cite(serviceRange,insertRange,dbRange), reconcileBy: cite(serviceRange,insertRange,dbRange), reconcileAt: cite(rp,insertRange,dbRange),
+      retryPolicy: cite(serviceRange,insertRange,dbRange), retryWhen: cite(serviceRange,insertRange,dbRange),
+      normalCondition: cite(policyRange,fs), normalExpected: cite(serviceRange,insertRange,dbRange),
       errorCondition: cite(policyRange), errorExpected: cite(policyRange,serviceRange)
     };
     make('外部配付の設定を確認できない。',{useCaseId:'UC-EXT-01',title:'公開後の外部配付'},[],u.sectionId);
@@ -383,12 +391,18 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
             return any(k['相対パス'].endswith(path) and key in (k['対象項目キー'] or '').split(',') for k in records)
         assert attributed('rules','ReleasePolicy.java')
         assert attributed('transaction','ChangeReleaseService.java')
-        assert attributed('writeSet','ddl.sql')
+        assert attributed('writeSet','ddl.sql') and attributed('writeSet','ChangeRepository.java')
+        assert attributed('entry','ChangeReleaseController.java') and attributed('reconcileAt','publication.html')
         if any(k['相対パス'].endswith('design-change-ja.md') for k in records):
             assert any(k['固定資料の区分']=='業務資料（作成開始時に指定）' and 'rules' in (k['対象項目キー'] or '') for k in records)
         else:
             assert not any(k['固定資料の区分'].startswith('業務資料') for k in records)
-        for name in sheets:
+        assert attributed('reconcileBy','ddl.sql') and attributed('retryWhen','ChangeReleaseService.java')
+        assert '応答がないだけで未登録と判断しない' in md
+        assert '変更申請番号と対象版' in md and '再実行禁止' in md
+        assert book['更新結果の照合']['C2'].value == '変更申請番号と対象版'
+        assert '公開担当者に照会' in book['更新結果の照合']['F2'].value
+        for name in [*sheets, '更新結果の照合']:
             assert '## '+name in md
             sheet = book[name]
             assert sheet.auto_filter.ref and sheet.freeze_panes == 'A2'

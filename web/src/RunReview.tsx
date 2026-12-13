@@ -2,7 +2,7 @@ import Evaluation from './Evaluation';
 import ReviewPriorities from './ReviewPriorities';
 import Investigation from './Investigation';
 import {Discovery} from './Discovery';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import './run-review.css';
 import {LocalAgentRepair} from './LocalAgent';
 import {RestorationStatus,useCoverage} from './RestorationOverview';
@@ -17,7 +17,7 @@ type TemplateField = { key:string; label:string; required:boolean };
 type TemplateSection = {sectionId:string; sheet:string; fields:TemplateField[]};
 type TemplateProfile = {profileId:string; label:string; sections:TemplateSection[]};
 type Disposition = 'confirmed' | 'deferred' | 'rejected';
-type DeliveryReceipt={deliveryId:string;revision:number;mode:string;issuedAt:number;sha256:string;bytes:number};
+type DeliveryReceipt={deliveryId:string;revision:number;mode:'formal'|'limited';issuedAt:number;sha256:string;bytes:number;useCaseIds?:string[]};
 export type Decision = { statementId: string; decision: Disposition; reason?: string; nextOwner?: string; nextAction?: string };
 type Workflow = {
   runId: string;
@@ -48,7 +48,12 @@ const roleLabel=(value?:string)=>({
   business_document:'業務資料（作成開始時に指定）', reference_document:'参考資料（業務資料の指定なし）',
   implementation:'実装資料', supporting:'補助資料', unknown:'資料種別未確認',
 } as Record<string,string>)[value??'']??'資料区分の確認前';
-const claimKeys = new Set(['rules','exceptions','data','transaction','failure','preconditions','postconditions','readSet','writeSet','normalCondition','normalExpected','errorCondition','errorExpected','boundaryCondition','boundaryExpected']);
+const recoveryKeys=['writeOutcome','reconcileBy','reconcileAt','retryPolicy','retryWhen'];
+const recoveryOptions: Record<string,Record<string,string>>={
+  writeOutcome:{read_only:'参照専用',verified:'更新結果の判定方法を確認済み',unknown:'未確認'},
+  retryPolicy:{prohibited:'再実行禁止',verified:'条件付きで再実行可',unknown:'未確認'},
+};
+const claimKeys = new Set([...recoveryKeys,'workflow','entry','processing','rules','exceptions','data','transaction','failure','preconditions','postconditions','readSet','writeSet','normalCondition','normalExpected','errorCondition','errorExpected','boundaryCondition','boundaryExpected']);
 const statusLabels: Record<Finding, string> = { observed: '観測済み', candidate: '候補', unresolved: '未確認', conflict: '不一致' };
 const sideLabels: Record<Side, string> = { business: '業務資料', implementation: '実装' };
 const decisionLabels: Record<Disposition, string> = { confirmed: '確認済み', deferred: '留保付きで引継ぎ', rejected: '差し戻し' };
@@ -160,16 +165,20 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
   function displayedFields(row: Statement, side?: 'business' | 'technical', historical=false) {
     const values = row.fields ?? {};
     const schema = templateSection(row)?.fields ?? [];
+    const audit=historical?undefined:audits.get(row.id);
+    // A prior revision's decision is not evidence for the current recovery procedure.
+    const pauseRetry=!audit || row.status!=='observed' || audit.claimIssue ||
+      audit.qualityFindings?.some(issue=>issue.blocking) ||
+      !['read_only','verified'].includes(values.writeOutcome);
     const render = (keys: string[]) => <dl>{keys.filter(key=>values[key]?.trim()).map(key=>{
       const value = values[key];
-      const audit=historical?undefined:audits.get(row.id);
       const label=schema.find(f=>f.key===key)?.label ?? key;
       const mapped=row.sourceRefs.filter(ref=>row.claimEvidence?.[key]?.includes(ref.evidenceId));
       const designated=row.sourceRefs.some(r=>row.claimEvidence?.rules?.includes(r.evidenceId)&&audit?.sourceRoles?.[r.evidenceId]==='business_document');
-      const shown = key !== 'businessBasis' ? value : value === 'documented' ?
+      const shown = key !== 'businessBasis' ? (recoveryOptions[key]?.[value]??value) : value === 'documented' ?
         (designated && !audit?.claimIssue && row.status==='observed'?'作成開始時に指定した業務資料と実装を引用':'業務資料の申告あり（指定・引用は未確認）') :
         value === 'implementation' ? '現行実装の観測（正式な業務要件ではない）' : value;
-      return <div key={key}><dt>{label}</dt><dd style={{whiteSpace:'pre-wrap'}}>{shown}
+      return <div key={key}><dt>{label}</dt><dd style={{whiteSpace:'pre-wrap'}}><span>{shown}</span>
         {row.profileId==='use_case' && claimKeys.has(key) && <div className="rr-claim-links">
           {!mapped.length && <small>項目別の根拠なし</small>}
           {mapped.map((ref,i)=><button type="button" key={ref.evidenceId}
@@ -183,6 +192,12 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
     if (row.profileId === 'use_case') return <>
       {side!=='technical' && <section><h4>業務仕様書</h4>{render(['businessBasis','actors','preconditions','workflow','rules','ruleIds','exceptions','postconditions'])}</section>}
       {side!=='business' && <section><h4>システム詳細設計書</h4>{render(['entry','processing','data','readSet','writeSet','transaction','failure','regression','normalCondition','normalExpected','errorCondition','errorExpected','boundaryCondition','boundaryExpected','ruleIds'])}</section>}
+      {recoveryKeys.some(key=>values[key]?.trim()) && <section><h4>更新結果の照合</h4>
+        {pauseRetry ? <p className="rr-claim-issue">再送保留（安全上の注意）：更新結果と根拠を照合できるまでは再送せず、担当者に確認してください。</p> : <>
+          {values.writeOutcome!=='read_only' && <p>応答が途絶えたときは再送せず、先に記録を照合してください。登録済みなら再送せず、判断できなければ担当者に確認してください。</p>}
+          {render(recoveryKeys)}
+        </>}
+      </section>}
     </>;
     const pairs = schema.length ? schema.map(f=>f.key) : Object.keys(values);
     return pairs.some(key=>values[key]?.trim()) ? render(pairs) : null;
@@ -198,6 +213,7 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
   const [refreshReceipts,setRefreshReceipts]=useState(0);
   const [receiptError,setReceiptError]=useState(false);
   useEffect(()=>{
+    setReceiptList([]);
     if(!deliveryOnly || !studioRun)return;
     const controller=new AbortController();
     setReceiptError(false);
@@ -237,12 +253,22 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
 
   const storageKey=(rev:number)=>`genzu.review.v1.${runId}.${workflow?.snapshotId}.${rev}`;
   const [recovery,setRecovery]=useState('');
+  // A new revision detaches the current tab's unsaved decisions. After reload,
+  // keep the same guard until the reviewer restores and saves or discards them.
+  const restoreKey=workflow?.state==='review_ready'&&workflow.draft&&reviewBase===null
+    ? storageKey(workflow.revision) : null;
+  const awaitingRestore=useMemo(()=>{
+    try {return !!restoreKey&&sessionStorage.getItem(restoreKey)!==null;}
+    catch {return false;}
+  },[restoreKey]);
+  const reviewBlock=reviewBase!==null?'入力した判断を保存するか、照合入力を閉じてから改訂してください。':
+    awaitingRestore?'一時保存された判断があります。「照合を開始」で復元し、保存するか照合入力を閉じてください。':'';
   function clearReview(){
     if(reviewBase!==null)try{sessionStorage.removeItem(storageKey(reviewBase));}catch{/* no browser storage */}
     setRecovery('');setReviewBase(null);setDecisions({});setAck(false);
   }
   function beginReview(record:Workflow){
-    setReviewBase(record.revision);setAck(false);setRecovery('');
+    setReviewBase(record.revision);setAck(false);setRecovery('');setOverwrite(false);
     const prior=studioRun?Object.fromEntries(record.review?.decisions.map(d=>[d.statementId,d])??[]):{};
     setDecisions(prior);setReviewer(record.review?.reviewer??'');
     try{
@@ -433,7 +459,7 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
   }
 
   function transition(path: '/reopen' | '/cancel') {
-    if (!workflow || !overwrite) return;
+    if (!workflow || !overwrite || (path==='/reopen' && reviewBlock)) return;
     const was = workflow;
     void perform(async () => {
       const updated = await mutate(path, { expectedRevision: was.revision });
@@ -451,7 +477,7 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
   }
 
   function reopenForRepair() {
-    if (!workflow || busy || !window.confirm('確認済みの記述は維持し、差戻し・留保箇所だけを同じ Run で再調査しますか？')) return;
+    if (!workflow || busy || reviewBlock || !window.confirm('確認済みの記述は維持し、差戻し・留保箇所だけを同じ Run で再調査しますか？')) return;
     void perform(async () => {
       const updated = await mutate('/reopen', {expectedRevision:workflow.revision});
       if (updated?.state==='scope_frozen') {
@@ -493,7 +519,11 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
         body:JSON.stringify({revision,useCaseIds:selectedLimited}),
       }) : await fetch(`${root}/export?kind=${kind}&revision=${revision}${graph}`, { headers: { 'X-Genzu-Local': '1' } });
       if (!res.ok) throw await responseError(res);
-      saveBlob(await res.blob(),`genzu-${kind}-${short(runId)}-r${revision}.zip`);
+      const receiptId=res.headers.get('x-genzu-delivery-id');
+      const filename=kind!=='draft'&&receiptId&&/^[a-f0-9]{64}$/.test(receiptId)
+        ? issuedName(kind==='limited'?'limited':'formal',revision,receiptId)
+        : `genzu-${kind}-${short(runId)}-r${revision}.zip`;
+      saveBlob(await res.blob(),filename);
       if(kind!=='draft')setRefreshReceipts(i=>i+1);
       setNotice(kind === 'draft' ? '草案 ZIP をダウンロードしました。' : kind==='limited' ? '限定交付 ZIP をダウンロードしました。' : '正式交付 ZIP をダウンロードしました。');
     });
@@ -506,12 +536,16 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
     document.body.append(a);a.click();a.remove();
     window.setTimeout(()=>URL.revokeObjectURL(url),1500);
   }
+  function issuedName(mode:DeliveryReceipt['mode'],revision:number,id:string) {
+    return `genzu-${mode}-${short(runId)}-r${revision}-${short(id)}.zip`;
+  }
   function downloadReceipt(receipt:DeliveryReceipt) {
     if(!/^[a-f0-9]{64}$/.test(receipt.deliveryId))return;
     void perform(async ()=>{
       const res=await fetch(`${root}/deliveries/${receipt.deliveryId}/download`,{headers:{'X-Genzu-Local':'1'}});
       if(!res.ok)throw await responseError(res);
-      saveBlob(await res.blob(),`genzu-${receipt.mode}-${short(runId)}-r${receipt.revision}.zip`);
+      if(res.headers.get('x-genzu-delivery-id')!==receipt.deliveryId)throw new Error('発行番号が一致しないため保存を中止しました。');
+      saveBlob(await res.blob(),issuedName(receipt.mode,receipt.revision,receipt.deliveryId));
       setNotice('保存済みの交付 ZIP をダウンロードしました。');
     });
   }
@@ -549,13 +583,13 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
   },[runId,hasDraft,canDeliver,limited,onProgress]);
   const savedDecisions=new Map(workflow?.review?.decisions.map(d=>[d.statementId,d]));
   const reviewed = new Map(workflow?.review?.decisions.map(d=>[d.statementId,d.decision]));
-  const limitedCases=(coverage.value?.rows??[]).filter(r=>r.useCaseId && (r.profileId==null||r.profileId==='use_case') && r.status==='confirmed' && !r.pendingRuleIds?.length && !r.claimIssue)
+  const limitedCases=(coverage.value?.rows??[]).filter(r=>r.useCaseId && (r.profileId==null||r.profileId==='use_case') && r.status==='confirmed' && !r.pendingRuleIds?.length && !r.claimIssue && !r.qualityFindings?.some(f=>f.blocking))
     .map(r=>({...r,useCaseId:r.useCaseId!}));
   const foundFocus=statements.find(s=>s.id===focusStatement);
   const term=search.trim().toLocaleLowerCase();
   const visibleStatements=statements.map((row,i)=>({row,i})).filter(({row})=>foundFocus ? row.id===foundFocus.id :
     reviewFilter==='cases' ? row.profileId==='use_case' :
-    reviewFilter==='attention' ? Boolean(audits.get(row.id)?.claimIssue) || (row.status!=='observed' && reviewed.get(row.id)!=='deferred') || (reviewBase!==null && !decisions[row.id]?.decision) : true)
+    reviewFilter==='attention' ? Boolean(audits.get(row.id)?.claimIssue) || audits.get(row.id)?.qualityFindings?.some(f=>f.blocking) || (row.status!=='observed' && reviewed.get(row.id)!=='deferred') || (reviewBase!==null && !decisions[row.id]?.decision) : true)
     .filter(({row})=>foundFocus || !term || [row.id,row.text,...Object.values(row.fields??{})]
       .some(value=>value.toLocaleLowerCase().includes(term)));
   const caseRows=(coverage.value?.rows??[]).filter(r=>r.useCaseId&&(!qualityOnly||r.claimIssue||r.qualityFindings?.length||r.pendingRuleIds?.length)&&[r.title,r.useCaseId].some(v=>v.toLowerCase().includes(caseQuery.trim().toLowerCase())));
@@ -625,7 +659,11 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
           {!receiptList.length && !receiptError && <p>この作業ではまだ交付していません。</p>}
           {receiptList.map(r=><article className="rs-claim" key={r.deliveryId}>
             <p><strong>{r.mode==='formal'?'正式交付':'限定交付'}</strong> · 改訂 {r.revision} · {new Date(r.issuedAt*1000).toLocaleString('ja-JP')}</p>
-            <button type="button" className="secondary" disabled={busy} onClick={()=>downloadReceipt(r)}>保存済み ZIP を取得</button>
+            <p>発行番号 <code title={r.deliveryId}>{short(r.deliveryId)}</code></p>
+            {r.useCaseIds
+              ? <details open={r.useCaseIds.length<=5}><summary>発行時の対象用例 {r.useCaseIds.length} 件</summary><p style={{overflowWrap:'anywhere'}}>{r.useCaseIds.join('、')}</p></details>
+              : <p>旧記録：発行時の範囲は保存済み ZIP 内の交付台帳で確認してください。</p>}
+            <button type="button" className="secondary" aria-label={'保存済み ZIP を取得：'+short(r.deliveryId)} disabled={busy} onClick={()=>downloadReceipt(r)}>保存済み ZIP を取得</button>
             <details><summary>配布記録</summary><p>{r.bytes.toLocaleString('ja-JP')} bytes · SHA-256 <code>{r.sha256}</code></p></details>
           </article>)}
         </details>}
@@ -641,8 +679,8 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
           : coverage.status==='pending'?<p role="status">未確認の記述を照合中です。</p>:
           <p role="alert">最新の照合状況を確認できません。<button type="button" className="secondary" onClick={()=>setRefresh(x=>x+1)}>照合状況を再取得</button></p>}
         {repairCount>0 && <div className="rr-actions">
-          <button ref={repairAction} type="button" className="secondary" disabled={busy||reviewBase!==null||draftBase!==null} onClick={reopenForRepair}>差戻し・留保を同じ Run で再調査</button>
-          <small>保存済み {repairCount} 件が対象です。{reviewBase!==null && '照合入力を保存するか閉じてください。'}</small>
+          <button ref={repairAction} type="button" className="secondary" disabled={busy||!!reviewBlock||draftBase!==null} onClick={reopenForRepair}>差戻し・留保を同じ Run で再調査</button>
+          <small>保存済み {repairCount} 件が対象です。{reviewBlock}</small>
         </div>}
       </div>}
       {generationActive && !workflow.draft && <p className="rr-band">集約済みの草案ができると、ここに全章を表示します。<a href="#book">一式作成の状況を確認</a></p>}
@@ -683,8 +721,13 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
             </select></label>
           </div>
           {templateSection(row) && <fieldset><legend>設計書の項目（※は確認時に必須）</legend>
-            {templateSection(row)!.fields.map(f=><label key={f.key}>{f.label}{f.required ? ' ※' : ''}<input value={row.fields?.[f.key] ?? ''} maxLength={650}
-              onChange={e=>changeRow(row.id,{fields:{...row.fields,[f.key]:e.target.value}})}/></label>)}
+            {templateSection(row)!.fields.map(f=><label key={f.key}>{f.label}{f.required ? ' ※' : ''}
+              {recoveryOptions[f.key] ? <select value={row.fields?.[f.key]??''} onChange={e=>changeRow(row.id,{fields:{...row.fields,[f.key]:e.target.value}})}>
+                <option value="">未指定</option>
+                {Object.entries(recoveryOptions[f.key]).map(([id,label])=><option key={id} value={id}>{label}</option>)}
+              </select> : <input value={row.fields?.[f.key] ?? ''} maxLength={650}
+                onChange={e=>changeRow(row.id,{fields:{...row.fields,[f.key]:e.target.value}})}/>}
+            </label>)}
           </fieldset>}
           <label>記述本文<textarea value={row.text} onChange={e => changeRow(row.id, { text: e.target.value })} rows={4} required maxLength={4000}/></label>
           <label>判定の理由{row.status === 'observed' ? '（任意）' : ''}<textarea value={row.reason ?? ''} onChange={e => changeRow(row.id, { reason: e.target.value })} required={row.status !== 'observed'} rows={2} maxLength={1000}/></label>
@@ -721,7 +764,7 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
 
       {studioRun&&!deliveryOnly&&workflow.draft?.origin==='generated'&&<Evaluation key={'eval-'+workflow.revision} runId={runId} revision={workflow.revision} onEvidence={onEvidence} cases={workflow.draft.statements.flatMap(s=>s.profileId==='use_case'&&s.fields?.useCaseId?[{id:s.fields.useCaseId,name:s.fields.title??''}]:[])}/>}
       {studioRun&&!deliveryOnly&&workflow.draft&&<Investigation key={workflow.revision} runId={runId} revision={workflow.revision} onEvidence={onEvidence} onFocus={onFocusStatement}/>}
-      {studioRun&&coverage.value?.discovery&&<Discovery key={coverage.value.discovery.inventoryHash} audit={coverage.value.discovery} revision={workflow.revision} root={root} open={onEvidence} refresh={()=>setRefresh(x=>x+1)}/>}
+      {studioRun&&coverage.value?.discovery&&<Discovery key={coverage.value.discovery.inventoryHash} audit={coverage.value.discovery} reviewBlock={reviewBlock} revision={workflow.revision} root={root} open={onEvidence} refresh={()=>setRefresh(x=>x+1)}/>}
       {statements.length > 0 && <div className="rr-current">
         <div className="rr-title-line"><h3>{wholeBook ? '設計書一式の草案' : '保存済みの草案'}</h3><span className="rr-pill">{wholeBook ? '固定版から統合' : workflow.draft?.origin === 'agent' ? 'ローカル Agent 提出' : '人の入力'}</span></div>
         {wholeBook && <div className="rr-book-intro">
@@ -796,6 +839,7 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
           {visibleStatements.map(({row, i}) => {
             const existing = savedDecisions.get(row.id);
             const local = decisions[row.id];
+            const blocking=audits.get(row.id)?.qualityFindings?.find(f=>f.blocking);
             return <article className="rr-card" key={row.id} tabIndex={-1} id={wholeBook && chapterStart.has(i) ? `rr-chapter-${i}` : undefined}>
               <div className="body-copy"><div className="rr-title-line"><strong>{wholeBook ? (templateSection(row)?.sheet ?? profileName(row.profileId)) : `記述 ${i + 1} · ${profileName(row.profileId)} / ${row.sectionId}`}</strong><span className={`rr-pill rr-${row.status}`}>{statusLabels[row.status]}</span></div>
               {row.id === overview?.id ? <p><a href="#rr-overview-title">上段の全体像を読み直す</a></p> : <>
@@ -803,6 +847,7 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
                 {displayedFields(row,foundFocus && row.profileId==='use_case'?bookSide:undefined)}
               </>}
               {audits.get(row.id)?.claimIssue&&<p className="rr-claim-issue">要修正：{audits.get(row.id)?.claimIssue}</p>}
+              {blocking&&<p className="rr-claim-issue">要修正：{blocking.label}　{blocking.action}</p>}
               {row.reason && <p>{wholeBook ? '判断・未確認の理由：' : '判定理由：'}{row.reason}</p>}
               </div><div className="proof-column">
               {wholeBook ? <details className="rr-book-evidence" open={foundFocus?true:undefined}><summary>根拠と原文位置（{row.sourceRefs.length} 件）</summary>{refs(row)}</details> : refs(row)}
@@ -811,7 +856,7 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
                 <legend>記述 {i + 1} の人による処置</legend>
                 <label>処置<select aria-label="処置" value={local?.decision ?? ''} required onChange={e => setDecision(row.id, e.target.value ? { decision: e.target.value as Disposition } : null)}>
                   <option value="">処置を選択</option>
-                  <option value="confirmed" disabled={row.status !== 'observed'||Boolean(audits.get(row.id)?.claimIssue)}>確認済み</option>
+                  <option value="confirmed" disabled={row.status !== 'observed'||Boolean(audits.get(row.id)?.claimIssue||blocking)}>確認済み</option>
                   <option value="deferred">留保付きで引継ぎ</option>
                   <option value="rejected">差し戻し</option>
                 </select></label>
@@ -880,8 +925,9 @@ export default function RunReview({ onProgress, runId, sources, evidence, onEvid
       {(allowReopen || allowCancel) && <details className="rr-admin">
         <summary>{allowReopen ? '改訂操作' : '中断操作'}</summary>
         <div className="rr-actions">
-          <label className="rr-check"><input type="checkbox" checked={overwrite} disabled={busy} onChange={e => setOverwrite(e.target.checked)}/>{allowReopen ? '現在の照合結果は履歴として残し、新しい草案を作る' : 'この Run の現在の調査を中断する'}</label>
-          {allowReopen ? <button type="button" className="secondary" disabled={busy || !overwrite} onClick={() => transition('/reopen')}>改訂を開始</button>
+          {allowReopen&&reviewBlock&&<small>{reviewBlock}</small>}
+          <label className="rr-check"><input type="checkbox" checked={overwrite} disabled={busy || (allowReopen && !!reviewBlock)} onChange={e => setOverwrite(e.target.checked)}/>{allowReopen ? '現在の照合結果は履歴として残し、新しい草案を作る' : 'この Run の現在の調査を中断する'}</label>
+          {allowReopen ? <button type="button" className="secondary" disabled={busy || !overwrite || !!reviewBlock} onClick={() => transition('/reopen')}>改訂を開始</button>
             : <button type="button" className="secondary" disabled={busy || !overwrite} onClick={() => transition('/cancel')}>Run を中断</button>}
         </div>
       </details>}

@@ -11,7 +11,7 @@ type Status = keyof typeof statuses;
 type Node = { id: string; kind: Kind; label: string; description: string };
 type Proof = { evidenceId: string; sourceId: string; startLine: number; endLine: number; side: 'business' | 'implementation' };
 type StatementRef = { draftId: string; statementId: string; workflowRevision: number };
-type Workflow = { revision: number; draft: null | { draftId: string; statements: { id: string; text: string; sourceRefs: { evidenceId: string }[] }[] } };
+type Workflow = { runId:string; snapshotId:string; revision: number; draft: null | { draftId: string; statements: { id: string; text: string; sourceRefs: { evidenceId: string }[] }[] } };
 type Anchor = { anchorId: string; sourceId: string; relativePath: string; startLine: number; endLine: number; value?: string };
 type Candidate = { candidateId: string; fromAnchorId: string; toAnchorId: string; kind: string; status: string };
 type Structure = { contextAnchors?:Anchor[];page:number;matchedLinks:number;anchors: Anchor[]; links: Candidate[]; linkCandidatesPartial: boolean };
@@ -21,6 +21,7 @@ type GraphView = Graph & { gaps?: string[]; truncated?: boolean };
 type Props = {
   runId: string;
   statementScope?:string;
+  active?:boolean;
   onEvidence?: (sourceId: string, startLine: number, endLine: number) => void;
   selectedEvidence?: { evidenceId: string; file: { sourceId: string }; startLine: number; endLine: number } | null;
 };
@@ -52,11 +53,24 @@ export default function BusinessGraph(props: Props) {
   return <GraphPanel key={props.runId} {...props}/>;
 }
 
-function GraphPanel({runId, onEvidence, selectedEvidence, statementScope}: Props) {
+function GraphPanel({runId, onEvidence, selectedEvidence, statementScope,active=true}: Props) {
   const [graph, setGraph] = useState<Graph | null>(null);
   const [view, setView] = useState<GraphView | null>(null);
   const [wholeGraph,setWholeGraph]=useState(false);
-  useEffect(()=>{setWholeGraph(false);setFocus(null);setView(null);},[statementScope]);
+  useEffect(()=>{setWholeGraph(false);setFocus(null);setView(null);setInspected(null);},[statementScope]);
+  const [reload,setReload]=useState(0);
+  const [scopeDraft,setScopeDraft]=useState<{id:string;draftId:string|null;revision:number}|null>();
+  useEffect(()=>{
+    setScopeDraft(undefined);
+    if(!active || !graph || wholeGraph || !statementScope)return;
+    let live=true;
+    runData<Workflow>(runId,'/workflow').then(w=>{
+      if(w.runId!==runId || w.snapshotId!==graph.snapshotId || !Number.isSafeInteger(w.revision))throw Error();
+      const present=w.draft?.statements.some(entry=>entry.id===statementScope);
+      if(live)setScopeDraft({id:statementScope,draftId:present?w.draft?.draftId??null:null,revision:w.revision});
+    }).catch(()=>{if(live)setScopeDraft(null);});
+    return ()=>{live=false;};
+  },[runId,active,graph,wholeGraph,statementScope,reload]);
   const [focus, setFocus] = useState<{type: 'node' | 'edge'; id: string} | null>(null);
   const [node, setNode] = useState<Node | null>(null);
   const [edge, setEdge] = useState<Edge | null>(null);
@@ -174,14 +188,22 @@ function GraphPanel({runId, onEvidence, selectedEvidence, statementScope}: Props
   const selectedCandidate = structure?.links.find(c => c.candidateId === candidateId);
   const candidates = structure?.links.filter(c => c.status === 'candidate') ?? [];
   const selectableStatements = workflow?.draft?.statements.filter(s => s.sourceRefs.some(r => edge?.evidence.some(p => p.evidenceId === r.evidenceId))) ?? [];
-  const scopeGraph=graph && statementScope && !wholeGraph ? (()=>{
-    const edges=graph.edges.filter(e=>e.statementRefs?.some(r=>r.statementId===statementScope));
+  // Review decisions advance workflow revisions without replacing the draft.
+  // A reused statement ID alone must never make a previous draft's edges current.
+  const scoped=Boolean(statementScope && !wholeGraph);
+  const checked=scopeDraft?.id===statementScope?scopeDraft:undefined;
+  const currentRef=(r:StatementRef)=>Boolean(checked?.draftId && r.statementId===statementScope &&
+    r.draftId===checked.draftId && r.workflowRevision<=checked.revision);
+  const historical=scoped && checked && graph ? graph.edges.flatMap(e=>
+    (e.statementRefs??[]).filter(r=>r.statementId===statementScope && r.workflowRevision<=checked.revision && !currentRef(r)).map(ref=>({e,ref}))) : [];
+  const scopeGraph=graph && scoped ? (()=>{
+    const edges=graph.edges.filter(e=>e.statementRefs?.some(currentRef));
     const connected=new Set(edges.flatMap(e=>[e.from,e.to]));
     return {...graph,edges,nodes:graph.nodes.filter(n=>connected.has(n.id))};
   })() : null;
-  const shown = scopeGraph ?? view ?? graph;
-  const selectedNode = focus?.type === 'node' ? graph?.nodes.find(n => n.id === focus.id) : undefined;
-  const selectedEdge = focus?.type === 'edge' ? graph?.edges.find(e => e.id === focus.id) : undefined;
+  const shown = scoped ? (checked?.draftId ? scopeGraph:null) : view ?? graph;
+  const selectedNode = focus?.type === 'node' ? shown?.nodes.find(n => n.id === focus.id) : undefined;
+  const selectedEdge = focus?.type === 'edge' ? shown?.edges.find(e => e.id === focus.id) : undefined;
   const label = (id: string) => graph?.nodes.find(n => n.id === id)?.label ?? id;
 
   return <section className="panel bz-graph" id="graph">
@@ -190,13 +212,23 @@ function GraphPanel({runId, onEvidence, selectedEvidence, statementScope}: Props
       <div className="bz-actions">
         <button type="button" disabled={!graph || busy} onClick={() => {setNode(newNode()); setEdge(null);}}>ノードを追加</button>
         <button type="button" className="secondary" disabled={!graph || busy || graph.nodes.length < 2} onClick={() => {if (graph) setEdge(newEdge(graph.nodes[0].id, graph.nodes[1].id)); setProof(newProof()); setNode(null);}}>関係を追加</button>
-        <button type="button" className="secondary" disabled={busy} onClick={() => void action(async () => {setGraph(await request<Graph>(runId)); setView(null); setFocus(null); setNode(null); setEdge(null);})}>再読込</button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void action(async () => {setReload(x=>x+1);setGraph(await request<Graph>(runId)); setView(null); setFocus(null); setNode(null); setEdge(null);})}>再読込</button>
       </div>
     </header>
     {error && <p className="status error" role="alert">{error}</p>}
     {graph && <p className="bz-meta">固定版 <code>{graph.snapshotId.slice(0, 12)}</code> · グラフ改訂 {graph.revision} · 全 {graph.nodes.length} ノード／{graph.edges.length} 関係</p>}
     {graph && statementScope && <div className="rs-banner">
-      <p>{wholeGraph?'全体の関係を表示しています。':'選択した用例の記述に根拠付きで紐づいた関係だけを表示しています。'}</p>
+      <p role="status">{wholeGraph?'全体の関係を表示しています。'
+        :scopeDraft===null?'現在の草案を確認できません。「再読込」で確認してください。'
+        :!checked?'現在の草案と照合しています。'
+        :!checked.draftId?'現在の草案では、この用例の記述を確認できません。'
+        :`現在の草案（作業改訂 ${checked.revision}）で、選択した用例の記述に紐づいた関係だけを表示しています。`}</p>
+      {historical.length>0 && <details><summary>旧稿の関連（{historical.length} 件・現在の用例には含めません）</summary>
+        <ul>{historical.map(({e,ref})=><li key={`${e.id}:${ref.workflowRevision}:${ref.statementId}`}>
+          {label(e.from)} → {label(e.to)} · 改訂 {ref.workflowRevision}
+          <button type="button" className="secondary" disabled={busy} onClick={()=>inspectStatement(ref)}>旧稿の記述を確認</button>
+          {inspected?.revision===ref.workflowRevision && inspected.id===ref.statementId && <p>{inspected.text}</p>}
+        </li>)}</ul></details>}
       <div className="bz-actions"><button type="button" className="secondary" onClick={()=>{setWholeGraph(x=>!x);setFocus(null);setView(null);}}>{wholeGraph?'用例に絞る':'全体の関係を見る'}</button><a href="#review">同じ用例の照合に戻る</a></div>
     </div>}
     {graph && <details className="bz-selector" id="graph-candidates"><summary>構造索引から候補を取り込む</summary>
@@ -241,19 +273,19 @@ function GraphPanel({runId, onEvidence, selectedEvidence, statementScope}: Props
     {selectedNode && <div className="bz-detail">
       <h3>{selectedNode.label} <small>{kinds[selectedNode.kind]}</small></h3><p>{selectedNode.description || '説明なし'} · <code>{selectedNode.id}</code></p>
       <div className="bz-actions">
-        <button className="secondary" type="button" disabled={busy} onClick={() => void find(selectedNode.id)}>このノードの周辺を展開</button>
+        {!scoped && <button className="secondary" type="button" disabled={busy} onClick={() => void find(selectedNode.id)}>このノードの周辺を展開</button>}
         <button className="secondary" type="button" disabled={busy} onClick={() => {setNode(selectedNode); setEdge(null);}}>ノードを編集</button>
         <button className="secondary" type="button" disabled={busy || Boolean(graph!.edges.find(e => e.from === selectedNode.id || e.to === selectedNode.id))} onClick={() => void save(graph!.nodes.filter(n => n.id !== selectedNode.id), graph!.edges, () => setFocus(null))}>ノードを削除</button>
       </div>
-      <ul>{graph!.edges.filter(e => e.from === selectedNode.id || e.to === selectedNode.id).map(e => <li key={e.id}><button type="button" className="secondary" onClick={() => setFocus({type: 'edge', id: e.id})}>{label(e.from)} → {label(e.to)} ／ {statuses[e.status]}</button></li>)}</ul>
+      <ul>{shown!.edges.filter(e => e.from === selectedNode.id || e.to === selectedNode.id).map(e => <li key={e.id}><button type="button" className="secondary" onClick={() => setFocus({type: 'edge', id: e.id})}>{label(e.from)} → {label(e.to)} ／ {statuses[e.status]}</button></li>)}</ul>
     </div>}
     {selectedEdge && <div className="bz-detail">
       <h3>{label(selectedEdge.from)} → {label(selectedEdge.to)}</h3>
       <p>{relations[selectedEdge.relation]} · <span className={`bz-${selectedEdge.status}`}>{statuses[selectedEdge.status]}</span> {selectedEdge.reason}</p>
       <ul>{selectedEdge.evidence.map(p => <li key={p.evidenceId}>{p.side === 'business' ? '業務側' : '実装側'} · {p.startLine}–{p.endLine} 行 · <code>{p.evidenceId}</code>{onEvidence && <button type="button" className="secondary" onClick={() => onEvidence(p.sourceId, p.startLine, p.endLine)}>原文を表示</button>}</li>)}</ul>
       {selectedEdge.structureCandidateId && <p className="bz-meta">構造索引由来 · <code>{selectedEdge.structureCandidateId}</code></p>}
-      {(selectedEdge.statementRefs ?? []).map(r => <p key={`${r.workflowRevision}:${r.statementId}`}>設計記述: {r.statementId}（改訂 {r.workflowRevision}） <button type="button" className="secondary" disabled={busy} onClick={() => inspectStatement(r)}>固定改訂の記述を表示</button></p>)}
-      {inspected && selectedEdge.statementRefs?.some(r => r.workflowRevision === inspected.revision && r.statementId === inspected.id) &&
+      {(selectedEdge.statementRefs ?? []).filter(r=>!scoped||currentRef(r)).map(r => <p key={`${r.workflowRevision}:${r.statementId}`}>設計記述: {r.statementId}（改訂 {r.workflowRevision}） <button type="button" className="secondary" disabled={busy} onClick={() => inspectStatement(r)}>固定改訂の記述を表示</button></p>)}
+      {inspected && selectedEdge.statementRefs?.some(r => (!scoped||currentRef(r)) && r.workflowRevision === inspected.revision && r.statementId === inspected.id) &&
         <div className="bz-statement"><strong>固定改訂 {inspected.revision} · {inspected.id}</strong><p>{inspected.text}</p><a href="#review">草案・レビューへ</a></div>}
       <div className="bz-actions">
         <button className="secondary" type="button" disabled={busy} onClick={() => {setEdge(selectedEdge); setProof(newProof()); setNode(null);}}>関係を編集</button>

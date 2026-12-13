@@ -218,6 +218,7 @@ impl UnitRecord {
     pub(super) fn retry_detail(&mut self) {
         self.view.status = UnitStatus::Pending;
         self.view.lease_until = None;
+        self.view.retry_count = self.view.retry_count.saturating_add(1);
         self.view.attempts = 0;
         self.secret = None;
         self.accepted_digest = None;
@@ -269,10 +270,11 @@ impl Repository {
         book: &Book,
         view: &mut GenerationView,
     ) -> Result<()> {
+        let current = self.workflow(project, &book.run_id)?;
+        view.next_action = resume_action(&current, Some(view))?;
         if book.workflow_revision.is_none() || self.run(project, &book.run_id)?.case_id.is_none() {
             return Ok(());
         }
-        let current = self.workflow(project, &book.run_id)?;
         if current
             .recovery
             .as_ref()

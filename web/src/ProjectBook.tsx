@@ -19,7 +19,8 @@ type Unit = {
   statementCount?: number;
   reason?: string;
 };
-export type Generation = {increment?:{baseRunId:string;reusedUnits:number;affectedFiles:number};runId: string; snapshotId: string; phase: GenerationPhase; units: Unit[]; plannedProfiles?: string[];
+type NextAction = 'stop_cancelled'|'return_to_web'|'wait_for_lease'|'repair_only'|'check_plan_in_web'|'assemble'|'claim_next'|'resolve_blocked_in_web';
+export type Generation = {nextAction?:NextAction;increment?:{baseRunId:string;reusedUnits:number;affectedFiles:number};runId: string; snapshotId: string; phase: GenerationPhase; units: Unit[]; plannedProfiles?: string[];
   scope?: {sourceSetIds: string[]; indexedCount: number; excludedCount?: number | null; unclassifiedCount?: number};
   startRevision?: number;
   reviewControl?: GenerationReview;
@@ -79,6 +80,7 @@ export default function ProjectBook({active,caseId,runId,scope,initial,onPlan,on
   const [loaded,setLoaded] = useState(Boolean(initial));
   const [error,setError] = useState('');
   const [pollFailed,setPollFailed] = useState(false);
+  const unitPanel=useRef<HTMLDetailsElement>(null);
   const [unitPage,setUnitPage]=useState(0);
   const [unitStatus,setUnitStatus]=useState('');
   const [unitSearch,setUnitSearch]=useState('');
@@ -116,7 +118,7 @@ export default function ProjectBook({active,caseId,runId,scope,initial,onPlan,on
         const next = await getGeneration(runId, {signal:controller.signal});
         if (!controller.signal.aborted && seq === version.current) {
           apply(next);
-          complete = next?.phase === 'assembled';
+          complete = next?.nextAction === 'stop_cancelled' || (next?.phase === 'assembled' && next.nextAction !== 'wait_for_lease');
         }
       } catch (e) {
         if (!controller.signal.aborted && seq === version.current) {
@@ -180,12 +182,30 @@ export default function ProjectBook({active,caseId,runId,scope,initial,onPlan,on
   const counts = plan?.scope ?? {indexedCount:scope.files.length,excludedCount:scope.excludedCount,unclassifiedCount:undefined};
   const blockedOverview = plan?.units.some(unit=>['book_overview','technical_overview','use_case'].includes(unit.profileId) && unit.status === 'blocked');
   const runLink = new URL(`/?run=${encodeURIComponent(runId)}#book`,window.location.href).href;
+  // The same decision as genzu_resume; only old servers lack nextAction.
+  const nextStages:Record<NextAction,AgentStage>={
+    stop_cancelled:'cancelled',return_to_web:'review',wait_for_lease:'claimed',
+    repair_only:'repair',check_plan_in_web:'check-plan',assemble:'assemble',
+    claim_next:plan?.phase==='in_progress'?'paused':'waiting',resolve_blocked_in_web:'blocked'
+  };
   const agentStage: AgentStage = pollFailed ? 'stale'
+    : plan?.nextAction ? nextStages[plan.nextAction]??'check-plan'
     : plan?.phase === 'assembled' ? 'review'
     : plan?.phase === 'ready_to_assemble' ? 'assemble'
     : tally.leased ? 'claimed'
+    : blockedOverview ? 'blocked'
     : plan?.phase === 'in_progress' ? 'paused'
     : 'waiting';
+  function showBlocked(){
+    const panel=unitPanel.current;
+    if(!panel || !plan)return;
+    // Do not leave the user on a filtered page that hides the blocking summary.
+    const blocked=plan.units.filter(u=>u.status==='blocked');
+    const index=blocked.findIndex(u=>['book_overview','technical_overview','use_case'].includes(u.profileId));
+    setUnitSearch('');setUnitStatus(plan.units.length>24?'blocked':'');setUnitPage(Math.floor(Math.max(0,index)/24));
+    panel.open=true;
+    requestAnimationFrame(()=>panel.querySelector('summary')?.focus());
+  }
 
   return <section className="panel pb-panel" id="book" aria-labelledby="book-heading">
     <div className="tag">02 / DESIGN BOOK</div>
@@ -206,8 +226,9 @@ export default function ProjectBook({active,caseId,runId,scope,initial,onPlan,on
       {Boolean(plan.scope?.sourceSetIds.length) && <p><strong>対象の資料群：</strong>{plan.scope!.sourceSetIds.join('、')}</p>}
       <p><strong>作成する章：</strong>{profiles.length ? profiles.map(id=>bookNames[id] ?? id).join('、') : '該当する章を確認できません。'}</p>
       <LocalAgentHandoff runId={runId} snapshotId={scope.snapshotId} stage={agentStage}/>
-      {plan.phase==='assembled' && <p className="pb-next"><a className="pb-review-link" href={`/?run=${encodeURIComponent(runId)}#review`}>一式の草案を開く</a></p>}
-      <Investigation runId={runId} caseId={caseId} onEvidence={onEvidence} onApply={!busy&&!plan.increment&&plan.phase==='planned'?(baseRunId,baseRevision)=>void mutate(async()=>{
+      {agentStage==='blocked' && <button type="button" className="secondary" onClick={showBlocked}>留保の理由を確認</button>}
+      {(agentStage==='review'||agentStage==='repair') && <p className="pb-next"><a className="pb-review-link" href={`/?run=${encodeURIComponent(runId)}#review`}>一式の草案を開く</a></p>}
+      <Investigation runId={runId} caseId={caseId} onEvidence={onEvidence} onApply={!busy&&agentStage==='waiting'&&!plan.increment&&plan.phase==='planned'?(baseRunId,baseRevision)=>void mutate(async()=>{
         const r=await fetch(actionPath+'/increment',{method:'POST',headers:{'X-Genzu-Local':'1','Content-Type':'application/json'},body:JSON.stringify({baseRunId,baseRevision})});
         if(!r.ok)throw Error('計画を更新できません。調査の開始状況と比較元の版をご確認ください。');
         return r.json();
@@ -231,14 +252,14 @@ export default function ProjectBook({active,caseId,runId,scope,initial,onPlan,on
           })}</ul>
         </li>)}</ul>
       </details>}
-      {plan.reviewControl && <GenerationRecovery key={plan.reviewControl.revision} plan={plan} review={plan.reviewControl}
+      {plan.reviewControl && agentStage!=='cancelled' && <GenerationRecovery key={plan.reviewControl.revision} plan={plan} review={plan.reviewControl}
         files={withSource} open={onEvidence} busy={busy || refreshing} submit={reviewAction}/>}
       {!plan.reviewControl && Boolean(counts.unclassifiedCount) && <p className="muted">索引済みのうち {counts.unclassifiedCount?.toLocaleString('ja-JP')} 件は自動分類できませんでした。必要な資料は個別に確認してください。</p>}
-      {blockedOverview && <p className="status error">両冊に必要な概要またはユースケースを確認できていません。担当分を再試行に戻してください。</p>}
+      {agentStage==='blocked' && blockedOverview && <p className="status error">両冊に必要な概要またはユースケースを確認できていません。担当分を再試行に戻してください。</p>}
       <div className="pb-stats" aria-label="作業の進み具合">
         {(Object.keys(statusNames) as BatchStatus[]).map(status=><div key={status}><strong>{tally[status]}</strong><span>{statusNames[status]}</span></div>)}
       </div>
-      <details className="pb-units" open={Boolean(tally.blocked)}>
+      <details ref={unitPanel} className="pb-units" open={Boolean(tally.blocked)}>
         <summary>章ごとの進捗と調査対象（{plan.units.length} 件）</summary>
         {plan.units.length>24 && <div className="actions">
           <label>章・ファイル名<input type="search" value={unitSearch} onChange={e=>{setUnitSearch(e.target.value);setUnitPage(0);}}/></label>
@@ -251,7 +272,7 @@ export default function ProjectBook({active,caseId,runId,scope,initial,onPlan,on
           <div className="pb-unit-head"><strong>{unit.incrementKind==='reused'?'［再利用］':unit.incrementKind==='affected'?'［優先調査］':''}{unit.title}</strong><span>{statusNames[unit.status] ?? '状態不明'}</span></div>
           <p>{bookNames[unit.profileId] ?? unit.profileId} · 対象資料 {unit.sourceIds.length} 件{unit.statementCount !== undefined && unit.status === 'completed' && ` · 記述 ${unit.statementCount} 件`}</p>
           {unit.reason && <p><strong>未確認の理由：</strong>{unit.reason}</p>}
-          {unit.status === 'blocked' && plan.phase !== 'assembled' && <button type="button" className="secondary" disabled={busy}
+          {unit.status === 'blocked' && plan.phase !== 'assembled' && agentStage!=='cancelled' && <button type="button" className="secondary" disabled={busy}
             onClick={()=>void mutate(()=>action(`/units/${encodeURIComponent(unit.unitId)}/retry?expectedRevision=${plan.startRevision??0}`))}>この担当分を再試行に戻す</button>}
           {unit.sourceIds.length > 0 && <details><summary>固定された対象資料</summary><ul>{unit.sourceIds.map((id,index)=>{
             const f=withSource.get(id);
@@ -259,9 +280,9 @@ export default function ProjectBook({active,caseId,runId,scope,initial,onPlan,on
           })}</ul></details>}
         </li>)}</ul>
       </details>
-      {plan.phase !== 'assembled' && <div className="pb-next">
+      {plan.phase !== 'assembled' && agentStage!=='cancelled' && <div className="pb-next">
           <a href={runLink}>再開用の Run リンク</a>
-          {plan.phase === 'ready_to_assemble' && <details><summary>Agent が統合前に停止した場合</summary>
+          {agentStage==='assemble' && <details><summary>Agent が統合前に停止した場合</summary>
             <p>提出済みの担当分と留保を一つにまとめます。AI による追加の処理は行いません。</p>
             <button type="button" className="secondary" disabled={busy} onClick={()=>void mutate(()=>action('/assemble'))}>提出済みの章を統合する</button>
           </details>}

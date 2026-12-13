@@ -361,7 +361,14 @@ pub(crate) fn report(
             let field = |name| row.fields.as_ref().and_then(|f| f.get(name)).cloned();
             let decision = decisions.get(row.id.as_str());
             let claim_issue = issues.get(row.id.as_str()).copied();
-            let status = if decision == Some(&DecisionKind::Confirmed) && claim_issue.is_some() {
+            let recovery = row
+                .fields
+                .as_ref()
+                .filter(|_| managed && row.status == Status::Observed)
+                .and_then(|fields| crate::quality::recovery_gap(&row.profile_id, fields));
+            let status = if decision == Some(&DecisionKind::Confirmed)
+                && (claim_issue.is_some() || recovery.is_some())
+            {
                 "unresolved"
             } else if decision == Some(&DecisionKind::Rejected) {
                 "rejected"
@@ -394,7 +401,10 @@ pub(crate) fn report(
                     .as_ref()
                     .filter(|_| row.status == Status::Observed)
                     .map(|fields| crate::quality::inspect(&row.profile_id, fields))
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into_iter()
+                    .chain(recovery)
+                    .collect(),
                 use_case_id: (row.profile_id == "use_case")
                     .then(|| field("useCaseId"))
                     .flatten(),
@@ -478,7 +488,7 @@ pub(crate) fn report(
         .iter()
         .any(|r| r.quality_findings.iter().any(|f| f.blocking))
     {
-        reasons.push("文書品質の指摘に未修正の項目があります。仮記載・重複・試験条件と期待結果の対応を確認してください。".into());
+        reasons.push("文書品質の指摘に未修正の項目があります。更新結果の照合・再実行条件、仮記載・重複・試験条件と期待結果の対応を確認してください。".into());
         formal = false;
     }
     let reviewed = view.state == State::Reviewed && view.review.is_some();

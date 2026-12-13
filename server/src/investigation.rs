@@ -50,6 +50,9 @@ pub(crate) struct Index {
     scope: Vec<String>,
     stamps: Vec<(u64, SystemTime)>,
     nodes: Map<String, Node>,
+    // None is a pre-receipt version: absence from the index is not proof
+    // of absence from that import. Keep only the Run's own group/path keys.
+    excluded_paths: Option<Set<String>>,
     partial: bool,
     ambiguous: usize,
     parsed: usize,
@@ -103,14 +106,9 @@ impl Repository {
     fn logic_index(&self, p: &str, id: &str, previous: Option<&Index>) -> Result<Arc<Index>> {
         let run = self.run(p, id)?;
         let mut snap = self.snapshot(p, &run.input.snapshot_id)?;
-        let mut scope = if let Some(plan) = self.frozen_plan(p, id)? {
-            plan.source_set_ids
-        } else {
-            match self.generation(p, id) {
-                Ok(g) => g.scope.source_set_ids,
-                Err(Error::Missing) => snap.files.iter().map(|f| f.source_set_id.clone()).collect(),
-                Err(e) => return Err(e),
-            }
+        let mut scope: Vec<String> = match self.run_source_sets(p, id)? {
+            Some(selected) => selected.into_iter().collect(),
+            None => snap.files.iter().map(|f| f.source_set_id.clone()).collect(),
         };
         scope.sort();
         scope.dedup();
@@ -149,18 +147,25 @@ impl Repository {
                 .map(Arc::as_ref)
         });
         let structure = self.structure_index(p, id, false)?;
+        let excluded_paths = snap.excluded.map(|files| {
+            files
+                .into_iter()
+                .filter(|f| scope.binary_search(&f.source_set_id).is_ok())
+                .map(|f| format!("{}/{}", f.source_set_id, f.relative_path))
+                .collect::<Set<_>>()
+        });
         let partial = structure.truncated
             || structure.unavailable_count != 0
-            || snap
-                .excluded
+            || excluded_paths
                 .as_ref()
-                .is_none_or(|excluded| excluded.iter().any(|f| scope.contains(&f.source_set_id)));
+                .is_none_or(|paths| !paths.is_empty());
         let mut index = Index {
             project: p.into(),
             snapshot: snap.snapshot_id,
             scope,
             stamps,
             nodes: Map::new(),
+            excluded_paths,
             partial,
             ambiguous: 0,
             parsed: 0,
@@ -315,15 +320,27 @@ impl Repository {
             }
             for (key, node) in &new.nodes {
                 let state = match old.nodes.get(key) {
-                    None => "added",
+                    None => match &old.excluded_paths {
+                        None => "coverage_unknown",
+                        Some(paths) if paths.contains(&node.path()) => "newly_indexed",
+                        Some(_) => "added",
+                    },
                     Some(o) if o.f.content_hash != node.f.content_hash => "modified",
                     Some(o) if o.deps != node.deps || o.module != node.module => "resolution",
                     _ => continue,
                 };
                 changes.insert(key.clone(), (state, None));
             }
-            for key in old.nodes.keys().filter(|k| !new.nodes.contains_key(*k)) {
-                changes.insert(key.clone(), ("deleted", None));
+            for (key, node) in &old.nodes {
+                if new.nodes.contains_key(key) {
+                    continue;
+                }
+                let state = match &new.excluded_paths {
+                    None => "coverage_unknown",
+                    Some(paths) if paths.contains(&node.path()) => "not_indexed",
+                    Some(_) => "deleted",
+                };
+                changes.insert(key.clone(), (state, None));
             }
             let mut queue: VecDeque<_> = changes.keys().cloned().collect();
             while let Some(changed) = queue.pop_front() {

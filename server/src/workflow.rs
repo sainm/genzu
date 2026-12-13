@@ -12,7 +12,10 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAX_REV: u64 = 2_000;
+mod history;
+
+// Web and MCP clients represent revision IDs as JSON numbers.
+const MAX_REV: u64 = (1 << 53) - 1;
 const LEASE_SECONDS: u64 = 1200;
 pub(crate) const DEFAULT_SOURCE_REFS: usize = 12;
 pub(crate) const USE_CASE_SOURCE_REFS: usize = 20;
@@ -22,6 +25,15 @@ pub(crate) const USE_CASE_SOURCE_REFS: usize = 20;
 pub struct Change {
     pub expected_revision: u64,
     pub idempotency_key: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MissingUseCase {
+    pub expected_revision: u64,
+    pub idempotency_key: String,
+    pub use_case_id: String,
+    pub reviewer: String,
+    pub reason: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -136,11 +148,16 @@ pub struct Workflow {
     pub review: Option<Review>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<crate::generation::Recovery>,
+    /// A human explicitly requested one new use case, not a general repair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_supplement: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_dispositions: Vec<crate::generation::FileDisposition>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Event {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_index: Option<history::KeyIndex>,
     view: Workflow,
     idempotency_key: String,
     request_hash: String,
@@ -194,6 +211,11 @@ impl Workflow {
         self.review
             .iter()
             .flat_map(|r| &r.decisions)
+            .filter(|d| {
+                self.pending_supplement
+                    .as_ref()
+                    .is_none_or(|target| target == &d.statement_id)
+            })
             .filter(|d| !blocked.contains(&d.statement_id))
             .filter(|d| matches!(d.decision, DecisionKind::Rejected | DecisionKind::Deferred))
             .map(|d| d.statement_id.as_str())
@@ -247,36 +269,104 @@ fn carry_unchanged_decisions(view: &mut Workflow, next: &[Statement]) -> Result<
     };
     let previous: BTreeMap<_, _> = prior.statements.iter().map(|row| (&row.id, row)).collect();
     let mut unchanged = BTreeSet::new();
-    let mut shared_changed = false;
-    let is_shared = |row: &Statement| {
-        matches!(
-            row.profile_id.as_str(),
-            "book_overview" | "technical_overview" | "business_rule"
-        )
-    };
+    let mut changed_rules = BTreeSet::new();
+    // Carry approvals only within a closed, explicit dependency map. A renamed,
+    // newly introduced or removed shared rule, changed scope or an edited
+    // overview may change the meaning of every use case.
+    let mut reset = false;
+    let mut changed = BTreeSet::new();
     for row in next {
         if let Some(old) = previous.get(&row.id)
             && hash_input("carry-statement", old)? == hash_input("carry-statement", row)?
         {
             unchanged.insert(&row.id);
-        } else if is_shared(row) {
-            shared_changed = true;
+            continue;
+        }
+        changed.insert(&row.id);
+        match row.profile_id.as_str() {
+            "book_overview" | "technical_overview" => reset = true,
+            "business_rule" => {
+                let Some(old) = previous.get(&row.id) else {
+                    reset = true;
+                    continue;
+                };
+                if let Some(id) = crate::generation::business_rule_id(row)
+                    && Some(id) == crate::generation::business_rule_id(old)
+                    && row.status == Status::Observed
+                    && old.status == Status::Observed
+                    && row.fields.as_ref().and_then(|f| f.get("scope"))
+                        == old.fields.as_ref().and_then(|f| f.get("scope"))
+                {
+                    changed_rules.insert(id);
+                } else {
+                    reset = true;
+                }
+            }
+            _ => {}
         }
     }
-    shared_changed |= previous
-        .values()
-        .any(|row| is_shared(row) && !unchanged.contains(&row.id));
-    // Shared rules/overview may affect the whole book; carry nothing in that case.
-    // A localized edit carries only byte-equivalent statements on the same snapshot.
-    if shared_changed {
-        view.review = None;
-    } else {
-        review
-            .decisions
-            .retain(|d| unchanged.contains(&d.statement_id));
-        if review.decisions.is_empty() {
-            view.review = None;
+    for row in &prior.statements {
+        if unchanged.contains(&row.id) {
+            continue;
         }
+        match row.profile_id.as_str() {
+            "book_overview" | "technical_overview" => reset = true,
+            "business_rule"
+                if !changed.contains(&row.id)
+                    || crate::generation::business_rule_id(row)
+                        .is_none_or(|id| !changed_rules.contains(id)) =>
+            {
+                reset = true
+            }
+            _ => {}
+        }
+    }
+    // A manual revision can add, delete or renumber use cases just like
+    // request_missing_use_case. The old overview decisions concern the old
+    // roster. Text-only edits and reordering do not change the roster.
+    fn roster(rows: &[Statement]) -> BTreeSet<&str> {
+        rows.iter()
+            .filter(|row| row.profile_id == "use_case")
+            .filter_map(|row| row.fields.as_ref()?.get("useCaseId").map(String::as_str))
+            .collect()
+    }
+    if !reset && (!changed_rules.is_empty() || roster(&prior.statements) != roster(next)) {
+        for row in next {
+            if matches!(
+                row.profile_id.as_str(),
+                "book_overview" | "technical_overview"
+            ) {
+                unchanged.remove(&row.id);
+            }
+        }
+    }
+    if !changed_rules.is_empty() && !reset {
+        // Old books with missing/implicit mappings cannot prove independence.
+        // Check both sides: a simultaneous removal of the last link is not proof
+        // that all the other approved cases became independent.
+        for rows in [prior.statements.as_slice(), next] {
+            let mut represented = BTreeSet::new();
+            for row in rows.iter().filter(|row| row.profile_id == "use_case") {
+                if crate::generation::case_rule_ids(row).next().is_none() {
+                    reset = true;
+                }
+                for rule in crate::generation::case_rule_ids(row) {
+                    if changed_rules.contains(rule) {
+                        represented.insert(rule);
+                        unchanged.remove(&row.id);
+                    }
+                }
+            }
+            if represented != changed_rules {
+                reset = true;
+            }
+        }
+    }
+    review
+        .decisions
+        .retain(|d| !reset && unchanged.contains(&d.statement_id));
+    if review.decisions.is_empty() {
+        view.review = None;
     }
     Ok(())
 }
@@ -294,27 +384,46 @@ impl Repository {
             draft: None,
             review: None,
             recovery: None,
+            pending_supplement: None,
             file_dispositions: Vec::new(),
         };
         Ok((path, view))
     }
 
-    fn latest_event(dir: &PathBuf, base: &Workflow) -> Result<Option<Event>> {
+    // A partial restore may contain the requested event but lack an earlier
+    // revision. Use the same continuity check for explicit reads and appends;
+    // inspect directory entries, not all the potentially large draft bodies.
+    fn workflow_tip(dir: &Path) -> Result<u64> {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(_) => return Err(Error::Unavailable),
         };
         let mut highest = 0;
+        let mut count = 0;
         for entry in entries {
-            let name = entry.map_err(|_| Error::Unavailable)?.file_name();
-            if let Some(n) = name.to_str().and_then(|s| s.parse::<u64>().ok()) {
+            let entry = entry.map_err(|_| Error::Unavailable)?;
+            let name = entry.file_name();
+            if let Some(text) = name.to_str()
+                && let Ok(n) = text.parse::<u64>()
+            {
+                if text.starts_with(['+', '0'])
+                    || !entry.file_type().map_err(|_| Error::Unavailable)?.is_file()
+                {
+                    return Err(Error::Unavailable);
+                }
                 highest = highest.max(n);
+                count += 1;
             }
         }
-        if highest > MAX_REV {
+        if highest > MAX_REV || highest != count {
             return Err(Error::Unavailable);
         }
+        Ok(highest)
+    }
+
+    fn latest_event(dir: &Path, base: &Workflow) -> Result<Option<Event>> {
+        let highest = Self::workflow_tip(dir)?;
         if highest == 0 {
             return Ok(None);
         }
@@ -342,7 +451,7 @@ impl Repository {
         if revision == 0 {
             return Ok(base);
         }
-        if revision > MAX_REV {
+        if revision > MAX_REV || revision > Self::workflow_tip(&dir)? {
             return Err(Error::Missing);
         }
         Ok(Self::workflow_event(&dir, &base, revision)?.view)
@@ -363,19 +472,17 @@ impl Repository {
         let revision = latest.as_ref().map_or(0, |e| e.view.revision);
         // Every write occupies an immutable revision. No lock is held during source verification.
         // The atomic create of the next revision is the compare-and-set across HTTP/MCP processes.
-        for i in (1..=revision).rev() {
-            let e = if let Some(e) = latest.as_ref().filter(|e| e.view.revision == i) {
-                e.clone()
-            } else {
-                Self::workflow_event(&dir, &base, i)?
-            };
-            if e.idempotency_key == key {
-                return if e.request_hash == request_hash {
-                    Ok(e)
-                } else {
-                    Err(Error::Conflict)
-                };
+        let (index, found) = history::PendingIndex::lookup(&dir, &base, latest.as_ref(), key)?;
+        if let Some(n) = found {
+            let previous = Self::workflow_event(&dir, &base, n)?;
+            if previous.idempotency_key != key {
+                return Err(Error::Unavailable);
             }
+            return if previous.request_hash == request_hash {
+                Ok(previous)
+            } else {
+                Err(Error::Conflict)
+            };
         }
         if revision != expected || expected >= MAX_REV {
             return Err(Error::Conflict);
@@ -384,6 +491,7 @@ impl Repository {
         view.revision += 1;
         let secret = change(&mut view, old_secret.as_deref())?;
         let mut event = Event {
+            key_index: index.seal(&dir, &view, key),
             view,
             idempotency_key: key.to_owned(),
             request_hash,
@@ -717,6 +825,25 @@ impl Repository {
                             crate::generation::MAX_BOOK_QUOTES,
                         )?;
                     } else {
+                        // A managed Run has a frozen scope even before the first
+                        // generation plan is started. A manual draft cannot widen it.
+                        if managed {
+                            let allowed: BTreeSet<_> = self
+                                .run_snapshot(project, id)?
+                                .files
+                                .into_iter()
+                                .map(|f| f.source_id)
+                                .collect();
+                            if statements
+                                .iter()
+                                .flat_map(|s| &s.source_refs)
+                                .any(|r| !allowed.contains(&r.source_id))
+                            {
+                                return Err(Error::Invalid(
+                                    "指定範囲外の根拠は設計書に追加できません",
+                                ));
+                            }
+                        }
                         self.validate_statements(project, &view.snapshot_id, statements)?;
                     }
                     if managed && origin == Origin::Generated {
@@ -724,6 +851,7 @@ impl Repository {
                     } else {
                         view.review = None;
                     }
+                    view.pending_supplement = None;
                     view.file_dispositions.clear();
                     view.draft = Some(Draft {
                         draft_id: digest(format!(
@@ -890,6 +1018,11 @@ impl Repository {
                                 || status.profile_id == "use_case")
                         {
                             policy.validate(status)?;
+                            if let Some(issue) = status.fields.as_ref().and_then(|fields| {
+                                crate::quality::recovery_gap(&status.profile_id, fields)
+                            }) {
+                                return Err(Error::Invalid(issue.action));
+                            }
                         }
                         optional_text(&d.reason, 1500)?;
                         optional_text(&d.next_owner, 200)?;
@@ -976,6 +1109,80 @@ impl Repository {
             .view)
     }
 
+    /// Human-authorized expansion inside the existing scope. The stub is
+    /// *unresolved*: only the existing lease + repair endpoint can replace it,
+    /// and a new human review is required before handoff.
+    pub fn request_missing_use_case(
+        &self,
+        project: &str,
+        id: &str,
+        input: MissingUseCase,
+    ) -> Result<Workflow> {
+        check_text(&input.reason, 1500)?;
+        check_text(&input.reviewer, 200)?;
+        let request_hash = hash_input("missing-use-case", &input)?;
+        let statement_id = format!("missing-{}", &request_hash[..32]);
+        let placeholder = Statement {
+            id: statement_id.clone(),
+            profile_id: "use_case".into(),
+            section_id: "main".into(),
+            text: "業務一覧から追加調査を依頼。処理と根拠は未確認。".into(),
+            status: Status::Unresolved,
+            reason: Some(input.reason.clone()),
+            source_refs: vec![],
+            claim_evidence: BTreeMap::new(),
+            fields: Some(BTreeMap::from([
+                ("useCaseId".into(), input.use_case_id.clone()),
+                ("title".into(), format!("追加調査：{}", input.use_case_id)),
+            ])),
+        };
+        crate::generation::validate_use_cases(std::slice::from_ref(&placeholder))?;
+        let plan = self.generation(project, id)?;
+        if plan.workflow_revision.is_none()
+            || !plan.planned_profiles.iter().any(|p| p == "use_case")
+        {
+            return Err(Error::Conflict);
+        }
+        self.generation_decision(project, id, input.expected_revision, &input.idempotency_key,
+            &("missing-use-case", &input), |view| {
+                if view.review.as_ref().is_some_and(|r|r.reviewer!=input.reviewer) {
+                    return Err(Error::Invalid("追加調査は保存済みの確認者名で依頼してください"));
+                }
+                let draft = view.draft.as_mut().ok_or(Error::Conflict)?;
+                draft.statements.push(placeholder);
+                self.check_book_revision_scope(project, id, &view.snapshot_id, &draft.statements)?;
+                self.validate_statements_with_limits(project, &view.snapshot_id,&draft.statements,
+                    crate::generation::MAX_BOOK_ROWS, crate::generation::MAX_BOOK_QUOTES)?;
+                draft.draft_id = digest(format!("genzu.supplement.v1\0{project}\0{id}\0{request_hash}"));
+                let review = view.review.get_or_insert_with(||Review {
+                    reviewer: input.reviewer.clone(), decisions: vec![]
+                });
+                // The old summaries described fewer use cases. Retain their text
+                // but not the old approvals. Do not discard unrelated decisions.
+                let overviews: BTreeSet<_>=draft.statements.iter()
+                    .filter(|s|matches!(s.profile_id.as_str(),"book_overview"|"technical_overview"))
+                    .map(|s|&s.id).collect();
+                review.decisions.retain(|d|!overviews.contains(&d.statement_id));
+                view.pending_supplement=Some(statement_id.clone());
+                view.file_dispositions.clear();
+                review.decisions.push(Decision {
+                    statement_id,decision: DecisionKind::Deferred,reason: Some(input.reason.clone()),
+                    next_owner: Some("担当 Agent".into()),next_action:Some("元の固定版で業務・技術の両面を調査し、根拠と一緒に同じ用例 ID へ提出する。".into()),
+                });
+                view.state = State::ScopeFrozen;
+                view.lease_until = None;
+                Ok(())
+            })?;
+        self.workflow_at(
+            project,
+            id,
+            input
+                .expected_revision
+                .checked_add(1)
+                .ok_or(Error::Conflict)?,
+        )
+    }
+
     pub fn end_or_reopen(
         &self,
         project: &str,
@@ -1036,6 +1243,100 @@ impl Repository {
 mod tests {
     use super::*;
     use crate::{Import, InputFile};
+
+    #[test]
+    fn shared_rule_edit_uses_both_dependency_maps_and_falls_back_when_ambiguous() {
+        let row = |id: &str, profile: &str, links: &[(&str, &str)]| Statement {
+            id: id.into(),
+            profile_id: profile.into(),
+            section_id: "main".into(),
+            text: "原文と照合済み".into(),
+            status: Status::Observed,
+            reason: None,
+            source_refs: vec![],
+            claim_evidence: BTreeMap::new(),
+            fields: Some(links.iter().map(|&(k, v)| (k.into(), v.into())).collect()),
+        };
+        let rows = vec![
+            row(
+                "a",
+                "business_rule",
+                &[("ruleId", "BR-A"), ("scope", "申請")],
+            ),
+            row(
+                "b",
+                "business_rule",
+                &[("ruleId", "BR-B"), ("scope", "照会")],
+            ),
+            row("one", "use_case", &[("ruleIds", "BR-A")]),
+            row("both", "use_case", &[("ruleIds", "BR-B, BR-A")]),
+            row("two", "use_case", &[("ruleIds", "BR-B")]),
+            row("business", "book_overview", &[]),
+            row("technical", "technical_overview", &[]),
+            row("source", "implementation_map", &[]),
+        ];
+        let review = Review {
+            reviewer: "担当者".into(),
+            decisions: rows
+                .iter()
+                .map(|r| Decision {
+                    statement_id: r.id.clone(),
+                    decision: DecisionKind::Confirmed,
+                    reason: None,
+                    next_action: None,
+                    next_owner: None,
+                })
+                .collect(),
+        };
+        let view = Workflow {
+            run_id: "run".into(),
+            snapshot_id: "snap".into(),
+            revision: 3,
+            state: State::ScopeFrozen,
+            draft: Some(Draft {
+                draft_id: "d".into(),
+                origin: Origin::Generated,
+                statements: rows.clone(),
+            }),
+            review: Some(review),
+            lease_until: None,
+            recovery: None,
+            pending_supplement: None,
+            file_dispositions: vec![],
+        };
+        let kept = |old: &Workflow, new: &[Statement]| {
+            let mut copy = old.clone();
+            carry_unchanged_decisions(&mut copy, new).unwrap();
+            copy.review
+                .into_iter()
+                .flat_map(|review| review.decisions)
+                .map(|d| d.statement_id)
+                .collect::<Vec<_>>()
+        };
+        let mut revised = rows.clone();
+        revised[0].text = "差戻し条件を追加".into();
+        assert_eq!(kept(&view, &revised), ["b", "two", "source"]);
+        let mut incomplete = revised.clone();
+        incomplete[4].fields = None;
+        assert!(kept(&view, &incomplete).is_empty());
+        let mut legacy = view.clone();
+        legacy.draft.as_mut().unwrap().statements[4].fields = None;
+        assert!(kept(&legacy, &revised).is_empty());
+        assert!(kept(&view, &revised[1..]).is_empty());
+        revised[0]
+            .fields
+            .as_mut()
+            .unwrap()
+            .insert("scope".into(), "全業務".into());
+        assert!(kept(&view, &revised).is_empty());
+        let mut focused = view;
+        focused.pending_supplement = Some("one".into());
+        for d in &mut focused.review.as_mut().unwrap().decisions {
+            d.decision = DecisionKind::Deferred;
+        }
+        assert_eq!(focused.repair_target_ids(), ["one"]);
+        assert!(merge_agent_repairs(&focused, &[rows[4].clone()]).is_err());
+    }
 
     #[test]
     fn only_paired_cases_expand_citations_and_all_quotes_still_require_verification() {

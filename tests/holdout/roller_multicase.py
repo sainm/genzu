@@ -8,7 +8,7 @@ import time
 from zipfile import ZipFile
 
 from prepare import PINS, source_manifest
-from replay import HERE, check, digest, mcp, server, write
+from replay import HERE, check, check_recorded_contract, digest, mcp, server, write
 from roller_cases import (BUSINESS, CASES, EVIDENCE, REPAIRED_FAILURE, RETRY, REVIEW,
                           RULE, RULE_ID, SCHEDULE, TECHNICAL)
 
@@ -129,6 +129,9 @@ def validate_limited(raw, flow, selected):
 
 
 def run(binary, source, dest):
+    check_recorded_contract(((dict(fields, useCaseId=uc),
+        {key: value[1] for key, value in fields.items() if isinstance(value, tuple)})
+        for uc, fields in CASES.items()), delivery=True)
     files, scope = source_manifest('roller', source)
     texts = {k: (source / k).read_bytes().decode() for k in files}
     check(all(digest(s.encode()) == files[k] for k, s in texts.items()), 'Source changed')

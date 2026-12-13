@@ -150,6 +150,8 @@ struct Method {
     span: Option<Span>,
     route: Option<(String, String)>,
     batch: Option<&'static str>,
+    // A factory defines a job to review, not a call path or a scheduled execution.
+    job_factory: bool,
     declaration: Option<Span>,
     view: Option<String>,
     calls: Vec<(Option<String>, String)>,
@@ -292,6 +294,9 @@ fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
     ) && parents
         .windows(2)
         .any(|w| matches!(w[0].text.as_str(), "implements" | ",") && w[1].text == "Tasklet");
+    let spring_job = imported(&imports, "org.springframework.context.annotation.Bean")
+        && (imported(&imports, "org.springframework.batch.core.Job")
+            || imported(&imports, "org.springframework.batch.core.job.Job"));
     let runner = imported(&imports, "org.springframework.boot.CommandLineRunner")
         && parents.windows(2).any(|w| {
             matches!(w[0].text.as_str(), "implements" | ",") && w[1].text == "CommandLineRunner"
@@ -501,6 +506,9 @@ fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
             span: Span::new(&t[from], &t[end]),
             route,
             batch,
+            job_factory: spring_job
+                && annotated(annotations, "Bean")
+                && matches!(annotations, [.., prev, ty] if prev.text != "." && ty.text == "Job"),
             declaration: Span::new(&t[from], &t[open - 1]),
             view,
             calls,
@@ -509,6 +517,61 @@ fn parse_java(file: &FileMeta, source: &str) -> Option<Java> {
         });
     }
     Some(java)
+}
+
+// Use the same declarations as the trace graph, without its display
+// limits. Additional lexical listener candidates always need human review.
+pub(super) fn batch_declarations(
+    file: &FileMeta,
+    source: &str,
+    mut emit: impl FnMut(usize, usize, &str, &str),
+) {
+    if ![
+        "Scheduled",
+        "CommandLineRunner",
+        "org.springframework.batch.core",
+        "Tasklet",
+        "KafkaListener",
+        "RabbitListener",
+        "JmsListener",
+    ]
+    .iter()
+    .any(|name| source.contains(name))
+    {
+        return;
+    }
+    let mut scheduled_spans = BTreeSet::new();
+    if let Some(java) = parse_java(file, source) {
+        for m in &java.methods {
+            let entry = m.batch.or(m.job_factory.then_some("@Bean Job"));
+            if let (Some(batch), Some(span)) = (entry, m.declaration.as_ref()) {
+                if batch == "@Scheduled" {
+                    scheduled_spans.extend(span.first..=span.last);
+                }
+                emit(
+                    span.first,
+                    span.last,
+                    "java_batch_entry",
+                    &format!("{batch} — {}#{}", java.name, m.name),
+                );
+            }
+        }
+    }
+    if let Some(t) = tokens(source) {
+        for (i, token) in t.iter().enumerate().filter(|(_, v)| v.text == "@") {
+            let mut j = i + 1;
+            while sym(&t, j + 1, ".") {
+                j += 2;
+            }
+            let Some(name) = t.get(j) else { continue };
+            let kind = match name.text.as_str() {
+                "Scheduled" if !scheduled_spans.contains(&token.line) => "java_batch_entry",
+                "KafkaListener" | "RabbitListener" | "JmsListener" => "message_listener",
+                _ => continue,
+            };
+            emit(token.line, name.end, kind, &format!("@{}", name.text));
+        }
+    }
 }
 
 fn request_params(args: &[Token]) -> Vec<(Span, String)> {

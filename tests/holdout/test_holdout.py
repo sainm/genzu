@@ -11,10 +11,22 @@ from zipfile import ZipFile
 
 from prepare import selected, source_manifest
 from reader import session
-from replay import validate_zip
+from replay import check_recorded_contract, validate_zip
 
 
 class Holdout(unittest.TestCase):
+    def test_prior_contract_is_not_a_successful_replay(self):
+        uc = dict(useCaseId='UC-RELEASE')
+        with self.assertRaises(SystemExit) as stopped:
+            check_recorded_contract([(uc, {})], delivery=True)
+        report = json.loads(str(stopped.exception))
+        self.assertFalse(report['replayed'])
+        self.assertEqual(report['status'], 'prior_contract')
+        self.assertEqual(report['missing']['UC-RELEASE'],
+                         ['claimEvidence.workflow', 'claimEvidence.entry', 'claimEvidence.processing', 'writeOutcome'])
+        self.assertEqual(report['semanticAcceptance'], 'not_assessed')
+        check_recorded_contract([(uc, {'workflow': ['a'], 'entry': ['b'], 'processing': ['c']})])
+
     def test_excludes_non_production_and_rejects_unpinned_input(self):
         for path in ['src/app/component.spec.ts', 'src/testing/helper.ts', 'README.md', 'docs/index.html']:
             self.assertFalse(selected(path, 'angular'))

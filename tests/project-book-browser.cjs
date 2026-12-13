@@ -29,7 +29,7 @@ async function main() {
     let plan = null;
     let starts = 0;
     let runs = 0;
-    let snapshot;
+    let snapshot,scopedRevision;
 
     await page.route(`**${API}/runs`,async route=>{
       if (route.request().method()==='POST') {
@@ -38,6 +38,7 @@ async function main() {
         // restoration-studio test exercises the managed request and plan revision.
         const {studio,...legacy}=route.request().postDataJSON();
         assert.deepEqual(studio.sourceSetIds,['source-01']);
+        assert.equal(studio.planRevision,scopedRevision);
         return route.continue({postData:JSON.stringify(legacy)});
       }
       return route.continue();
@@ -106,9 +107,17 @@ async function main() {
     const [snapshotId]=await (await ctx.get(base+API+'/snapshots',{headers})).json();
     snapshot=await (await ctx.get(base+API+'/snapshots/'+snapshotId,{headers})).json();
     await page.getByText('資料群を絞る（指定なしは全体）',{exact:true}).click();
+    const profileResponse=page.waitForResponse(r=>r.url().endsWith('/project-profile') && r.request().method()==='POST');
     await page.getByRole('checkbox',{name:'source-01',exact:true}).check();
+    const selectedProfile=await (await profileResponse).json();
+    assert.deepEqual(selectedProfile.sourceSetIds,['source-01']);
+    assert.equal(selectedProfile.coverage.indexedCount,1);
+    assert(!selectedProfile.claims.some(c=>c.label==='Java'));
+    scopedRevision=selectedProfile.bookPlanRevision;
+    assert.match(scopedRevision,/^[a-f0-9]{64}$/);
+    await page.locator('#profile .rs-facts dd').first().getByText('1 件',{exact:true}).waitFor();
     const proposal=page.getByRole('region',{name:'推奨の設計書と作成範囲'});
-    await proposal.getByText(/提案は固定版全体/).waitFor();
+    await proposal.getByText(/選択した資料群で章を再判定/).waitFor();
     assert.match(await proposal.locator('.start-scope').innerText(),/選択した資料群：source-01/);
     assert.match(await proposal.locator('.start-scope').innerText(),/対象 1 件/);
     await page.getByRole('button',{name:'設計書一式の作成を始める',exact:true}).click();
@@ -158,10 +167,26 @@ async function main() {
     plan.units[0].status='pending';
     await book.getByText('続きの作業を受付待ち',{exact:true}).waitFor();
     await book.getByRole('link',{name:'Copilot でこの Run を開く',exact:true}).waitFor();
+    plan.nextAction='resolve_blocked_in_web';
+    plan.units[0].status='blocked';
+    plan.units[0].reason='概要の根拠がありません。';
+    await book.getByRole('button',{name:'最新の状態を取得'}).click();
+    await book.getByText('Web で留保の解消が必要です',{exact:true}).waitFor();
+    assert.equal(await book.locator('.la-launch, .la-handoff pre').count(),0);
+    await book.getByRole('button',{name:'留保の理由を確認'}).click();
+    await book.getByText(/概要の根拠がありません/).waitFor();
+    await book.getByRole('button',{name:'この担当分を再試行に戻す'}).waitFor();
+    plan.nextAction='stop_cancelled';
+    await book.getByRole('button',{name:'最新の状態を取得'}).click();
+    await book.getByText('この作業は取り消されました',{exact:true}).waitFor();
+    assert.equal(await book.locator('.la-launch, .la-handoff pre').count(),0);
+    assert.equal(await book.getByRole('button',{name:'この担当分を再試行に戻す'}).count(),0);
+    delete plan.nextAction;
     plan.phase='ready_to_assemble';
     plan.units[0].status='completed';
     plan.units[1].status='blocked';
     plan.units[1].reason='画面を特定できる資料がありません。';
+    await book.getByRole('button',{name:'最新の状態を取得'}).click();
     await book.getByText('章を受領済み・統合待ち',{exact:true}).waitFor();
     await book.getByText(/画面を特定できる資料がありません/).waitFor();
 

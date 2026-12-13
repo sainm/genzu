@@ -22,7 +22,7 @@ async function main() {
         ...(body===undefined?{}:{method:'POST',body:JSON.stringify(body)})});
       assert.equal(res.status,status,route+': '+(res.ok?'':await res.text()));
       if (!res.ok) return null;
-      if (res.headers.get('content-type')?.includes('application/zip')) return {bytes:Buffer.from(await res.arrayBuffer()),deliveryId:res.headers.get('x-genzu-delivery-id')};
+      if (res.headers.get('content-type')?.includes('application/zip')) return {bytes:Buffer.from(await res.arrayBuffer()),deliveryId:res.headers.get('x-genzu-delivery-id'),disposition:res.headers.get('content-disposition')};
       return res.json();
     }
     const make=(relativePath,text)=>({relativePath,text,sourceSetId:'app'});
@@ -36,6 +36,7 @@ async function main() {
     ];
     const snap=await http('/snapshots',{files:originalFiles,excluded:[]});
     const legacy=await http('/runs',{snapshotId:snap.snapshotId,target:'旧 Run',idempotencyKey:'legacy-studio-policy'});
+    assert.deepEqual(await http('/runs/'+legacy.runId+'/sources'),snap);
     assert.equal((await http('/runs/'+legacy.runId+'/coverage')).studioRequired,true);
     await http('/runs/'+legacy.runId+'/export?kind=handoff&revision=0',undefined,422);
     const profile=await http('/snapshots/'+snap.snapshotId+'/project-profile');
@@ -50,6 +51,10 @@ async function main() {
     assert.equal((await http('/cases/'+started.caseId)).runIds[0],started.runId);
     const plan=await http(run+'/book-plan');
     assert.deepEqual(plan.sourceSetIds,['app']);
+    // Run scope is fixed even before the generation plan starts.
+    const scoped=await http(run+'/sources');
+    assert.equal(scoped.snapshotId,snap.snapshotId);
+    assert.deepEqual(scoped.files,snap.files.filter(f=>f.sourceSetId==='app'));
     const gen=await http(run+'/generation',{sourceSetIds:[]});
     assert.ok(gen.plannedProfiles.includes('database'));
     assert.ok(!gen.plannedProfiles.includes('api_spec'));
@@ -73,24 +78,44 @@ async function main() {
     await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'studio-http',version:'1'}});
     await rpc('notifications/initialized',{},true);
     const resume=async()=>tool('genzu_resume',{snapshotId:snap.snapshotId});
-    assert.equal((await resume()).nextAction,'claim_next');
+    async function expectAction(expected) {
+      assert.equal((await resume()).nextAction,expected);
+      assert.equal((await http(run+'/generation')).nextAction,expected);
+      assert.equal((await tool('genzu_get_generation')).nextAction,expected);
+    }
+    assert.equal(gen.nextAction,'claim_next');
+    await expectAction('claim_next');
+    assert.equal((await tool('genzu_get_run')).indexedCount,5);
+    const scopedSources=await tool('genzu_list_sources');
+    assert.equal(scopedSources.indexedCount,5);
+    assert.equal(scopedSources.items.length,5);
+    assert(scopedSources.items.every(i=>i.file.sourceSetId==='app'));
+    for (const name of ['genzu_search_source','genzu_indexed_search']) {
+      const {search}=await tool(name,{query:'OtherTask'});
+      assert.equal(search.indexedCount,5);
+      assert.deepEqual(search.hits,[]);
+      const route=name==='genzu_indexed_search'?'/indexed-search':'/search';
+      assert.deepEqual(await http(run+route,{query:'OtherTask'}),search);
+    }
     assert((await rpc('tools/call',{name:'genzu_get_run',arguments:{runId:'0'.repeat(64)}})).isError);
     assert((await rpc('tools/call',{name:'genzu_list_snapshots',arguments:{}})).isError);
     assert.deepEqual((await tool('genzu_get_generation_guide')).restorationPlan,plan);
     const indexPage=await tool('genzu_read_structure',{pageSize:1,page:0});
     assert.equal(indexPage.pageSize,1);
+    assert.equal(indexPage.indexedCount,5);
     assert(indexPage.anchors.length<=1);
     assert(Array.isArray(indexPage.contextAnchors));
     const controller=snap.files.find(f=>f.relativePath.endsWith('ReleaseController.java'));
     const args={sourceId:controller.sourceId,startLine:4,endLine:4};
     const firstQuote=await tool('genzu_read_source',args);
     assert.equal(firstQuote.sourceRole,'implementation');
+    assert.deepEqual(await http(run+'/read',args),firstQuote.evidence);
     const quote={...args,evidenceId:firstQuote.evidence.evidenceId,side:'implementation'};
     const row=(id,profileId,fields)=>({id,profileId,sectionId:'main',text:'未解消の指摘があると公開を中止する。',status:'observed',sourceRefs:[quote],fields});
     const book=row('business','book_overview',{purpose:'設計書を公開する。',actors:'公開担当',workflow:'承認後に公開',rules:'指摘なし',exceptions:'指摘があれば中止'});
     const tech=row('technical','technical_overview',{architecture:'Web と DB',components:'画面と Controller',sharedServices:'指摘確認',boundaries:'トランザクションの範囲は未確認'});
-    const published=row('release','use_case',{useCaseId:'UC-PUB-01',title:'設計書の公開',businessBasis:'implementation',actors:'公開担当',workflow:'公開操作',rules:'指摘があれば止める',exceptions:'修正後に再試験',entry:'POST /publish',processing:'指摘確認後に公開判定',data:'公開データ',transaction:'原文からは確認できない',failure:'ブロック応答',regression:'指摘がある場合の回帰'});
-    const claimKeys=['rules','exceptions','data','transaction','failure'];
+    const published=row('release','use_case',{useCaseId:'UC-PUB-01',title:'設計書の公開',businessBasis:'implementation',writeOutcome:'read_only',actors:'公開担当',workflow:'公開操作',rules:'指摘があれば止める',exceptions:'修正後に再試験',entry:'POST /publish',processing:'指摘確認後に公開判定',data:'公開データ',transaction:'原文からは確認できない',failure:'ブロック応答',regression:'指摘がある場合の回帰'});
+    const claimKeys=['workflow','entry','processing','writeOutcome','rules','exceptions','data','transaction','failure'];
     published.claimEvidence=Object.fromEntries(claimKeys.map(k=>[k,[quote.evidenceId]]));
     const pending={id:'retake',profileId:'use_case',sectionId:'main',text:'再試験条件は不足。',status:'unresolved',reason:'再試験の定義が未取得',sourceRefs:[],fields:{useCaseId:'UC-RETEST',title:'再試験'}};
     const cycle=snap.files.find(f=>f.relativePath.endsWith('NightlyCycle.java'));
@@ -110,17 +135,34 @@ async function main() {
       assert.equal(res.isError,true,JSON.stringify(res));
       assert.equal(res.structuredContent.code,code,JSON.stringify(res));
     };
+    await http(run+'/read',{sourceId:outside.sourceId,startLine:1,endLine:1},404);
+    await http(run+'/indexed-search',{query:'OtherTask',sourceSetId:'outside'},422);
+    await reject('genzu_read_source',{sourceId:outside.sourceId,startLine:1,endLine:1},'not_found');
+    await reject('genzu_indexed_search',{query:'OtherTask',sourceSetId:'outside'},'invalid_request');
     let amendment;
     let added;
     let earlier;
     const implementation={...row('map','implementation_map',undefined),sectionId:'構成'};
-    for (let i=0; i<gen.units.length+3; ++i) {
+    let testedBlockedSummary=false;
+    for (let i=0; i<gen.units.length+4; ++i) {
       const claim=await tool('genzu_claim_generation_unit');
-      if(claim.unit)assert.equal((await resume()).nextAction,'wait_for_lease');
+      if(claim.unit)await expectAction('wait_for_lease');
       const u=claim.unit;
       const core={unitId:u.unitId,leaseId:claim.leaseId};
       assert(u);
       if (!earlier && u.profileId==='implementation_map' && u.sectionId==='構成') earlier=u.unitId;
+      if (!testedBlockedSummary && u.profileId==='book_overview') {
+        // Later pending chapters are not eligible when the required first
+        // summary is blocked. Both clients must point back to the same Run.
+        const paused=await tool('genzu_complete_generation_unit',{result:{...core,blockedReason:'業務概要の根拠を再確認します。'}});
+        assert(paused.units.some(x=>x.profileId==='technical_overview'&&x.status==='pending'));
+        await expectAction('resolve_blocked_in_web');
+        assert.equal((await tool('genzu_claim_generation_unit')).unit,null);
+        await tool('genzu_retry_generation_unit',{unitId:u.unitId,expectedRevision:paused.startRevision});
+        await expectAction('claim_next');
+        testedBlockedSummary=true;
+        continue;
+      }
       if (!amendment && u.profileId==='technical_overview') {
         const add='genzu_add_generation_chapter';
         amendment={...core,expectedRevision:1,idempotencyKey:'discover-archive',profileId:'batch',
@@ -179,6 +221,7 @@ async function main() {
         const claims=published.claimEvidence;
         for (const attempt of [
           {...published,claimEvidence:{}},
+          ...['entry','workflow','processing','writeOutcome'].map(k=>({...published,claimEvidence:{...claims,[k]:undefined}})),
           {...published,claimEvidence:{...claims,transaction:[]}},
           {...published,claimEvidence:{...claims,transaction:[spoof.evidenceId]}},
           {...published,claimEvidence:{...claims,transaction:[quote.evidenceId,quote.evidenceId]}},
@@ -197,9 +240,10 @@ async function main() {
       if (statements) await tool('genzu_complete_generation_unit',{result:{...core,statements}});
       else await tool('genzu_complete_generation_unit',{result:{...core,blockedReason:'テスト上の未確認を残します。'}});
     }
-    assert.equal((await resume()).nextAction,'assemble');
+    assert(testedBlockedSummary);
+    await expectAction('assemble');
     const {workflow}=await tool('genzu_assemble_generation');
-    assert.equal((await resume()).nextAction,'return_to_web');
+    await expectAction('return_to_web');
     await reject('genzu_get_run',{offset:1,expectedRevision:workflow.revision+1},'conflict');
     const rowCoverage=(await http(run+'/coverage')).rows.find(r=>r.useCaseId==='UC-PUB-01');
     assert.equal(rowCoverage.sourceRoles[quote.evidenceId],'implementation');
@@ -218,10 +262,26 @@ async function main() {
     const inputEval={mode:'live',client:'synthetic-test',model:'mock-only',traceSha256:'1'.repeat(64),
       revision:workflow.revision,useCaseId:'UC-PUB-01',rubric:{name:'テスト専用',checks:[{id:'branch',label:'公開時の判定',fields:['rules'],
       allOf:[['指摘']],proofs:[{path:'ReleaseController.java',contains:'hasOpenFinding()'}]}]}};
+    // The Web form already prohibits a zero-byte execution log. The HTTP path
+    // must not turn its digest into a "live" human-reviewable record either.
+    const emptyTrace=require('node:crypto').createHash('sha256').digest('hex');
+    await http(evalUrl,{...inputEval,traceSha256:emptyTrace},422);
+    assert.deepEqual((await http(evalUrl)).history,[]);
     const grading=await http(evalUrl,inputEval);
     assert.equal(grading.semanticAcceptance,'pending_review');
     assert.equal(grading.checks[0].proofs[0].matchLine,4);
     const review={evaluationId:grading.evaluationId,reviewer:'テスト専用',traceVerified:true,decisions:{branch:{accepted:false,reason:'モデル受入には使用しない'}}};
+    // Reconstruct a pre-upgrade pending record in this isolated fixture.
+    // Keep it readable, but do not issue a new judgment against the empty log.
+    const old={...grading,traceSha256:emptyTrace};
+    const hash=data=>require('node:crypto').createHash('sha256').update(JSON.stringify(data)).digest('hex');
+    old.evaluationId=hash(['genzu.evaluation.1',old.runId,old.snapshotId,old.initialRevision,old.revision,old.useCaseId,
+      old.draftSha256,old.rubricSha256,old.client,old.model,old.mode,emptyTrace]);
+    delete old.recordId;
+    old.recordId=hash(old);
+    await writeFile(path.join(tmp,'data','workspace','evaluations',old.runId,old.recordId),JSON.stringify(old),{flag:'wx'});
+    await http(evalUrl,{recordId:old.recordId,revision:old.revision,review:{...review,evaluationId:old.evaluationId}},422);
+    assert.deepEqual((await http(evalUrl)).history.find(r=>r.recordId===old.recordId),old);
     await http(evalUrl,{...inputEval,review:{...review,traceVerified:false}},422);
     await http(evalUrl,{...inputEval,model:'other',review},409);
     assert.equal((await http(evalUrl,{...inputEval,review})).semanticAcceptance,'rejected');
@@ -266,13 +326,15 @@ async function main() {
     await http(run+'/deliveries/limited',{revision:revis,useCaseIds:['UC-RETEST']},422);
     const limited=await http(run+'/deliveries/limited',{revision:revis,useCaseIds:['UC-PUB-01']});
     assert(limited.deliveryId);
+    assert.equal(limited.disposition,'attachment; filename=genzu-limited-'+started.runId.slice(0,12)+'-r'+revis+'-'+limited.deliveryId.slice(0,12)+'.zip');
+    assert.deepEqual((await http(run+'/deliveries'))[0].useCaseIds,['UC-PUB-01']);
     const zip=path.join(tmp,'limited.zip');
     await writeFile(zip,limited.bytes);
     const manifest=JSON.parse(execFileSync('python3',['-c','import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("delivery-manifest.json"))',zip],{encoding:'utf8'}));
     assert.equal(manifest.outputKind,'limited');
     assert(!zipRead(zip,'technical-design.md').includes('公開記録の保管処理'));
     assert(!zipRead(zip,'source-register.csv').includes('NightlyCycle.java'));
-    assert.match(zipRead(zip,'evidence.csv'),/data,exceptions,failure,rules,transaction/);
+    assert.match(zipRead(zip,'evidence.csv'),/data,entry,exceptions,failure,processing,rules,transaction,workflow,writeOutcome/);
     assert.match(zipRead(zip,'technical-design.md'),/対象項目：.*トランザクション・ロック/);
     assert.match(zipRead(zip,'business-spec.md'),/対象項目：.*業務判断/);
     assert.equal((await http(run+'/deliveries'))[0].sha256.length,64);
@@ -323,7 +385,7 @@ async function main() {
       ]});
       opened=await http(run+'/reopen',{expectedRevision:recorded.revision,idempotencyKey:'reopen-active'});
     }
-    assert.equal((await resume()).nextAction,'repair_only');
+    await expectAction('repair_only');
     const repairGuide=(await tool('genzu_get_generation_guide')).revisionRepair;
     assert.deepEqual(repairGuide.statementIds,[remains.id]);
     const attempt=await tool('genzu_claim_run',{change:{expectedRevision:opened.revision,idempotencyKey:'repair-claim'}});
@@ -367,6 +429,24 @@ async function main() {
     assert.equal(impacts.changes.deleted,1);
     assert.equal(impacts.modules,2);
     assert(impacts.items.some(i=>i.path.endsWith('CartController.java')&&i.kind==='dependent'&&i.via.endsWith('CartService.java')));
+    // An exclusion receipt is positive evidence of a path, not a deletion.
+    const dao=javaChain.at(-1);
+    const withoutDao=javaChain.slice(0,-1);
+    const partial=await nextRun((await http('/snapshots',{files:withoutDao,
+      excluded:[{sourceSetId:'app',relativePath:dao.relativePath,reason:'too_large'}]})).snapshotId,'chain-partial');
+    const compare=(now,old)=>http(now+'/investigation?view=changes&baseRunId='+old.split('/').pop());
+    const missing=await compare(partial,v1);
+    assert.equal(missing.changes.deleted,undefined,'excluded path is still present');
+    assert.equal(missing.changes.not_indexed,1);
+    assert.equal(missing.partial,true);
+    assert(missing.items.some(i=>i.path.endsWith('CartController.java')&&i.kind==='dependent'));
+    const restored=await compare(v1,partial);
+    assert.equal(restored.changes.added,undefined,'indexing a previously excluded file is not creation');
+    assert.equal(restored.changes.newly_indexed,1);
+    assert.equal((await compare(v1,v2)).changes.added,1,'an actual addition remains distinct');
+    const oldFormat=await nextRun((await http('/snapshots',{files:withoutDao})).snapshotId,'chain-no-receipt');
+    assert.equal((await compare(v1,oldFormat)).changes.coverage_unknown,1);
+    assert.equal((await compare(oldFormat,v1)).changes.coverage_unknown,1);
     if(process.env.CHROMIUM_BIN){
       const {chromium}=require('playwright');
       browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN});
@@ -388,6 +468,7 @@ async function main() {
     }
     const historic=await http(run+'/deliveries/'+limited.deliveryId+'/download');
     assert.deepEqual(historic.bytes,limited.bytes);
+    assert.equal(historic.disposition,limited.disposition);
     console.log('Passed: managed plan amendments, same-Run synthesis, draft chapter, partial review, scoped ZIP, durable re-download.');
   } finally {
     await browser?.close();

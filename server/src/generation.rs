@@ -133,6 +133,9 @@ pub struct GenerationUnit {
     pub source_ids: Vec<String>,
     pub source_paths: Vec<String>,
     pub attempts: u32,
+    /// Explicit restarts survive resetting the per-lease attempt budget.
+    #[serde(default)]
+    pub retry_count: u32,
     pub statement_count: usize,
     pub reason: Option<String>,
     pub lease_until: Option<u64>,
@@ -146,6 +149,8 @@ pub struct GenerationView {
     pub run_id: String,
     pub snapshot_id: String,
     pub phase: Phase,
+    /// Evaluated against the complete queue before MCP pagination.
+    pub next_action: &'static str,
     pub units: Vec<GenerationUnit>,
     pub scope: Scope,
     pub planned_profiles: Vec<String>,
@@ -156,6 +161,34 @@ pub struct GenerationView {
     pub uncovered_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_control: Option<GenerationReview>,
+}
+
+/// A single decision table for Web progress and MCP resume. A closing chapter
+/// may be blocked even while later chapters remain pending and the phase
+/// still reads "in_progress". Never infer claimability from that phase alone.
+fn queue_action(phase: Phase, units: &[GenerationUnit]) -> &'static str {
+    match phase {
+        Phase::Assembled => "return_to_web",
+        Phase::ReadyToAssemble => "assemble",
+        _ if units.iter().any(|u| u.status == UnitStatus::Leased) => "wait_for_lease",
+        _ if claimable_unit(units.iter()).is_some() => "claim_next",
+        _ => "resolve_blocked_in_web",
+    }
+}
+
+pub fn resume_action(w: &Workflow, plan: Option<&GenerationView>) -> Result<&'static str> {
+    let t = now()?;
+    Ok(match w.state {
+        State::Cancelled => "stop_cancelled",
+        State::Reviewed | State::ReviewReady => "return_to_web",
+        _ if w.lease_until.is_some_and(|until| until > t)
+            || plan.is_some_and(|g| g.units.iter().any(|u| u.status == UnitStatus::Leased)) =>
+        {
+            "wait_for_lease"
+        }
+        _ if !w.repair_target_ids().is_empty() => "repair_only",
+        _ => plan.map_or("check_plan_in_web", |g| queue_action(g.phase, &g.units)),
+    })
 }
 
 impl GenerationView {
@@ -459,6 +492,7 @@ impl Book {
             run_id: self.run_id.clone(),
             snapshot_id: self.snapshot_id.clone(),
             phase,
+            next_action: queue_action(phase, &units),
             units,
             scope: self.scope.clone(),
             planned_profiles,
@@ -683,6 +717,7 @@ fn make_unit(index: usize, profile: &Profile, files: &[&FileMeta], title: String
                 .map(|f| format!("{}/{}", f.source_set_id, f.relative_path))
                 .collect(),
             attempts: 0,
+            retry_count: 0,
             statement_count: 0,
             reason: None,
             lease_until: None,
@@ -699,8 +734,14 @@ impl Repository {
         self.run(project, id)?;
         let dir = self.project(project)?.join("generation");
         let path = dir.join(format!("{id}.sqlite3"));
-        if !create && !path.is_file() {
-            return Err(Error::Missing);
+        if !create {
+            // Only a genuinely absent book means "legacy, unplanned".
+            // An unreadable or invalid store must not widen a Run's scope.
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::Missing),
+                _ => return Err(Error::Unavailable),
+            }
         }
         if create {
             fs::create_dir_all(&dir).map_err(|_| Error::Unavailable)?;
@@ -740,6 +781,29 @@ impl Repository {
         )
         .map(|_| ())
         .map_err(db_error)
+    }
+
+    /// A managed plan freezes scope even *before* generation starts. Only a
+    /// legacy Run without a generation book may default to the whole Snapshot.
+    pub(crate) fn run_source_sets(
+        &self,
+        project: &str,
+        id: &str,
+    ) -> Result<Option<BTreeSet<String>>> {
+        if let Some(plan) = self.frozen_plan(project, id)? {
+            return Ok(Some(plan.source_set_ids.into_iter().collect()));
+        }
+        let run = self.run(project, id)?;
+        if run.case_id.is_some() || run.book_plan_revision.is_some() {
+            return Err(Error::Unavailable);
+        }
+        let conn = match self.generation_db(project, id, false) {
+            Ok(conn) => conn,
+            Err(Error::Missing) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let book = self.read_book(&conn, project, id)?;
+        Ok(Some(book.scope.source_set_ids.into_iter().collect()))
     }
 
     pub fn generation(&self, project: &str, id: &str) -> Result<GenerationView> {
@@ -898,9 +962,15 @@ impl Repository {
             section: "main",
         };
         let mut units = Vec::new();
-        let modules = crate::project_profile::module_paths(&snap.files);
-        let split_modules =
-            selected.len() > 500 && modules.values().collect::<BTreeSet<_>>().len() <= 128;
+        let modules = crate::project_profile::module_paths(selected.iter().copied());
+        // Reserve each remaining profile's minimum batch count plus the three
+        // closing units. Only fold neighbouring modules when strict separation
+        // would actually exceed the bounded work plan, not the UI display limit.
+        let minimum: usize = groups
+            .values()
+            .map(|g| g.len().div_ceil(FILES_PER_UNIT))
+            .sum();
+        let mut spare = MAX_UNITS.saturating_sub(minimum + DUAL_PROFILES.len());
         for (key, profile) in PROFILES
             .iter()
             .map(|p| (p.id, p))
@@ -911,25 +981,40 @@ impl Repository {
             };
             let mut buckets = BTreeMap::<&str, Vec<&FileMeta>>::new();
             for f in files {
-                let module = if split_modules {
-                    modules[&f.source_id].as_str()
-                } else {
-                    ""
-                };
-                buckets.entry(module).or_default().push(f)
+                buckets.entry(&modules[&f.source_id]).or_default().push(f);
             }
-            for (module, items) in buckets {
-                for (i, part) in items.chunks(FILES_PER_UNIT).enumerate() {
-                    let label = if module.is_empty() {
-                        profile.title.into()
+            let count: usize = buckets
+                .values()
+                .map(|b| b.len().div_ceil(FILES_PER_UNIT))
+                .sum();
+            let extra = count - files.len().div_ceil(FILES_PER_UNIT);
+            if extra > spare {
+                let ordered = buckets.into_values().flatten().collect::<Vec<_>>();
+                for (i, part) in ordered.chunks(FILES_PER_UNIT).enumerate() {
+                    let first = &modules[&part[0].source_id];
+                    let last = &modules[&part[part.len() - 1].source_id];
+                    let label = if first == last {
+                        first.to_owned()
                     } else {
-                        format!("{module} · {}", profile.title)
+                        format!("複数モジュール（{first} ～ {last}）")
                     };
                     units.push(make_unit(
                         units.len() + 1,
                         profile,
                         part,
-                        format!("{label} · {}", i + 1),
+                        format!("{label} · {} · {}", profile.title, i + 1),
+                    ));
+                }
+                continue;
+            }
+            spare -= extra;
+            for (module, items) in buckets {
+                for (i, part) in items.chunks(FILES_PER_UNIT).enumerate() {
+                    units.push(make_unit(
+                        units.len() + 1,
+                        profile,
+                        part,
+                        format!("{module} · {} · {}", profile.title, i + 1),
                     ));
                 }
             }
@@ -1890,6 +1975,7 @@ mod claim_queue_tests {
             source_ids: vec![],
             source_paths: vec![],
             attempts: 0,
+            retry_count: 0,
             statement_count: 0,
             reason: None,
             lease_until: None,
@@ -1905,7 +1991,12 @@ mod claim_queue_tests {
             unit("use_case", UnitStatus::Pending),
         ];
         assert_eq!(claimable_unit(units.iter()), None);
+        assert_eq!(
+            queue_action(Phase::InProgress, &units),
+            "resolve_blocked_in_web"
+        );
         units[1].status = UnitStatus::Pending;
+        assert_eq!(queue_action(Phase::InProgress, &units), "claim_next");
         assert_eq!(claimable_unit(units.iter()), Some(1));
         units[1].status = UnitStatus::Completed;
         assert_eq!(claimable_unit(units.iter()), Some(2));

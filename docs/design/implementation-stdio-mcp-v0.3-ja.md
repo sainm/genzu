@@ -9,11 +9,19 @@ Web の Run ID をローカル Agent に渡し、MCP stdio で同じ Run、固�
 | Tool | 引数 | 出力 |
 | --- | --- | --- |
 | `genzu_get_run` | runId、offset・expectedRevision（任意） | run、runPath、索引数・除外数、workflow と当該ページの記述・照合結果 |
-| `genzu_get_generation` | runId、offset（任意） | unitCount、units、nextOffset。索引が 500 件超または計画が 48 単位超の場合は 12 単位ずつ |
+| `genzu_resume` | runId、snapshotId | 次の操作（nextAction）、作業数、修正対象 ID |
+| `genzu_get_generation` | runId、offset（任意） | nextAction、unitCount、units、nextOffset。索引が 500 件超または計画が 48 単位超の場合は 12 単位ずつ |
 | `genzu_read_structure` | runId、page・pageSize・search・profile（任意） | anchors、contextAnchors、links、gaps、nextPage、analysisTruncated |
 | `genzu_list_sources` | runId、offset（任意） | 50 件ごとの索引対象・除外記録、nextOffset |
 | `genzu_search_source` | runId、query、limit（任意） | search。検索結果は位置案内であり根拠ではない |
+| `genzu_indexed_search` | runId、query、sourceSetId・pathPrefix・extension・limit・cursor（任意） | 対象件数、検索済み件数、除外・読取不能件数、一致箇所、nextCursor |
 | `genzu_read_source` | runId、sourceId、startLine、endLine | evidence。Web と同一の ID、範囲、SHA-256 |
+
+### 資料範囲と再開の判定
+
+- 案件の Run は作成時の計画に記録した資料群だけを調査する。生成開始前も同じ。旧 Run は生成計画の資料群を使い、計画のない旧 Run に限って固定版全体を参照する。資料一覧・除外記録・版管理情報・構造索引・検索・引用は、ページ分割の前に絞り込む。同名ファイルがあっても資料群をまたがない。
+- Web の `GET /runs/{id}/sources`、`POST /runs/{id}/search`、`POST /runs/{id}/indexed-search`、`POST /runs/{id}/read` は MCP と同じ範囲・同じ根拠 ID を使う。取込時の全体確認は従来の `/snapshots/{id}` 配下で行う。Run では範囲外の資料群を指定した検索は 422、範囲外の原文取得は 404。検索カーソルは別の Run で再利用できない。除外記録がない旧版の件数は引き続き不明。
+- `GET /runs/{id}/generation` と MCP は全作業の状態から同じ `nextAction` を判定する。通常は `claim_next`（作業取得）→ `wait_for_lease`（取得済み、別の担当は待つ）→ `assemble`（統合）→ `return_to_web`（人が確認）。必須章の停止で後続に進めなければ `resolve_blocked_in_web`。差戻しは `repair_only`、中止は `stop_cancelled`。生成計画がなければ `genzu_resume` は `check_plan_in_web` を返す。ページ内に未着手の章があるだけでは取得可能とは判定しない。
 
 構造索引の page は 0 から始め、同じフィルターで nextPage が null になるまで取得する。contextAnchors は当該ページの関係や未接続箇所の参照先であり、宣言の総件数に重複加算しない。従来の truncated は分割表示でも true になる。解析上限の到達は analysisTruncated で判定する。
 
@@ -57,6 +65,8 @@ node tests/workbench-mcp.cjs
 ## 固定範囲を対象とした補足調査
 
 `genzu_investigate` は runId と view（modules、logic、dependencies、tasks）を受け取り、20 件ずつ返す。次ページでは同じ条件に offset と expectedRevision を付ける。logic と dependencies は module、layer、sourceId、search で、tasks は statementId と search で絞り込める。処理候補は証拠ではない。開始行と終了行を使い `genzu_read_source` で引用を確定する。比較元の指定、調査計画への反映、受入評価は Web の操作に分離している。
+
+同じ資料群の版を比較するときは、資料群 ID と相対パスで除外記録も照合する。片方だけに索引がある場合、今回未索引（`not_indexed`）、比較元未索引（`newly_indexed`）、索引のない側の取込範囲不明（`coverage_unknown`）は追加・削除に数えない。関連する記述と参照元は再照合候補として残し、解析範囲に制約がある場合は旧版の章を再利用しない。
 
 | Run 配下の API | 用途 |
 | --- | --- |

@@ -136,6 +136,32 @@ async fn list(State(a): State<App>, Path(p): Path<String>) -> Api<Vec<String>> {
 async fn snapshot(State(a): State<App>, Path((p, id)): Path<(String, String)>) -> Api<Snapshot> {
     work(move || a.repo.snapshot(&p, &id)).await
 }
+// Whole-Snapshot endpoints remain available to the import workbench.
+// Investigations always resolve the fixed source groups on the server.
+async fn run_sources(State(a): State<App>, Path((p, id)): Path<(String, String)>) -> Api<Snapshot> {
+    work(move || a.repo.run_snapshot(&p, &id)).await
+}
+async fn run_evidence(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<ReadRequest>,
+) -> Api<Evidence> {
+    work(move || a.repo.run_evidence(&p, &id, x)).await
+}
+async fn run_search(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<SearchRequest>,
+) -> Api<Search> {
+    work(move || a.repo.run_search(&p, &id, x)).await
+}
+async fn run_indexed_search(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(req): Json<genzu::search_index::IndexedSearchRequest>,
+) -> Api<genzu::search_index::IndexedSearchPage> {
+    work(move || a.repo.run_indexed_search(&p, &id, req)).await
+}
 async fn evidence(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
@@ -181,31 +207,51 @@ async fn create_run(
     })
     .await
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProfileSelection {
+    source_set_ids: Vec<String>,
+}
+
+async fn selected_project_profile(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(selection): Json<ProfileSelection>,
+) -> Api<Value> {
+    profile_response(a, p, id, selection.source_set_ids).await
+}
+
 async fn project_profile(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
 ) -> Api<Value> {
+    profile_response(a, p, id, vec![]).await
+}
+
+async fn profile_response(a: App, p: String, id: String, selected: Vec<String>) -> Api<Value> {
     work(move || {
-        let snap = a.repo.snapshot(&p, &id)?;
-        let groups: std::collections::BTreeSet<_> = snap
-            .files
-            .iter()
-            .map(|f| f.source_set_id.clone())
-            .chain(
-                snap.excluded
-                    .iter()
-                    .flatten()
-                    .map(|f| f.source_set_id.clone()),
-            )
-            .collect();
-        let mut value = serde_json::to_value(a.repo.project_profile(&p, &id)?)
-            .map_err(|_| Error::Unavailable)?;
-        let revision = genzu::restoration::plan_hash(
-            &id,
-            &groups.into_iter().collect::<Vec<_>>(),
-            &value["plan"],
-        )?;
+        let groups = if selected.is_empty() {
+            let snap = a.repo.snapshot(&p, &id)?;
+            snap.files
+                .iter()
+                .map(|f| f.source_set_id.clone())
+                .chain(
+                    snap.excluded
+                        .iter()
+                        .flatten()
+                        .map(|f| f.source_set_id.clone()),
+                )
+                .collect::<std::collections::BTreeSet<_>>()
+        } else {
+            selected.iter().cloned().collect()
+        };
+        let mut value =
+            serde_json::to_value(a.repo.project_profile_for_groups(&p, &id, &selected)?)
+                .map_err(|_| Error::Unavailable)?;
+        let groups = groups.into_iter().collect::<Vec<_>>();
+        let revision = genzu::restoration::plan_hash(&id, &groups, &value["plan"])?;
         value["bookPlanRevision"] = json!(revision);
+        value["sourceSetIds"] = json!(groups);
         Ok(value)
     })
     .await
@@ -306,7 +352,16 @@ async fn download_issued(
     Ok(issued_zip(bytes, name, Some(receipt)))
 }
 fn issued_zip(bytes: Vec<u8>, name: &str, receipt: Option<IssuedDelivery>) -> Response {
-    let mut response = zip_response(bytes, name);
+    let issued_name = receipt.as_ref().map(|r| {
+        format!(
+            "genzu-{}-{}-r{}-{}.zip",
+            r.mode,
+            &r.run_id[..12],
+            r.revision,
+            &r.delivery_id[..12]
+        )
+    });
+    let mut response = zip_response(bytes, issued_name.as_deref().unwrap_or(name));
     if let Some(id) = receipt.and_then(|r| HeaderValue::from_str(&r.delivery_id).ok()) {
         response.headers_mut().insert("x-genzu-delivery-id", id);
     }
@@ -487,6 +542,13 @@ async fn cancel(
     Json(x): Json<Change>,
 ) -> Api<Workflow> {
     work(move || a.repo.end_or_reopen(&p, &id, x, false)).await
+}
+async fn request_missing_use_case(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(x): Json<genzu::workflow::MissingUseCase>,
+) -> Api<Workflow> {
+    work(move || a.repo.request_missing_use_case(&p, &id, x)).await
 }
 async fn reopen(
     State(a): State<App>,
@@ -701,7 +763,7 @@ async fn main() -> io::Result<()> {
         .route("/api/v1/projects/{project}/snapshots/{id}", get(snapshot))
         .route(
             "/api/v1/projects/{project}/snapshots/{id}/project-profile",
-            get(project_profile),
+            get(project_profile).post(selected_project_profile),
         )
         .route(
             "/api/v1/projects/{project}/cases",
@@ -748,6 +810,22 @@ async fn main() -> io::Result<()> {
             get(investigation),
         )
         .route("/api/v1/projects/{project}/runs/{id}", get(run))
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/sources",
+            get(run_sources),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/read",
+            post(run_evidence),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/search",
+            post(run_search),
+        )
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/indexed-search",
+            post(run_indexed_search),
+        )
         .route(
             "/api/v1/projects/{project}/runs/{id}/book-plan",
             get(book_plan),
@@ -804,6 +882,10 @@ async fn main() -> io::Result<()> {
         )
         .route("/api/v1/projects/{project}/runs/{id}/cancel", post(cancel))
         .route("/api/v1/projects/{project}/runs/{id}/reopen", post(reopen))
+        .route(
+            "/api/v1/projects/{project}/runs/{id}/missing-use-case",
+            post(request_missing_use_case),
+        )
         .route("/api/v1/projects/{project}/runs/{id}/export", get(export))
         .route(
             "/api/v1/projects/{project}/runs/{id}/graph",

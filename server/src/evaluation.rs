@@ -4,7 +4,8 @@ mod blind;
 
 use crate::{
     Error, Repository, Result, digest,
-    workflow::{Origin, Status},
+    generation::GenerationView,
+    workflow::{Draft, Origin, State, Status, Workflow},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -78,6 +79,12 @@ struct Decision {
 fn valid(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 512 && !s.contains('\0')
 }
+// The Web rejects an empty execution log before hashing it. Apply the same
+// boundary at the API and when reviewing pre-upgrade records. A non-empty
+// digest is still only a declaration: the reviewer must inspect the original.
+fn valid_trace(hash: &str) -> bool {
+    crate::hash_id(hash).is_ok() && hash != digest("")
+}
 fn check_rubric(r: &Rubric) -> Result<()> {
     let mut ids = BTreeSet::new();
     let schema = crate::handoff::author_fields("use_case");
@@ -138,7 +145,82 @@ fn match_quotes<'a>(
     }
     Ok((hits, absent))
 }
+fn draft_hash(draft: &Draft) -> String {
+    digest(json!(draft).to_string())
+}
+
+fn additional_inputs(
+    generation: &GenerationView,
+    current: &Workflow,
+    first: Option<&Draft>,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if current.recovery.is_some() {
+        reasons.push("recovery");
+    }
+    if generation
+        .units
+        .iter()
+        .any(|u| u.attempts > 1 || u.retry_count > 0)
+    {
+        reasons.push("unit_retry");
+    }
+    if generation.plan_revision > 1 {
+        reasons.push("plan_amendment");
+    }
+    if first.is_some() && matches!(current.state, State::ScopeFrozen | State::Investigating) {
+        reasons.push("reopened");
+    }
+    if let (Some(original), Some(latest)) = (first, current.draft.as_ref())
+        && original.draft_id != latest.draft_id
+    {
+        reasons.push("revised_draft");
+    }
+    reasons
+}
+
 impl Repository {
+    /// Recovery replaces the SQLite assembly pointer, not the immutable workflow
+    /// events. Follow their strictly decreasing links. This also covers pre-upgrade
+    /// runs and an interrupted recovery, without scanning every review revision.
+    fn first_assembly(
+        &self,
+        p: &str,
+        id: &str,
+        generation: &GenerationView,
+        current: &Workflow,
+    ) -> Result<Option<(u64, Draft)>> {
+        let Some(mut revision) = generation
+            .workflow_revision
+            .or_else(|| current.recovery.as_ref().map(|r| r.assembly_revision))
+        else {
+            return Ok(None);
+        };
+        loop {
+            let event = self.workflow_at(p, id, revision)?;
+            if event.snapshot_id != generation.snapshot_id
+                || event.state != State::ReviewReady
+                || event.revision != revision
+                || event.revision > current.revision
+            {
+                return Err(Error::Conflict);
+            }
+            let draft = event
+                .draft
+                .filter(|d| d.origin == Origin::Generated)
+                .ok_or(Error::Unavailable)?;
+            let Some(rec) = event.recovery else {
+                return Ok(Some((revision, draft)));
+            };
+            if rec.assembly_revision >= rec.started_revision
+                || rec.started_revision.checked_add(1) != Some(revision)
+            {
+                return Err(Error::Unavailable);
+            }
+            revision = rec.assembly_revision;
+        }
+    }
+
     pub fn evaluate(&self, p: &str, id: &str, req: Request) -> Result<Value> {
         match req {
             Request::Single(input) => self.single(p, id, input),
@@ -153,11 +235,7 @@ impl Repository {
             || !valid(&req.client)
             || !valid(&req.model)
             || !valid(&req.use_case_id)
-            || (live
-                && req
-                    .trace_sha256
-                    .as_deref()
-                    .is_none_or(|s| crate::hash_id(s).is_err()))
+            || (live && !req.trace_sha256.as_deref().is_some_and(valid_trace))
             || (!live && req.trace_sha256.is_some())
         {
             return Err(Error::Invalid(
@@ -165,72 +243,96 @@ impl Repository {
             ));
         }
         let generation = self.generation(p, id)?;
-        let revision = generation.workflow_revision.ok_or(Error::Conflict)?;
-        if self.workflow(p, id)?.revision != req.revision {
+        let current = self.workflow(p, id)?;
+        if current.revision != req.revision {
             return Err(Error::Conflict);
         }
-        let flow = self.workflow_at(p, id, revision)?;
-        let draft = flow
-            .draft
-            .filter(|d| d.origin == Origin::Generated)
+        let (revision, draft) = self
+            .first_assembly(p, id, &generation, &current)?
             .ok_or(Error::Conflict)?;
-        let row = draft
-            .statements
-            .iter()
-            .find(|s| {
+        let batch = self.quote_batch(p, &current.snapshot_id)?;
+        let score = |d: &Draft| -> Result<_> {
+            let row = d.statements.iter().find(|s| {
                 s.profile_id == "use_case"
                     && s.fields.as_ref().and_then(|f| f.get("useCaseId")) == Some(&req.use_case_id)
-            })
-            .ok_or(Error::Invalid("初回統合時の草案に対象の用例がありません"))?;
-        let fields = row.fields.as_ref().ok_or(Error::Unavailable)?;
-        let batch = self.quote_batch(p, &flow.snapshot_id)?;
-        let proofs = row
-            .source_refs
-            .iter()
-            .map(|r| batch.verify(r))
-            .collect::<Result<Vec<_>>>()?;
+            });
+            let fields = row
+                .and_then(|s| s.fields.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            let proofs = row
+                .into_iter()
+                .flat_map(|s| &s.source_refs)
+                .map(|r| batch.verify(r))
+                .collect::<Result<Vec<_>>>()?;
+            let mut passed = 0;
+            let mut rows = vec![];
+            for c in &req.rubric.checks {
+                let texts: Vec<_> = c.fields.iter().filter_map(|k| fields.get(k)).collect();
+                let contains = |word: &str| texts.iter().any(|s| s.contains(word));
+                let missing: Vec<_> = c
+                    .all_of
+                    .iter()
+                    .filter(|g| !g.iter().any(|s| contains(s)))
+                    .collect();
+                let forbidden: Vec<_> = c.forbidden.iter().filter(|s| contains(s)).collect();
+                let missing_fields: Vec<_> = c
+                    .fields
+                    .iter()
+                    .filter(|k| fields.get(*k).is_none_or(|s| s.trim().is_empty()))
+                    .collect();
+                let (hits, absent) = match_quotes(&c.proofs, &proofs)?;
+                let ok = row.is_some_and(|r| r.status == Status::Observed)
+                    && missing.is_empty()
+                    && missing_fields.is_empty()
+                    && absent.is_empty()
+                    && forbidden.is_empty();
+                passed += usize::from(ok);
+                rows.push(json!({"id":c.id,"label":c.label,"passed":ok,"missingTerms":missing,"missingFields":missing_fields,"forbidden":forbidden,"missingProofs":absent,"proofs":hits,"fields":c.fields}));
+            }
+            Ok((
+                passed,
+                rows,
+                fields,
+                row.map(|s| s.id.clone()),
+                row.is_some_and(|s| s.status == Status::Observed),
+            ))
+        };
+        let (passed, rows, fields, statement, observed) = score(&draft)?;
+        let mut latest = None;
+        if let Some(updated) = current
+            .draft
+            .as_ref()
+            .filter(|d| d.draft_id != draft.draft_id)
+        {
+            let (count, checks, _, target, _) = score(updated)?;
+            latest = Some(
+                json!({"revision":current.revision,"draftId":updated.draft_id,"draftSha256":draft_hash(updated),
+                "statementId":target,"passed": count,"total":checks.len()}),
+            );
+        }
+        if statement.is_none() && latest.as_ref().is_none_or(|l| l["statementId"].is_null()) {
+            return Err(Error::Invalid(
+                "初回統合・現行草案のどちらにも対象の用例がありません",
+            ));
+        }
         let hash = |v: Value| digest(v.to_string());
         let rubric_hash = hash(json!(req.rubric));
-        let draft_hash = hash(json!(draft));
+        let initial_hash = draft_hash(&draft);
         let fingerprint = hash(json!([
             "genzu.evaluation.1",
             id,
-            flow.snapshot_id,
+            current.snapshot_id,
             revision,
             req.revision,
             req.use_case_id,
-            draft_hash,
+            initial_hash,
             rubric_hash,
             req.client,
             req.model,
             req.mode,
             req.trace_sha256
         ]));
-        let mut passed = 0;
-        let mut rows = vec![];
-        for c in &req.rubric.checks {
-            let texts: Vec<_> = c.fields.iter().filter_map(|k| fields.get(k)).collect();
-            let contains = |word: &str| texts.iter().any(|s| s.contains(word));
-            let missing: Vec<_> = c
-                .all_of
-                .iter()
-                .filter(|g| !g.iter().any(|s| contains(s)))
-                .collect();
-            let forbidden: Vec<_> = c.forbidden.iter().filter(|s| contains(s)).collect();
-            let missing_fields: Vec<_> = c
-                .fields
-                .iter()
-                .filter(|k| fields.get(*k).is_none_or(|s| s.trim().is_empty()))
-                .collect();
-            let (hits, absent) = match_quotes(&c.proofs, &proofs)?;
-            let ok = row.status == Status::Observed
-                && missing.is_empty()
-                && missing_fields.is_empty()
-                && absent.is_empty()
-                && forbidden.is_empty();
-            passed += usize::from(ok);
-            rows.push(json!({"id":c.id,"label":c.label,"passed":ok,"missingTerms":missing,"missingFields":missing_fields,"forbidden":forbidden,"missingProofs":absent,"proofs":hits,"fields":c.fields}));
-        }
         let all = passed == rows.len();
         let status = if let Some(review) = &req.review {
             if !live || review.evaluation_id != fingerprint {
@@ -260,11 +362,12 @@ impl Repository {
         } else {
             "fixture_only"
         };
-        let mut report = json!({"evaluationId":fingerprint,"runId":id,"snapshotId":flow.snapshot_id,"revision":req.revision,"initialRevision":revision,
-            "draftId":draft.draft_id,"draftSha256":draft_hash,"statementId":row.id,"useCaseId":req.use_case_id,
+        let mut report = json!({"evaluationId":fingerprint,"runId":id,"snapshotId":current.snapshot_id,"revision":req.revision,"initialRevision":revision,
+            "draftId":draft.draft_id,"draftSha256":initial_hash,"statementId":statement,"useCaseId":req.use_case_id,
             "client":req.client,"model":req.model,"mode":req.mode,"traceSha256":req.trace_sha256,"rubricSha256":rubric_hash,
             "rubric":req.rubric,"checks":rows,"passed":passed,"total":rows.len(),"mechanicalPass":all,
-            "semanticAcceptance":status,"review":req.review,"observed":row.status==Status::Observed});
+            "semanticAcceptance":status,"review":req.review,"observed":observed,"latestDraft":latest,
+            "additionalInputs":additional_inputs(&generation,&current,Some(&draft))});
         report["evaluatedFields"] = json!(fields);
         self.persist_evaluation(p, id, req.revision, report)
     }
@@ -308,10 +411,23 @@ impl Repository {
     // Review an immutable server record; a near-limit rubric must not displace
     // human decisions in the POST body. Never accept client-reported scores.
     fn record_evaluation(&self, p: &str, id: &str, input: Record) -> Result<Value> {
-        if self.workflow(p, id)?.revision != input.revision {
+        let current = self.workflow(p, id)?;
+        if current.revision != input.revision {
             return Err(Error::Conflict);
         }
         let mut r = self.load_evaluation(p, id, &input.record_id)?;
+        // Never upgrade a legacy mislabelled reassembly into a first-pass acceptance.
+        let generation = self.generation(p, id)?;
+        let (initial, draft) = self
+            .first_assembly(p, id, &generation, &current)?
+            .ok_or(Error::Conflict)?;
+        if r["initialRevision"] != initial
+            || r["draftSha256"] != draft_hash(&draft)
+            || (r["onePrompt"] == true
+                && !additional_inputs(&generation, &current, Some(&draft)).is_empty())
+        {
+            return Err(Error::Conflict);
+        }
         let review = &input.review;
         if r["revision"] != input.revision
             || r["mode"] != "live"
@@ -319,6 +435,11 @@ impl Repository {
             || r["evaluationId"] != review.evaluation_id
         {
             return Err(Error::Conflict);
+        }
+        if !r["traceSha256"].as_str().is_some_and(valid_trace) {
+            return Err(Error::Invalid(
+                "空の実行記録では採点できません。元の記録を指定して再評価してください。",
+            ));
         }
         let checks = r["checks"].as_array().ok_or(Error::Unavailable)?;
         if !review.trace_verified

@@ -345,6 +345,13 @@ impl Repository {
                     })
                 {
                     policy.validate(s)?;
+                    if let Some(issue) = s
+                        .fields
+                        .as_ref()
+                        .and_then(|fields| crate::quality::recovery_gap(&s.profile_id, fields))
+                    {
+                        return Err(Error::Invalid(issue.action));
+                    }
                 }
             }
             if draft
@@ -421,6 +428,11 @@ impl Repository {
                     "businessBasis".into(),
                     "未確認（資料区分または項目別根拠の再照合が必要）".into(),
                 );
+                // Old, unbound claims are not an operating instruction. Only
+                // the draft projection changes; the saved event stays intact.
+                if kind == OutputKind::Draft {
+                    fields.insert("writeOutcome".into(), "unknown".into());
+                }
             }
             statements.push(StatementRow {
                 id: s.id,

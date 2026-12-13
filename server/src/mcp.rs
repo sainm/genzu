@@ -309,26 +309,13 @@ impl LocalAgent {
         Parameters(args): Parameters<ResumeKey>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self.run_query(args.run_id,move |repo,project,run|{
-      use genzu::{generation::{UnitStatus,Phase},workflow::State};
+      use genzu::generation::{UnitStatus,resume_action};
       if args.snapshot_id!=run.input.snapshot_id{return Err(Error::Conflict)}
-      let w=repo.workflow(&project,&run.run_id)?;
       let plan=match repo.generation(&project,&run.run_id){Ok(g)=>Some(g),Err(Error::Missing)=>None,Err(e)=>return Err(e)};
+      let w=repo.workflow(&project,&run.run_id)?;
       let units=plan.as_ref().map(|g|g.units.as_slice()).unwrap_or_default();
       let count=|status|units.iter().filter(|u|u.status==status).count();
-      let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-      let next=match w.state {
-       State::Cancelled=>"stop_cancelled",
-       State::Reviewed|State::ReviewReady=>"return_to_web",
-       _ if w.lease_until.is_some_and(|t|t>now)||count(UnitStatus::Leased)>0=>"wait_for_lease",
-       _ if !w.repair_target_ids().is_empty()=>"repair_only",
-       _=>match plan.as_ref().map(|g|g.phase){
-        None=>"check_plan_in_web",
-        Some(Phase::Assembled)=>"return_to_web",
-        Some(Phase::ReadyToAssemble)=>"assemble",
-        _ if plan.as_ref().is_some_and(|g|g.can_claim_next())=>"claim_next",
-        _=>"resolve_blocked_in_web",
-       }
-      };
+      let next=resume_action(&w,plan.as_ref())?;
       Ok(json!({"runId":run.run_id,"snapshotId":run.input.snapshot_id,"revision":w.revision,"nextAction":next,
       "planRevision":plan.as_ref().map(|g|g.plan_revision),"completed":count(UnitStatus::Completed),"total":units.len(),
       "leased":count(UnitStatus::Leased),"blocked":count(UnitStatus::Blocked),"repairStatementIds":w.repair_target_ids()}))
@@ -336,7 +323,7 @@ impl LocalAgent {
     }
 
     #[tool(
-        description = "Start the whole design-book plan for one fixed Run. By default covers every source set; an explicit set list can narrow the scope. This does not call a model."
+        description = "Start the design-book plan for this Run. A managed Run always uses its frozen source sets. Only an unplanned legacy Run can select a narrower scope. This does not call a model."
     )]
     async fn genzu_start_generation(
         &self,
@@ -519,7 +506,7 @@ impl LocalAgent {
             .await)
     }
     #[tool(
-        description = "Search all fixed declarations, candidate links and gaps. Pass nextPage as page until null, retaining filters. Join endpoints using anchors plus contextAnchors. analysisTruncated indicates actual scan limits. Candidate is not a verified business conclusion; read exact evidence before making any observation."
+        description = "Search this Run's selected fixed declarations, candidate links and gaps. Pass nextPage as page until null, retaining filters. Join endpoints using anchors plus contextAnchors. analysisTruncated indicates actual scan limits. Candidate is not a verified business conclusion; read exact evidence before making any observation."
     )]
     async fn genzu_read_structure(
         &self,
@@ -626,7 +613,7 @@ impl LocalAgent {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
-                let snapshot = repo.snapshot(&project, &run.input.snapshot_id)?;
+                let snapshot = repo.run_snapshot(&project, &run.run_id)?;
                 Ok(json!({
                     "run":run,
                     "workflow":workflow_page(repo.workflow(&project, &run.run_id)?,args.offset.unwrap_or_default(),args.expected_revision)?,
@@ -641,14 +628,14 @@ impl LocalAgent {
     }
 
     #[tool(
-        description = "List one page of indexed and excluded inputs for a fixed Run. Null excludedCount means the original import coverage is unknown."
+        description = "List one page of indexed and excluded inputs in this Run's selected source sets. Null excludedCount means the original import coverage is unknown."
     )]
     async fn genzu_list_sources(
         &self,
         Parameters(args): Parameters<Inventory>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self.run_query(args.run_id, move |repo, project, run| {
-            let snapshot = repo.snapshot(&project, &run.input.snapshot_id)?;
+            let snapshot = repo.run_snapshot(&project, &run.run_id)?;
             let offset = args.offset.unwrap_or(0);
             let indexed = snapshot.files.len();
             let excluded = snapshot.excluded.as_ref().map(Vec::len);
@@ -668,7 +655,7 @@ impl LocalAgent {
     }
 
     #[tool(
-        description = "Search indexed text in this Run's fixed Snapshot. A zero means no match within indexed text only. Search hits are locators, not evidence."
+        description = "Search indexed text in this Run's selected source sets. A zero means no match within indexed text only. Search hits are locators, not evidence."
     )]
     async fn genzu_search_source(
         &self,
@@ -676,9 +663,9 @@ impl LocalAgent {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
-                let result = repo.search(
+                let result = repo.run_search(
                     &project,
-                    &run.input.snapshot_id,
+                    &run.run_id,
                     SearchRequest {
                         query: args.query,
                         limit: args.limit,
@@ -690,7 +677,7 @@ impl LocalAgent {
     }
 
     #[tool(
-        description = "Search a persistent, project-local index for this Run. Optional filters: source set, relative path prefix, and extension. Use the returned nextCursor to continue the same query. Search only identifies locations; read full evidence separately."
+        description = "Search within selected source sets for this Run. Optional narrowing filters: source set, relative path prefix, and extension. Use the returned nextCursor to continue the same query. Search only identifies locations; read full evidence separately."
     )]
     async fn genzu_indexed_search(
         &self,
@@ -706,7 +693,7 @@ impl LocalAgent {
                     path_prefix: args.path_prefix,
                     extension: args.extension,
                 };
-                let result = repo.indexed_search(&project, &run.input.snapshot_id, request)?;
+                let result = repo.run_indexed_search(&project, &run.run_id, request)?;
                 Ok(json!({"runId":run.run_id,"search":result}))
             })
             .await)
@@ -721,9 +708,9 @@ impl LocalAgent {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self
             .run_query(args.run_id, move |repo, project, run| {
-                let evidence = repo.evidence(
+                let evidence = repo.run_evidence(
                     &project,
-                    &run.input.snapshot_id,
+                    &run.run_id,
                     ReadRequest {
                         source_id: args.source_id,
                         start_line: args.start_line,

@@ -10,6 +10,7 @@ type ProjectProfile = {
   coverage:{indexedCount:number; excludedCount:number|null; unclassifiedCount:number; unavailableCount:number};
   fileKinds:{kind:string; label?:string; count:number}[];
   modules:ProfileModule[];
+  relationCount?:number;
   claims:ProfileClaim[];
   gaps?:{kind:string;reason:string;count?:number}[];
   relations?:{fromModuleId:string;toModuleId:string;kind:string;status:string;evidence:ProfileEvidence[]}[];
@@ -22,8 +23,9 @@ type FetchState<T> = {value:T|null;status:'pending'|'ready'|'unavailable'|'legac
 const ROOT='/api/v1/projects/workspace';
 const pending = {value:null,status:'pending'} as const;
 
-async function json<T>(url:string,signal:AbortSignal):Promise<T> {
-  const res=await fetch(ROOT+url,{signal,headers:{'X-Genzu-Local':'1'}});
+async function json<T>(url:string,signal:AbortSignal,requestBody?:object):Promise<T> {
+  const res=await fetch(ROOT+url,{signal,headers:{'X-Genzu-Local':'1',...(requestBody?{'Content-Type':'application/json'}:{})},
+    ...(requestBody?{method:'POST',body:JSON.stringify(requestBody)}:{})});
   const body=await res.json().catch(()=>null);
   if(!res.ok) throw Object.assign(new Error(body?.message ?? `HTTP ${res.status}`),{status:res.status});
   return body as T;
@@ -55,7 +57,8 @@ const words:Record<string,string> = {
   source:'ソース', configuration:'設定', application_code:'実装',build:'ビルド',screen:'画面',ddl:'DDL',
   code:'実装', test:'テスト',document:'資料', other:'その他', business:'業務仕様書', technical:'システム詳細設計書',appendix:'共通付録',
   framework:'フレームワーク',language:'言語',build_tool:'ビルド',architecture:'システム構成', frontend:'フロントエンド',backend:'バックエンド',
- MISSING:'根拠不足',
+  contains_module:'子モジュール',inherits_parent:'親 POM 継承',declared_dependency:'依存宣言',
+  MISSING:'根拠不足',
 };
 const label=(key:string)=>words[key]??key;
 export function RestorationStatus({code}:{code:string}) {return <span className="rs-badge" data-status={code}>{label(code)}</span>;}
@@ -72,31 +75,37 @@ function Refs({items,open}: {items:ProfileEvidence[];open:(ref:ProfileEvidence)=
 }
 const n=(v:number|null|undefined)=>v==null?'記録なし':`${v.toLocaleString('ja-JP')} 件`;
 const groupNames=['business','technical','appendix'];
-export default function RestorationOverview({snapshotId,onEvidence,children,scopeSelected=false,showStart,retryRun,onPlanRevision}:{
-  snapshotId:string;onEvidence:(ref:ProfileEvidence)=>void;children?:ReactNode;scopeSelected?:boolean;showStart:boolean;retryRun:boolean;onPlanRevision?:(revision:string|undefined)=>void;
+export default function RestorationOverview({snapshotId,onEvidence,children,selection,subset,fullCount,showStart,retryRun,onPlanRevision}:{
+  snapshotId:string;onEvidence:(ref:ProfileEvidence)=>void;children?:ReactNode;selection:string[];subset:boolean;fullCount:number;showStart:boolean;retryRun:boolean;onPlanRevision?:(revision:string|undefined)=>void;
 }) {
-  const [result,setResult]=useState<FetchState<ProjectProfile>>(pending);
+  const selectionKey=JSON.stringify([...selection].sort());
+
+  const [result,setResult]=useState<FetchState<ProjectProfile> & {scope?:string}>(pending);
   const [retry,setRetry]=useState(0);
   const [moduleId,setModule]=useState('');
   useEffect(()=>{
     const controller=new AbortController();
-    setResult(pending);setModule('');
-    json<ProjectProfile>(`/snapshots/${encodeURIComponent(snapshotId)}/project-profile`,controller.signal).then(p=>{
+    setResult(pending);setModule('');onPlanRevision?.(undefined);
+    const groups:string[]=JSON.parse(selectionKey);
+    json<ProjectProfile & {sourceSetIds?:string[]}>(`/snapshots/${encodeURIComponent(snapshotId)}/project-profile`,controller.signal,
+      groups.length?{sourceSetIds:groups}:undefined).then(p=>{
+      if(groups.length && (!Array.isArray(p?.sourceSetIds)||JSON.stringify([...p.sourceSetIds].sort())!==selectionKey))
+        throw Error('選択した資料群の生成計画ではありません。');
       if(p?.snapshotId!==snapshotId||!p.coverage||!p.plan||!Array.isArray(p.plan.entries)||
         !Array.isArray(p.modules)||!Array.isArray(p.claims)||!Array.isArray(p.fileKinds))throw Error('対象の固定版と鳥瞰情報が一致しません。');
-      if(!controller.signal.aborted){setResult({value:p,status:'ready'});onPlanRevision?.(p.bookPlanRevision);}
+      if(!controller.signal.aborted){setResult({value:p,status:'ready',scope:selectionKey});onPlanRevision?.(p.bookPlanRevision);}
     }).catch(e=>{
       if(!controller.signal.aborted)setResult({value:null,status:'unavailable',message:e instanceof Error?e.message:undefined});
     });
     return ()=>controller.abort();
-  },[snapshotId,retry,onPlanRevision]);
-  const p=result.value?.snapshotId===snapshotId?result.value:null;
+  },[snapshotId,retry,onPlanRevision,selectionKey]);
+  const p=result.value?.snapshotId===snapshotId && result.scope===selectionKey?result.value:null;
   const chosen=p?.modules.find(m=>m.moduleId===moduleId);
   const moduleLabel=(id:string)=>p?.modules.find(m=>m.moduleId===id)?.label??id;
   const allGroups=p?[...new Set([...groupNames,...p.plan.entries.map(e=>e.book)])]:groupNames;
   return <section id="profile" className="panel rs-overview" aria-labelledby="rs-overview-title">
     <header className="rs-heading"><div><h2 id="rs-overview-title">システム鳥瞰と生成計画</h2>
-      <p>{showStart?'固定版全体の内訳です。取込除外・読取不能の資料は調査できません。':'固定版全体の初期提案です。実際の対象範囲と追加した章は AI 調査で確認できます。'}</p></div>
+      <p>{subset?`固定版全体 ${n(fullCount)} のうち、今回選択した資料群の内訳です。`:'固定版全体の内訳です。'}{showStart?'取込除外・読取不能の資料は調査できません。':'調査で追加した章は AI 調査で確認できます。'}</p></div>
       {p?.status && <RestorationStatus code={p.status}/>}
     </header>
     {result.status==='pending' && <p className="rs-banner" role="status">固定版を読み取り、システム構成と必要な章を確認しています。</p>}
@@ -110,7 +119,7 @@ export default function RestorationOverview({snapshotId,onEvidence,children,scop
         <div><dt>分類未確定</dt><dd>{n(p.coverage.unclassifiedCount)}</dd></div>
         <div><dt>読取不能</dt><dd>{n(p.coverage.unavailableCount)}</dd></div>
       </dl>}
-    {(p || retryRun || !showStart) && <section className="rs-proposal" aria-label="推奨の設計書と作成範囲">
+    <section className="rs-proposal" aria-label="推奨の設計書と作成範囲">
       {p && <div className="suggested-books">
         <h3>推奨の設計書</h3>
         <dl>{allGroups.map(group=>{
@@ -124,20 +133,12 @@ export default function RestorationOverview({snapshotId,onEvidence,children,scop
       <div className="rs-next">
         {showStart && <><h3>{retryRun?'保存済みの範囲で再試行':'二冊の草案をまとめて作成'}</h3>
           <p>章の選択は不要です。ここで範囲を固定し、次の画面からローカル Agent に依頼します。</p></>}
-        {scopeSelected && <p className="rs-banner rs-warn" role="status">提案は固定版全体です。{showStart&&!retryRun?'絞り込んだ資料群に合わせて章を再判定します。依頼前に AI 調査で確認してください。':'この Run は一部の資料群に限定されています。実際の章は AI 調査で確認してください。'}</p>}
+        {subset && <p className="rs-banner" role="status">{showStart&&!retryRun?'選択した資料群で章を再判定します。選択をすべて外すと全体に戻ります。':'この Run は一部の資料群に限定されています。'}</p>}
         {children}
       </div>
-    </section>}
+    </section>
     {p && <>
-      {p.modules.length>0&&<section className="module-flow">
-        <h3>システム構成と参照方向</h3>
-        <p>モジュールを選択して下の根拠を確認します。矢印は資料上の参照候補です。</p>
-        {p.relations?.length?<div className="change-list">{p.relations.map((r,i)=><div className="module-pair" key={i}>
-          <button type="button" className="secondary" aria-pressed={moduleId===r.fromModuleId} onClick={()=>setModule(r.fromModuleId)}>{moduleLabel(r.fromModuleId)}</button>
-          <span>{label(r.kind)}<svg viewBox="0 0 100 10" aria-label="参照先" role="img"><path d="M0 5H98M90 1L98 5L90 9" stroke="currentColor" fill="none" strokeWidth="2"/></svg></span>
-          <button type="button" className="secondary" aria-pressed={moduleId===r.toModuleId} onClick={()=>setModule(r.toModuleId)}>{moduleLabel(r.toModuleId)}</button>
-        </div>)}</div>:<p>資料で確認できたモジュール間の参照はありません。</p>}
-      </section>}
+      {p.modules.length>0 && <ModuleBrowser profile={p} chosen={chosen} choose={setModule} name={moduleLabel} open={onEvidence}/>}
       <div className="rs-columns">
         <div className="rs-inset">
           <h3>どのようなシステムか</h3>
@@ -148,26 +149,6 @@ export default function RestorationOverview({snapshotId,onEvidence,children,scop
             <Refs items={c.evidence} open={onEvidence}/>
             {!c.evidence.length && <p>参照できる固定版の根拠はありません。</p>}
           </details>) : <p>構成を示す根拠は確認できませんでした。存在しないという判定ではありません。</p>}
-          {p.modules.length>0 && <div className="rs-module">
-            <h4>モジュールのまとまり</h4>
-            <label className="rs-select">資料のまとまり<select value={moduleId} onChange={e=>setModule(e.target.value)}>
-              <option value="">すべて（{p.modules.length} 件）</option>
-              {p.modules.map(m=><option key={m.moduleId} value={m.moduleId}>{m.label} · {m.path}</option>)}
-            </select></label>
-            <ul className="rs-module-map">{(chosen?[chosen]:p.modules.slice(0,6)).map(m=><li key={m.moduleId}>
-              <button type="button" className="secondary" aria-pressed={chosen?.moduleId===m.moduleId} onClick={()=>setModule(chosen?.moduleId===m.moduleId?'':m.moduleId)}>
-                <strong>{m.label}</strong><code>{m.path||'/'}</code>
-                <small>{m.roles.map(label).join('、') || '層は未確定'} ・ {n(m.sourceCount)}</small>
-              </button>
-            </li>)}</ul>
-            {p.modules.length>6 && !chosen && <p className="muted">先頭 6 件を表示しています。選択欄から他のモジュールを開けます。</p>}
-            {chosen && p.relations && <div><h4>確認したモジュール間の関係</h4>
-              {p.relations.filter(r=>r.fromModuleId===chosen.moduleId||r.toModuleId===chosen.moduleId).map((r,i)=><section className="rs-claim" key={i}>
-                <p>{moduleLabel(r.fromModuleId)} → {moduleLabel(r.toModuleId)} <RestorationStatus code={r.status}/></p><Refs items={r.evidence} open={onEvidence}/>
-              </section>)}
-              {!p.relations.some(r=>r.fromModuleId===chosen.moduleId||r.toModuleId===chosen.moduleId) && <p>確認できたモジュール間の関係はありません。</p>}
-            </div>}
-          </div>}
         </div>
         <div className="rs-inset">
           <h3 id="rs-reasons" tabIndex={-1}>採用理由と判定待ちの章</h3>
@@ -191,5 +172,66 @@ export default function RestorationOverview({snapshotId,onEvidence,children,scop
     <footer>
       {p && <details className="studio-extra"><summary>固定版と検出・カタログの版</summary><p><code>{snapshotId}</code></p><p>検出 {p.scannerVersion} ／カタログ {p.plan.catalogVersion}</p></details>}
     </footer>
+  </section>;
+}
+
+function ModulePages({title,count,page,size,move}:{
+  title:string; count:number; page:number; size:number; move:(next:number)=>void
+}) {
+  if(count<=size)return null;
+  return <div className="rr-actions" role="group" aria-label={title}>
+    <button type="button" className="secondary" disabled={!page} onClick={()=>move(page-1)}>前へ</button>
+    <span aria-live="polite">{page*size+1}–{Math.min((page+1)*size,count)} / {n(count)}</span>
+    <button type="button" className="secondary" disabled={(page+1)*size>=count} onClick={()=>move(page+1)}>次へ</button>
+  </div>;
+}
+
+function ModuleBrowser({profile:p,chosen,choose,name,open}:{
+  profile:ProjectProfile; chosen?:ProfileModule; choose:(id:string)=>void;
+  name:(id:string)=>string; open:(ref:ProfileEvidence)=>void;
+}) {
+  const [filter,search]=useState('');
+  const [modulePage,setModulePage]=useState(0);
+  const [relationPage,setRelationPage]=useState(0);
+  const select=(id:string)=>{choose(id);setRelationPage(0);};
+  const modules=p.modules.filter(m=>[m.sourceSetId,m.label,m.path].join(' ').toLowerCase().includes(filter.trim().toLowerCase()));
+  const relations=(p.relations??[]).filter(r=>!chosen||r.fromModuleId===chosen.moduleId||r.toModuleId===chosen.moduleId);
+  const total=p.relationCount??p.relations?.length??0;
+  const omitted=total-(p.relations?.length??0);
+  const partial=omitted>0 || p.gaps?.some(g=>['manifest_relation_limit','manifest_incomplete','module_display_limit','unavailable'].includes(g.kind));
+  const page=relations.slice(relationPage*8,relationPage*8+8);
+  return <section className="module-flow">
+    <h3>システム構成と参照方向</h3>
+    <p>モジュール {n(p.modules.length)} ・ 検出した参照候補 {n(total)}。宣言上の関係であり、実行時の呼出しを示すものではありません。</p>
+    {partial&&<p className="rs-banner rs-warn" role="status">
+      {omitted>0&&<>表示上限により参照候補 {n(omitted)} を省略しています。</>}
+      関係をすべて確認できていません。資料群を絞るか、ビルド定義の原文を確認してください。
+    </p>}
+    <div className="rs-module">
+      <label className="rs-select">モジュール名・パス・資料群で絞り込む
+        <input type="search" value={filter} onChange={e=>{search(e.target.value);setModulePage(0);select('');}}/>
+      </label>
+      <ul className="rs-module-map">{modules.slice(modulePage*6,modulePage*6+6).map(m=><li key={m.moduleId}>
+        <button type="button" className="secondary" aria-pressed={chosen?.moduleId===m.moduleId} onClick={()=>select(chosen?.moduleId===m.moduleId?'':m.moduleId)}>
+          <strong>{m.label}</strong><code>{m.sourceSetId} / {m.path||'.'}</code>
+          <small>{m.roles.map(label).join('、') || '層は未確定'} ・ {n(m.sourceCount)}</small>
+        </button>
+      </li>)}</ul>
+      {modules.length===0&&<p>絞り込み条件に一致するモジュールがありません。</p>}
+      <ModulePages title="モジュール一覧" count={modules.length} page={modulePage} size={6} move={setModulePage}/>
+    </div>
+    <h4>{chosen?<>{chosen.sourceSetId} / {chosen.path} の参照候補（表示対象 {n(relations.length)}）</>:'モジュール間の参照候補'}</h4>
+    {chosen&&<button type="button" className="secondary" onClick={()=>select('')}>全体の関係に戻る</button>}
+    {page.length>0?<div className="change-list">{page.map(r=><div key={JSON.stringify([r.fromModuleId,r.kind,r.toModuleId])}>
+      <div className="module-pair">
+        <button type="button" className="secondary" aria-pressed={chosen?.moduleId===r.fromModuleId} onClick={()=>select(r.fromModuleId)}>{name(r.fromModuleId)}</button>
+        <span>{label(r.kind)}<svg viewBox="0 0 100 10" aria-label="参照先" role="img"><path d="M0 5H98M90 1L98 5L90 9" stroke="currentColor" fill="none" strokeWidth="2"/></svg></span>
+        <button type="button" className="secondary" aria-pressed={chosen?.moduleId===r.toModuleId} onClick={()=>select(r.toModuleId)}>{name(r.toModuleId)}</button>
+      </div>
+      <details className="rs-claim"><summary>参照の根拠 <RestorationStatus code={r.status}/></summary>
+        <Refs items={r.evidence} open={open}/>
+      </details>
+    </div>)}</div>:<p>{partial?'表示範囲内に該当する候補がありません。省略・未確認の関係は判定できません。':'読み取れた宣言に該当する参照候補がありません。依存関係がないとは限りません。'}</p>}
+    <ModulePages title="モジュール間の関係" count={relations.length} page={relationPage} size={8} move={setRelationPage}/>
   </section>;
 }

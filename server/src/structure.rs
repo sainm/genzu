@@ -45,6 +45,7 @@ struct Paging {
 pub(super) type Cache = Arc<Mutex<Option<CachedIndex>>>;
 pub(super) struct CachedIndex {
     project: String,
+    scope_hash: String,
     stamps: Vec<(u64, SystemTime)>,
     index: Arc<Structure>,
 }
@@ -162,8 +163,8 @@ impl Repository {
         run_id: &str,
         verify: bool,
     ) -> Result<Arc<Structure>> {
-        let run = self.run(project, run_id)?;
-        let s = self.snapshot(project, &run.input.snapshot_id)?;
+        let s = self.run_snapshot(project, run_id)?;
+        let scope_hash = s.manifest_hash()?;
         let dir = self.project(project)?.join("blobs");
         let mut cache = self
             .structure_cache
@@ -182,6 +183,9 @@ impl Repository {
             && c.project == project
             && c.index.run_id == run_id
             && c.index.snapshot_id == s.snapshot_id
+            // A legacy Run can acquire a narrower scope after an initial scan.
+            // Even when only exclusions were removed, coverage must be recomputed.
+            && c.scope_hash == scope_hash
             && stamps.as_ref() == Some(&c.stamps)
         {
             return Ok(c.index.clone());
@@ -191,7 +195,7 @@ impl Repository {
             paging: Paging::default(),
             anchor_positions: BTreeMap::new(),
             trace_links: BTreeSet::new(),
-            run_id: run.run_id,
+            run_id: run_id.to_owned(),
             snapshot_id: s.snapshot_id,
             inventory_version: "literal-declarations-v6",
             indexed_count: s.files.len(),
@@ -273,6 +277,7 @@ impl Repository {
         {
             *cache = Some(CachedIndex {
                 project: project.to_owned(),
+                scope_hash,
                 stamps,
                 index: index.clone(),
             });
@@ -698,8 +703,11 @@ fn markup(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
                 ("struts", "forward") => Some(("struts_forward", "path")),
                 _ => None,
             };
-            if profile == "jsp" && matches!(name, "script" | "style") {
-                let close = if name == "script" {
+            let control = matches!(profile, "operations" | "jsp_operations");
+            if (profile == "jsp" || control)
+                && (name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style"))
+            {
+                let close = if name.eq_ignore_ascii_case("script") {
                     "</script"
                 } else {
                     "</style"
@@ -719,6 +727,61 @@ fn markup(profile: &str, source: &str, emit: &mut impl FnMut(Match)) {
                     continue;
                 }
                 break;
+            }
+            if control {
+                // Emit individual controls even in a single-line template and
+                // keep expression bodies out of the offline inventory.
+                let tag = name.to_ascii_lowercase();
+                let submit = matches!(
+                    tag.as_str(),
+                    "button" | "html:submit" | "html:button" | "s:submit" | "s:button"
+                ) || (tag == "input"
+                    && attribute(attrs, "type").is_some_and(|ty| {
+                        ["submit", "image", "button"]
+                            .iter()
+                            .any(|v| ty.eq_ignore_ascii_case(v))
+                    }));
+                // JSP form tags are already inventoried by the JSP pass below.
+                let form = profile == "operations"
+                    && tag == "form"
+                    && (attribute(attrs, "action").is_some()
+                        || attribute(attrs, "th:action").is_some());
+                if submit || form {
+                    let value = [
+                        "formaction",
+                        "th:formaction",
+                        "th:action",
+                        "action",
+                        "value",
+                        "id",
+                        "name",
+                        "property",
+                        "aria-label",
+                    ]
+                    .iter()
+                    .find_map(|attr| attribute(attrs, attr).and_then(literal_path))
+                    .or_else(|| {
+                        (tag == "button")
+                            .then(|| {
+                                source[end..]
+                                    .split_once('<')
+                                    .and_then(|(text, _)| literal_path(text))
+                            })
+                            .flatten()
+                    });
+                    emit(Match {
+                        first,
+                        last: last.min(first + MAX_LINES - 1),
+                        kind: if submit {
+                            "screen_operation"
+                        } else {
+                            "form_operation"
+                        },
+                        value,
+                        related_value: None,
+                        note: None,
+                    });
+                }
             }
             if let Some((kind, attr)) = target {
                 let over_limit = last - first >= MAX_LINES;
@@ -1559,10 +1622,11 @@ impl Lexer {
 
 // Independent of the graph display limit. A candidate is not proof of execution.
 pub(crate) fn entry_lines(
-    path: &str,
+    file: &FileMeta,
     source: &str,
     mut emit: impl FnMut(usize, usize, &str, &str),
 ) {
+    let path = &file.relative_path;
     let lower = path.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or("");
     if [".jsp", ".jspx", ".html", ".vue"]
@@ -1570,20 +1634,47 @@ pub(crate) fn entry_lines(
         .any(|e| name.ends_with(e))
     {
         emit(1, source.lines().count().max(1), "screen", name);
+        let mut index = 0;
+        let controls = if profile(path) == Some("jsp") {
+            "jsp_operations"
+        } else {
+            "operations"
+        };
+        markup(controls, source, &mut |m| {
+            index += 1;
+            emit(
+                m.first,
+                m.last,
+                m.kind,
+                &format!(
+                    "{} · {}",
+                    index,
+                    m.value.as_deref().unwrap_or("操作名未解決")
+                ),
+            );
+        });
     }
-    if [
-        "job.java",
-        "batch.java",
-        "tasklet.java",
-        ".sh",
-        ".bat",
-        ".ps1",
-        ".ksh",
-        ".job",
-        "job.xml",
-    ]
-    .iter()
-    .any(|e| name.ends_with(e))
+    let mut specific_batch = false;
+    if name.ends_with(".java") {
+        spring_trace::batch_declarations(file, source, |a, b, kind, label| {
+            specific_batch = true;
+            emit(a, b, kind, label);
+        });
+    }
+    if !specific_batch
+        && [
+            "job.java",
+            "batch.java",
+            "tasklet.java",
+            ".sh",
+            ".bat",
+            ".ps1",
+            ".ksh",
+            ".job",
+            "job.xml",
+        ]
+        .iter()
+        .any(|e| name.ends_with(e))
     {
         emit(1, source.lines().count().max(1), "batch", name);
     }
@@ -1624,6 +1715,119 @@ mod tests {
         fs,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    fn inventory(path: &str, text: &str) -> Vec<(usize, String, String)> {
+        let file = FileMeta {
+            source_id: "source".into(),
+            source_set_id: "app".into(),
+            relative_path: path.into(),
+            content_hash: crate::digest(text),
+            bytes: text.len(),
+            lines: text.lines().count(),
+            archive_origin: None,
+        };
+        let mut entries = vec![];
+        entry_lines(&file, text, |line, _, kind, label| {
+            entries.push((line, kind.to_owned(), label.to_owned()));
+        });
+        entries
+    }
+
+    #[test]
+    fn inventory_keeps_two_same_line_operations_but_skips_commented_controls() {
+        let entries = inventory(
+            "templates/approval.html",
+            r#"<!-- <button>ignored</button> -->
+<SCRIPT>let html='<button>not in the DOM</button>';</SCRIPT>
+<form action="/request">
+<button>承認</button><button>差戻し</button></form>
+<form th:action="@{/send}"><input type="submit" value="送信"></form>"#,
+        );
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0].1, "screen");
+        assert_eq!(entries[1].1, "form_operation");
+        assert!(entries[1].2.ends_with("/request"));
+        assert_eq!(
+            entries[2],
+            (4, "screen_operation".into(), "2 · 承認".into())
+        );
+        assert_eq!(
+            entries[3],
+            (4, "screen_operation".into(), "3 · 差戻し".into())
+        );
+        assert_eq!(entries[4].1, "form_operation");
+        assert_eq!(entries[5].2, "5 · 送信");
+
+        let jsp = inventory(
+            "page.jsp",
+            r#"<form action="/save"><html:submit property="submit"/></form>"#,
+        );
+        assert_eq!(jsp.len(), 3);
+        assert_eq!(jsp[1].1, "screen_operation");
+        assert_eq!(jsp[2].1, "jsp_form_action");
+    }
+
+    #[test]
+    fn inventory_reviews_each_spring_batch_job_bean_not_its_steps() {
+        let src = r#"package jp.example;
+import org.springframework.context.annotation.Bean;
+import org.springframework.batch.core.Job;
+import org.springframework.batch.core.Step;
+class SettlementConfig {
+    @Bean(name="締日集計")
+    public Job closeDay() { return new JobBuilder("close", repository).start(load()).build(); }
+    @Bean public Job retryPayment() { return new JobBuilder("retry", repository).start(load()).build(); }
+    @Bean public Step load() { return step; }
+    private Job helper() { return null; }
+    @Bean public jp.example.entity.Job unrelated() { return null; }
+    // @Bean public Job disabled() {}
+}"#;
+        let entries = inventory("config/SettlementConfig.java", src);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].0, 6);
+        assert_eq!(entries[1].0, 8);
+        for (entry, method) in entries.iter().zip(["closeDay", "retryPayment"]) {
+            assert_eq!(entry.1, "java_batch_entry");
+            assert!(entry.2.ends_with(method));
+        }
+        let alternate = src.replace("batch.core.Job;", "batch.core.job.Job;");
+        assert_eq!(
+            inventory("config/SettlementConfig.java", &alternate),
+            entries
+        );
+        let unrelated = src.replace(
+            "org.springframework.batch.core.Job",
+            "jp.example.entity.Job",
+        );
+        assert!(inventory("config/SettlementConfig.java", &unrelated).is_empty());
+    }
+
+    #[test]
+    fn inventory_finds_batch_declarations_without_filename_hints() {
+        let entries = inventory(
+            "app/SettlementService.java",
+            r#"package app;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.boot.CommandLineRunner;
+class SettlementService implements CommandLineRunner {
+    // @KafkaListener
+    @Scheduled(fixedDelay=1000) void collect() {}
+    @Scheduled(fixedDelay=2000) void settle() {}
+    public void run(String[] args) {}
+    @KafkaListener(topics="settlements") void accept(String item) {}
+}"#,
+        );
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        for (line, name) in [(6, "collect"), (7, "settle"), (8, "run")] {
+            assert!(entries.iter().any(|(at, kind, label)| *at == line
+                && kind == "java_batch_entry"
+                && label.ends_with(name)));
+        }
+        assert_eq!(
+            entries[3],
+            (9, "message_listener".into(), "@KafkaListener".into())
+        );
+    }
 
     fn file(group: &str, path: &str, body: String) -> Value {
         json!({"sourceSetId": group, "relativePath": path, "text": body})

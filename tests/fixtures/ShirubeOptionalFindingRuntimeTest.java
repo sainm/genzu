@@ -5,6 +5,7 @@ import dev.genzu.shirube.change.ChangeModel.Check;
 import dev.genzu.shirube.change.ChangeModel.FindingStatus;
 import dev.genzu.shirube.change.ChangeQueries;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -37,7 +38,7 @@ class ShirubeOptionalFindingRuntimeTest {
 
     // No enclosing test transaction: check the database after the actual requests commit or roll back.
     @Test
-    void ucPub01OptionalFailureBlocksUntilSuccessfulRetest() throws Exception {
+    void ucPub01EveryOptionalFindingMustCloseAndPublicationCannotBeDuplicated() throws Exception {
         var initial = workspace();
         assertEquals(2, initial.checks().size());
         assertTrue(initial.checks().stream().allMatch(Check::required));
@@ -48,7 +49,10 @@ class ShirubeOptionalFindingRuntimeTest {
         // Apply the other seeded rule to one section as an additional, nonmandatory check.
         ok(at("/checks/plan").param("section", String.valueOf(left.sectionId()))
                 .param("rule", String.valueOf(right.ruleId())).param("mandatory", "false"));
-        var optional = workspace().checks().stream().filter(c -> !c.required()).findFirst().orElseThrow();
+        ok(at("/checks/plan").param("section", String.valueOf(right.sectionId()))
+                .param("rule", String.valueOf(left.ruleId())).param("mandatory", "false"));
+        var optionalChecks = workspace().checks().stream().filter(c -> !c.required()).toList();
+        assertEquals(2, optionalChecks.size());
 
         ok(at("/freeze"));
         execute(left.id(), "PASS");
@@ -59,29 +63,42 @@ class ShirubeOptionalFindingRuntimeTest {
         int releaseCount = releaseCount();
         assertEquals(0, releaseCount);
 
-        execute(optional.id(), "FAIL");
+        for (var check : optionalChecks) {
+            execute(check.id(), "FAIL");
+        }
         var findings = workspace().findings();
-        assertEquals(1, findings.size());
-        var finding = findings.get(0);
-        assertEquals(optional.id(), finding.checkId());
-        assertEquals(FindingStatus.OPEN, finding.status());
-        assertBlocked(finding.id(), releaseCount);
+        assertEquals(2, findings.size());
+        assertEquals(Set.of(optionalChecks.get(0).id(), optionalChecks.get(1).id()),
+                Set.of(findings.get(0).checkId(), findings.get(1).checkId()));
+        assertTrue(findings.stream().allMatch(f -> f.status() == FindingStatus.OPEN));
+        assertEquals(List.of("OPEN_FINDING", "OPEN_FINDING"), blockers());
+        assertEquals(releaseCount, releaseCount());
 
-        String findingPath = "/findings/" + finding.id();
-        ok(at(findingPath + "/assign").param("assignee", "修正担当"));
-        ok(at(findingPath + "/fix").param("correction", "任意チェックの指摘を修正した"));
-        assertEquals(FindingStatus.READY, workspace().findings().get(0).status());
-        assertBlocked(finding.id(), releaseCount);
-
-        ok(at(findingPath + "/retest").param("result", "PASS").param("operator", "再確認担当")
-                .param("evidence", "再試験の結果は正常だった"));
-        assertEquals(FindingStatus.CLOSED, workspace().findings().get(0).status());
+        resolve(findings.get(0).id(), () -> assertEquals(2, blockers().size()));
+        assertBlocked(findings.get(1).id(), releaseCount);
+        resolve(findings.get(1).id(), () -> assertEquals(1, blockers().size()));
+        assertTrue(workspace().findings().stream().allMatch(f -> f.status() == FindingStatus.CLOSED));
         assertEquals(List.of(), blockers());
         assertEquals(releaseCount, releaseCount());
         ok(publish());
         assertEquals(releaseCount + 1, releaseCount());
         assertEquals(1, db.queryForObject(
                 "SELECT COUNT(*) FROM change_release WHERE change_id = 1 AND rev = 1", Integer.class));
+
+        mvc.perform(publish()).andExpect(status().is3xxRedirection())
+                .andExpect(redirectedUrl(PUBLICATION))
+                .andExpect(flash().attribute("problemCode", "ALREADY_RELEASED"));
+        assertEquals(releaseCount + 1, releaseCount());
+    }
+
+    private void resolve(long id, Runnable whileReady) throws Exception {
+        String path = "/findings/" + id;
+        ok(at(path + "/assign").param("assignee", "修正担当"));
+        ok(at(path + "/fix").param("correction", "任意チェックの指摘を修正した"));
+        assertTrue(workspace().findings().stream().anyMatch(f -> f.id() == id && f.status() == FindingStatus.READY));
+        whileReady.run();
+        ok(at(path + "/retest").param("result", "PASS").param("operator", "再確認担当")
+                .param("evidence", "再試験の結果は正常だった"));
     }
 
     private ChangeQueries.Workspace workspace() {

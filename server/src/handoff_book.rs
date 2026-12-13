@@ -14,7 +14,7 @@ pub(super) fn coverage(row: &StatementRow) -> bool {
     row.profile_id == "book_coverage"
 }
 
-fn included(row: &StatementRow, review: Option<&ReviewRow>, kind: OutputKind) -> bool {
+pub(super) fn included(row: &StatementRow, review: Option<&ReviewRow>, kind: OutputKind) -> bool {
     !coverage(row)
         && row.status == "observed"
         && match kind {
@@ -99,6 +99,11 @@ impl Edition {
                     | "workflow"
                     | "rules"
                     | "exceptions"
+                    | "writeOutcome"
+                    | "reconcileBy"
+                    | "reconcileAt"
+                    | "retryPolicy"
+                    | "retryWhen"
                     | "ruleIds"
             ),
             Self::Technical => matches!(
@@ -112,6 +117,11 @@ impl Edition {
                     | "transaction"
                     | "failure"
                     | "regression"
+                    | "writeOutcome"
+                    | "reconcileBy"
+                    | "reconcileAt"
+                    | "retryPolicy"
+                    | "retryWhen"
                     | "ruleIds"
             ),
         }
@@ -204,7 +214,7 @@ impl<'a> Book<'a> {
         if edition != Edition::Legacy {
             summary.push(vec!["参照方法".into(),match edition {
                 Edition::Business=>"利用者の役割、処理手順および判断条件を業務単位で示す。実装上の処理は、別冊「システム詳細設計書」の同一ユースケース ID を参照する。",
-                _=>"処理の起点、データの入出力、異常時の動作および回帰試験の観点を示す。業務上の判断条件は、別冊「業務仕様書」の同一ユースケース ID を参照する。",
+                _=>"処理の起点、データの入出力、異常時の動作および回帰試験の観点を示す。適用する確認済み共通ルールの範囲・条件・結果は本冊の「業務規則」に示す。",
             }.into(),String::new()]);
         }
         let mut chapters: Vec<Chapter<'_>> = Vec::new();
@@ -215,7 +225,12 @@ impl<'a> Book<'a> {
             .enumerate()
             .map(|(i, s)| (s.id.as_str(), format!("記述 {:03}", i + 1)))
             .collect();
-        for s in p.statements.iter().filter(|s| edition.accepts(s)) {
+        let scope = super::trace_scope(p, reviews);
+        let accepts = |s: &&StatementRow| {
+            edition.accepts(s)
+                || (edition == Edition::Technical && scope.rules.contains_key(s.id.as_str()))
+        };
+        for s in p.statements.iter().filter(accepts) {
             let review = reviews.get(s.id.as_str()).copied();
             if !included(s, review, p.kind) {
                 let decision = if review.is_none() {
@@ -286,6 +301,7 @@ impl<'a> Book<'a> {
         }
         const ORDER: &[&str] = &[
             "ユースケース",
+            "業務規則",
             "業務ルール",
             "画面遷移",
             "画面イメージ",
@@ -365,6 +381,19 @@ impl<'a> Book<'a> {
                 ],
                 rows: vec![],
             };
+            let mut reconciliation = Matrix {
+                title: "更新結果の照合",
+                header: vec![
+                    "ユースケース ID",
+                    "更新結果の確認区分",
+                    "照合キー・版",
+                    "更新結果の照合先",
+                    "再実行方針",
+                    "再実行の条件・中止基準",
+                    "照合番号",
+                ],
+                rows: vec![],
+            };
             let mut tests = Matrix {
                 title: "回帰試験観点",
                 header: vec![
@@ -396,6 +425,22 @@ impl<'a> Book<'a> {
                 };
                 let reference = &references[s.id.as_str()];
                 let id = val("useCaseId");
+                let gap = crate::quality::recovery_gap("use_case", &s.fields);
+                if gap.is_some()
+                    || s.fields
+                        .get("writeOutcome")
+                        .is_none_or(|v| v != "read_only")
+                {
+                    reconciliation.rows.push(vec![
+                        id.clone(),
+                        val("writeOutcome"),
+                        val("reconcileBy"),
+                        val("reconcileAt"),
+                        val("retryPolicy"),
+                        val("retryWhen"),
+                        reference.clone(),
+                    ]);
+                }
                 if edition == Edition::Business {
                     decisions.rows.push(vec![
                         id.clone(),
@@ -433,7 +478,10 @@ impl<'a> Book<'a> {
                         }
                     }
                 }
-                for issue in crate::quality::inspect("use_case", &s.fields) {
+                for issue in crate::quality::inspect("use_case", &s.fields)
+                    .into_iter()
+                    .chain(gap)
+                {
                     if edition.case_field(issue.field) {
                         notes.rows.push(vec![
                             id.clone(),
@@ -444,8 +492,11 @@ impl<'a> Book<'a> {
                     }
                 }
             }
+            if !reconciliation.rows.is_empty() {
+                summary.push(vec!["応答が途絶えた場合の注意（運用上の推奨）".into(),"応答がないだけで未登録と判断しない。再送を止め、「更新結果の照合」に示すキー・版で記録を照合する。登録済みなら再送しない。照合できなければ担当者に照会する。未登録でも再実行条件を満たすまでは再送しない。".into(),String::new()]);
+            }
             matrices.extend(
-                [decisions, data, tests, notes]
+                [decisions, data, reconciliation, tests, notes]
                     .into_iter()
                     .filter(|m| !m.rows.is_empty()),
             );
@@ -455,7 +506,7 @@ impl<'a> Book<'a> {
             accepted: p
                 .statements
                 .iter()
-                .filter(|s| edition.accepts(s))
+                .filter(accepts)
                 .map(|s| s.id.as_str())
                 .collect(),
             edition,
@@ -504,12 +555,28 @@ impl<'a> Book<'a> {
     }
 
     fn field_value<'b>(row: &'b StatementRow, key: &str) -> &'b str {
+        // The chapter and its worksheet must agree with the safety notice
+        // in the reconciliation matrix, including pre-contract drafts.
+        if matches!(key, "writeOutcome" | "retryPolicy" | "retryWhen")
+            && crate::quality::recovery_gap(&row.profile_id, &row.fields).is_some()
+        {
+            return match key {
+                "writeOutcome" => "未確認",
+                "retryPolicy" => "再送保留（安全上の注意）",
+                _ => "照合結果と手順が確定するまで再送しない。",
+            };
+        }
         match (
             key,
             row.fields.get(key).map(String::as_str).unwrap_or_default(),
         ) {
             ("businessBasis", "documented") => "提供された業務資料あり（根拠付録を参照）",
             ("businessBasis", "implementation") => "現行実装の観測（正式な業務要件ではない）",
+            ("writeOutcome", "read_only") => "参照専用",
+            ("writeOutcome", "verified") => "更新結果の判定方法を確認済み",
+            ("retryPolicy", "verified") => "条件付きで再実行可",
+            ("retryPolicy", "prohibited") => "再実行禁止",
+            ("writeOutcome" | "retryPolicy", v) if !v.is_empty() => "未確認",
             (_, value) => value,
         }
     }
@@ -519,6 +586,13 @@ impl<'a> Book<'a> {
     }
 
     fn render_markdown(&self, p: &Package) -> String {
+        let available_rules = self
+            .chapters
+            .iter()
+            .flat_map(|c| &c.rows)
+            .filter(|(s, _)| s.profile_id == "business_rule")
+            .map(|(s, _)| Self::field_value(s, "ruleId").trim())
+            .collect::<BTreeSet<_>>();
         let mut out = if p.is_limited() {
             format!("# {}（限定交付）\n\n", self.edition.title())
         } else {
@@ -638,15 +712,14 @@ impl<'a> Book<'a> {
                                 .bytes()
                                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
                     }) {
-                        let prefix = if self.edition == Edition::Business {
-                            ""
+                        if available_rules.contains(id) {
+                            out.push_str(&format!(
+                                "[共通ルール {id}](#{})  \n",
+                                id.to_ascii_lowercase()
+                            ));
                         } else {
-                            "business-spec.md"
-                        };
-                        out.push_str(&format!(
-                            "[共通ルール {id}]({prefix}#{})  \n",
-                            id.to_ascii_lowercase()
-                        ));
+                            out.push_str(&format!("共通ルール {id}（未照合）  \n"));
+                        }
                     }
                 }
                 for f in &chapter.fields {
@@ -697,7 +770,7 @@ impl<'a> Book<'a> {
             }
         }
         out.push_str("## 付録：根拠と固定版\n\n");
-        out.push_str("照合番号を起点に原資料のファイル名と参照箇所を示す。引用元の本文は収録対象外とする。\n\n");
+        out.push_str("照合番号を起点に「ソース群 / 相対パス」と参照箇所を示す。引用元の本文は収録対象外とする。\n\n");
         if self.edition != Edition::Legacy {
             block(
                 &mut out,
@@ -726,7 +799,7 @@ impl<'a> Book<'a> {
             out.push_str("- ");
             out.push_str(&self.references[e.statement_id.as_str()]);
             out.push('：');
-            out.push_str(&literal(&e.relative_path.replace(['\r', '\n'], " ")));
+            out.push_str(&literal(&scoped_path(&e.source_set_id, &e.relative_path)));
             let location = e
                 .locator
                 .clone()
@@ -765,6 +838,10 @@ impl<'a> Book<'a> {
                     out.push_str("  理由：");
                     block(&mut out, &row[4]);
                 }
+                for location in row[5].lines() {
+                    out.push_str("  根拠の位置：");
+                    block(&mut out, location);
+                }
             }
         }
         let workbook = match self.edition {
@@ -781,6 +858,11 @@ impl<'a> Book<'a> {
     }
 }
 
+// Relative paths and line numbers are unique only within a frozen source set.
+fn scoped_path(group: &str, path: &str) -> String {
+    format!("{group} / {path}").replace(['\r', '\n', '\t'], " ")
+}
+
 fn relationship_rows(p: &Package, references: &BTreeMap<&str, String>) -> Result<Vec<Row>> {
     let Some(bytes) = &p.graph else {
         return Ok(Vec::new());
@@ -794,7 +876,7 @@ fn relationship_rows(p: &Package, references: &BTreeMap<&str, String>) -> Result
     let sources: BTreeMap<_, _> = p
         .sources
         .iter()
-        .filter_map(|s| Some((s.source_id.as_deref()?, s.relative_path.as_str())))
+        .filter_map(|s| Some((s.source_id.as_deref()?, s)))
         .collect();
     graph
         .edges
@@ -826,8 +908,10 @@ fn relationship_rows(p: &Package, references: &BTreeMap<&str, String>) -> Result
                     .get(proof.source_id.as_str())
                     .ok_or(Error::Invalid("関係の根拠が交付範囲にありません"))?;
                 evidence.push(format!(
-                    "{source}（{}–{} 行）",
-                    proof.start_line, proof.end_line
+                    "{}（{}–{} 行）",
+                    scoped_path(&source.source_set_id, &source.relative_path),
+                    proof.start_line,
+                    proof.end_line
                 ));
             }
             let labels = edge

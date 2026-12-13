@@ -70,11 +70,38 @@ async function main() {
     await recommendation.getByRole('button',{name:/採用理由・判定待ち/}).press('Enter');
     assert.equal(await page.evaluate(()=>document.activeElement.id),'rs-reasons');
     await page.getByLabel('案件名（任意）',{exact:true}).fill('受注管理');
+    await page.getByLabel('今回確認する業務（任意）',{exact:true}).fill('発注');
+    // Lose the response, not the request: the real server already has a named
+    // case and a frozen Run. The next tab reload must reuse the same request.
+    const launchRequests=[];
+    let lostRun;
+    await page.route('**'+api+'/runs',async route=>{
+      if(route.request().method()!=='POST')return route.continue();
+      launchRequests.push(route.request().postDataJSON());
+      if(launchRequests.length!==1)return route.continue();
+      const response=await route.fetch();
+      assert(response.ok(),await response.text());
+      lostRun=await response.json();
+      return route.abort('failed');
+    });
+    await recommendation.getByRole('button',{name:'設計書一式の作成を始める'}).click();
+    await recommendation.getByText(/前回の作成依頼の結果/).waitFor();
+    await page.reload();
+    await recommendation.getByText(/前回の作成依頼の結果/).waitFor();
+    assert.equal(await page.getByLabel('案件名（任意）',{exact:true}).inputValue(),'受注管理');
+    assert.equal(await page.getByLabel('今回確認する業務（任意）',{exact:true}).inputValue(),'発注');
+    assert(await page.getByLabel('今回確認する業務（任意）',{exact:true}).isDisabled());
     await page.getByRole('button',{name:'設計書一式の作成を始める'}).click();
     await page.waitForURL(/run=.*#book/);
     const records=await (await fetch(url+api+'/cases',{headers})).json();
     assert.equal(records.length,1);
     assert.equal(records[0].title,'受注管理');
+    assert.equal(launchRequests.length,2);
+    assert.deepEqual(launchRequests[0],launchRequests[1]);
+    assert.equal(new URL(page.url()).searchParams.get('run'),lostRun.runId);
+    const read=async path=>(await fetch(url+api+path,{headers})).json();
+    const caseUrl='/cases/'+records[0].caseId;
+    assert.deepEqual((await read(caseUrl)).runIds,[lostRun.runId]);
     const nav=page.locator('.rail nav a');
     assert.equal(await nav.count(),11);
     for(let i=0;i<11;i++){
@@ -99,6 +126,30 @@ async function main() {
         assert(scroll<=width,await page.title()+' overflow '+width+' / '+scroll);
       }
     }
+    // A fresh source version may reuse the same paths: never merge it into the
+    // previous Snapshot or register a second unrelated case.
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
+    await page.getByRole('checkbox',{name:/この案件の新版として取り込む/}).check();
+    await page.getByRole('tab',{name:'フォルダー・ファイル'}).click();
+    await add.setInputFiles(file('OrderMapper.java','public interface OrderMapper { void update(); }'));
+    await page.getByRole('button',{name:'固定版として保存'}).click();
+    const register=recommendation.getByRole('button',{name:'この案件に固定版を登録して一式作成を始める'});
+    await register.waitFor();
+    const secondSnapshot=new URL(page.url()).searchParams.get('snapshot');
+    assert.notEqual(secondSnapshot,lostRun.input.snapshotId);
+    assert.equal((await read(caseUrl)).snapshotIds.length,1,'preview must not register a snapshot');
+    await page.reload();
+    await register.click();
+    await page.waitForURL(/run=.*#book/);
+    const secondRun=new URL(page.url()).searchParams.get('run');
+    const updated=await read(caseUrl);
+    assert.notEqual(secondRun,lostRun.runId);
+    assert.deepEqual(updated.runIds.sort(),[lostRun.runId,secondRun].sort());
+    assert.deepEqual(updated.snapshotIds.sort(),[lostRun.input.snapshotId,secondSnapshot].sort());
+    assert.equal((await read('/snapshots/'+secondSnapshot)).files.length,1);
+    assert.equal((await read('/snapshots/'+lostRun.input.snapshotId)).files.length,5);
+    assert.equal((await read('/cases')).length,1);
+
     const post=async (pathname,body)=>{
       const res=await fetch(url+api+pathname,{method:'POST',headers,body:JSON.stringify(body)});
       assert(res.ok,await res.clone().text());
@@ -110,6 +161,61 @@ async function main() {
       {sourceSetId:'orders',relativePath:'rules.md',text:'注文条件'},
       {sourceSetId:'other',relativePath:'Audit.java',text:'class Audit {}'}
     ],excluded:[]});
+    // Unsubmitted intake belongs to its case. If an old file with the same
+    // path survives, duplicate handling keeps A's content in B's new version.
+    const otherCase=await post('/cases',{title:'在庫管理',snapshotId:sources.snapshotId,idempotencyKey:'inventory'});
+    const intake=()=>page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'資料・生成範囲',exact:true}).click();
+    await page.goto(url+'/?case='+records[0].caseId+'#intake');
+    await page.getByRole('checkbox',{name:/この案件の新版として取り込む：受注管理/}).check();
+    await add.setInputFiles([file('Entry.java','class OrderEntry {}'),file('order.bin','unsupported')]);
+    await page.getByText('1 件を準備中',{exact:true}).waitFor();
+    const tab=name=>page.getByRole('tab',{name,exact:true}).click();
+    await tab('リポジトリ URL');
+    const repo=page.getByRole('textbox',{name:'リポジトリ URL',exact:true});
+    await repo.fill('https://example.invalid/orders.git');
+    await tab('ZIP');
+    await page.getByLabel('ZIP ファイル',{exact:true}).setInputFiles(file('orders.zip','not submitted'));
+    await tab('フォルダー・ファイル');
+    await page.getByText('1 件を準備中',{exact:true}).waitFor();
+    await page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'復元と引継ぎ'}).click();
+    await page.getByText(/保存済みの復元案件（/).click();
+    const switchCase=page.getByRole('button',{name:/在庫管理/});
+    const overview=()=>page.getByRole('navigation',{name:'ワークフロー'}).getByRole('link',{name:'復元と引継ぎ'}).click();
+    await Promise.all([
+      page.waitForEvent('dialog').then(async dialog=>{
+        const warning=dialog.message();
+        await dialog.dismiss();
+        assert.match(warning,/未保存/);
+      }),
+      switchCase.click()
+    ]);
+    assert.equal(new URL(page.url()).searchParams.get('case'),records[0].caseId);
+    await intake();
+    await page.getByText('1 件を準備中',{exact:true}).waitFor();
+    await tab('リポジトリ URL');
+    assert.equal(await repo.inputValue(),'https://example.invalid/orders.git');
+    await tab('ZIP');
+    assert(await page.getByRole('button',{name:'ZIP を取り込む',exact:true}).isEnabled());
+    await tab('フォルダー・ファイル');
+    await overview();
+    page.once('dialog',dialog=>dialog.accept());
+    await switchCase.click();
+    await page.getByRole('heading',{name:'在庫管理',exact:true}).waitFor();
+    await intake();
+    await page.getByRole('checkbox',{name:/この案件の新版として取り込む：在庫管理/}).check();
+    await tab('リポジトリ URL');
+    assert.equal(await repo.inputValue(),'');
+    await tab('ZIP');
+    assert(await page.getByRole('button',{name:'ZIP を取り込む',exact:true}).isDisabled());
+    await tab('フォルダー・ファイル');
+    await add.setInputFiles(file('Entry.java','class StockEntry {}'));
+    await page.getByRole('button',{name:'固定版として保存'}).click();
+    await register.waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('case'),otherCase.caseId);
+    const fixed=await read('/snapshots/'+new URL(page.url()).searchParams.get('snapshot'));
+    const quote=await post('/snapshots/'+fixed.snapshotId+'/read',{sourceId:fixed.files[0].sourceId,startLine:1,endLine:1});
+    assert.equal(quote.excerpt,'class StockEntry {}','new case must never keep the previous case’s same-path source');
+    assert.deepEqual(fixed.excluded,[]);
     await page.goto(url+'/?snapshot='+sources.snapshotId+'#profile');
     await page.getByText('資料群を絞る（指定なしは全体）').click();
     await page.getByRole('checkbox',{name:'orders',exact:true}).check();
@@ -142,6 +248,24 @@ async function main() {
     await page.reload();
     await recommendation.getByText(/この Run は一部の資料群に限定/).waitFor();
     assert.equal(await retry.count(),0);
+    // Do not let a whole-Snapshot search or an old quote leak across scopes.
+    await page.goto(url+'/?run='+frozenId+'#evidence');
+    await page.getByText(/この Run の対象資料 2 件/).waitFor();
+    await page.getByText('ファイルを指定して開く').click();
+    const entries=page.getByLabel('原文ファイル').locator('option');
+    assert.equal(await entries.count(),3); // placeholder, Order.java, rules.md
+    assert.equal(await entries.filter({hasText:'Audit.java'}).count(),0);
+    await page.getByLabel('検索語',{exact:true}).fill('class');
+    const scopedResponse=page.waitForResponse(url+api+'/runs/'+frozenId+'/indexed-search');
+    await page.getByRole('button',{name:'検索',exact:true}).click();
+    const scopedSearch=await (await scopedResponse).json();
+    assert.equal(scopedSearch.indexedCount,2);
+    assert.deepEqual(scopedSearch.hits.map(hit=>hit.file.relativePath),['Order.java']);
+    await page.getByRole('button',{name:/Order.java:1/}).click();
+    const runQuote=page.waitForResponse(url+api+'/runs/'+frozenId+'/read');
+    await page.getByRole('button',{name:'原文を開く'}).click();
+    assert.equal((await (await runQuote).json()).file.sourceSetId,'orders');
+    await page.locator('#evidence .quote').getByText('class Order {}',{exact:true}).waitFor();
     // A declaration on the second page must be reachable from page one by search.
     const batch=await post('/snapshots',{files:[{sourceSetId:'app',relativePath:'all.sql',
       text:Array.from({length:650},(_,i)=>'CREATE TABLE ledger_'+i+' (id int);').join('\n')}]});
@@ -160,7 +284,7 @@ async function main() {
     await section.getByText('ledger_649',{exact:true}).waitFor();
     assert.equal(await section.locator('tbody tr').count(),1);
     assert.deepEqual(errors,[]);
-    console.log('Passed: import preview, duplicate, named case, filtered Run reload/retry, MyBatis and JPA evidence, 11 workspaces and 3 widths.');
+    console.log('Passed: import preview, duplicate, lost /runs response and reload, named case versioning, cross-case import isolation, filtered Run reload/retry, MyBatis and JPA evidence, 11 workspaces and 3 widths.');
   } finally {
     await browser?.close();
     if (server && server.exitCode === null && server.signalCode === null) {

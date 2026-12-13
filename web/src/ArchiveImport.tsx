@@ -20,9 +20,9 @@ export type ArchiveSnapshot = {
   }[];
 };
 
-type Props = { onPending:(value:boolean)=>void; busy: boolean; onImported: (snapshot: ArchiveSnapshot, merged: boolean) => void; baseSnapshotId?: string };
+type Props = { beforeImport:(merge:boolean)=>boolean; onPending:(value:boolean)=>void; busy: boolean; onImported: (snapshot: ArchiveSnapshot, merged: boolean) => void; baseSnapshotId?: string };
 
-export function ArchiveImport({ onPending, busy, onImported, baseSnapshotId }: Props) {
+export function ArchiveImport({ beforeImport, onPending, busy, onImported, baseSnapshotId }: Props) {
   const [archive, setArchive] = useState<File | null>(null);
   const [sourceGroup, setSourceGroup] = useState('archive-01');
   const [vcs, setVcs] = useState(blankVcs);
@@ -51,6 +51,7 @@ export function ArchiveImport({ onPending, busy, onImported, baseSnapshotId }: P
       setError('ZIP ファイルの上限は 16 MiB です。');
       return;
     }
+    if(!beforeImport(merge))return;
     setPending(true); onPending(true);
     try {
       const query = new URLSearchParams({ cp932: String(cp932) });

@@ -355,7 +355,12 @@ impl Repository {
         {
             return Err(Error::Invalid("グラフの上限を超えています"));
         }
-        self.snapshot(project, &current.snapshot_id)?;
+        let scoped_files: BTreeMap<_, _> = self
+            .run_snapshot(project, run_id)?
+            .files
+            .into_iter()
+            .map(|f| (f.source_id.clone(), f))
+            .collect();
         let mut nodes = BTreeMap::new();
         for node in &input.nodes {
             slug(&node.id)?;
@@ -425,9 +430,13 @@ impl Repository {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let proof = self
-                            .evidence(
+                            .evidence_file(
                                 project,
                                 &current.snapshot_id,
+                                scoped_files
+                                    .get(&proof.source_id)
+                                    .ok_or(Error::Invalid("この Run の対象資料に根拠がありません"))?
+                                    .clone(),
                                 ReadRequest {
                                     source_id: proof.source_id.clone(),
                                     start_line: proof.start_line,
@@ -555,6 +564,27 @@ impl Repository {
         input: GraphQuery,
     ) -> Result<GraphResult> {
         let graph = self.graph(project, run_id)?;
+        // A legacy Run may have acquired a narrower scope after the Graph
+        // was saved. Keep the editable original, but do not return mixed
+        // conclusions (or silently omit their evidence) to an investigator.
+        if graph.edges.iter().any(|e| !e.evidence.is_empty()) {
+            let sources: BTreeSet<_> = self
+                .run_snapshot(project, run_id)?
+                .files
+                .into_iter()
+                .map(|f| f.source_id)
+                .collect();
+            if graph
+                .edges
+                .iter()
+                .flat_map(|e| &e.evidence)
+                .any(|e| !sources.contains(&e.source_id))
+            {
+                return Err(Error::Invalid(
+                    "対象外の根拠があります。Web でグラフを確認してください",
+                ));
+            }
+        }
         let depth = input.depth.unwrap_or(1);
         let limit = input.limit.unwrap_or(30);
         let needle = input.query.as_deref().unwrap_or("").trim().to_lowercase();

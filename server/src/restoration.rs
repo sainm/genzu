@@ -384,7 +384,87 @@ pub struct IssuedDelivery {
     pub issued_at: u64,
     pub sha256: String,
     pub bytes: usize,
+    /// v1 has no persisted slice; never infer it from the current draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_case_ids: Option<Vec<String>>,
 }
+impl IssuedDelivery {
+    fn expected_id(&self) -> Result<String> {
+        match &self.use_case_ids {
+            Some(ids) => Ok(digest(
+                serde_json::to_vec(&(
+                    "genzu.issued-delivery.v2",
+                    &self.run_id,
+                    &self.snapshot_id,
+                    self.revision,
+                    &self.mode,
+                    &self.sha256,
+                    self.bytes,
+                    ids,
+                ))
+                .map_err(|_| Error::Unavailable)?,
+            )),
+            None => Ok(digest(format!(
+                "genzu.issued-delivery.v1\0{}\0{}\0{}\0{}",
+                self.run_id, self.revision, self.mode, self.sha256
+            ))),
+        }
+    }
+}
+
+/// Source the receipt from the immutable bytes actually issued, never from
+/// the latest draft (which may already have been reopened or rescoped).
+fn issued_scope(
+    bytes: &[u8],
+    run_id: &str,
+    snapshot_id: &str,
+    revision: u64,
+    mode: &str,
+) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Scope {
+        mode: String,
+        use_case_ids: Vec<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Manifest {
+        run_id: String,
+        snapshot_id: String,
+        document_version: u64,
+        output_kind: String,
+        delivery_scope: Scope,
+    }
+    let mut zip =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| Error::Unavailable)?;
+    let manifest = zip
+        .by_name("delivery-manifest.json")
+        .map_err(|_| Error::Unavailable)?;
+    if manifest.size() > bytes.len() as u64 {
+        return Err(Error::Unavailable);
+    }
+    let m: Manifest = serde_json::from_reader(std::io::BufReader::new(manifest))
+        .map_err(|_| Error::Unavailable)?;
+    let ids = m.delivery_scope.use_case_ids;
+    if m.run_id != run_id
+        || m.snapshot_id != snapshot_id
+        || m.document_version != revision
+        || m.output_kind != mode
+        || m.delivery_scope.mode != mode
+        || ids.is_empty()
+        || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+        || ids
+            .iter()
+            .any(|id| !crate::handoff::canonical_use_case_id(id))
+    {
+        return Err(Error::Invalid(
+            "交付対象・固定版または文書版が交付 ZIP と一致しません",
+        ));
+    }
+    Ok(ids)
+}
+
 impl Repository {
     fn delivery_directory(&self, project: &str, run_id: &str) -> Result<std::path::PathBuf> {
         hash_id(run_id)?;
@@ -413,14 +493,10 @@ impl Repository {
         }
         let dir = self.delivery_directory(project, run_id)?;
         let sha256 = digest(bytes);
-        let delivery_id = digest(format!(
-            "genzu.issued-delivery.v1\0{run_id}\0{revision}\0{mode}\0{sha256}"
-        ));
-        let receipt_path = dir.join(&delivery_id);
-        // Only a receipt makes a package visible; bytes are published first.
-        write_once(&dir.join("blobs").join(&sha256), bytes)?;
-        let receipt = IssuedDelivery {
-            delivery_id: delivery_id.clone(),
+        let ids = issued_scope(bytes, run_id, &run.input.snapshot_id, revision, mode)?;
+        let mut receipt = IssuedDelivery {
+            delivery_id: String::new(),
+            use_case_ids: Some(ids),
             run_id: run_id.into(),
             snapshot_id: run.input.snapshot_id,
             revision,
@@ -432,6 +508,11 @@ impl Repository {
             sha256,
             bytes: bytes.len(),
         };
+        let delivery_id = receipt.expected_id()?;
+        receipt.delivery_id.clone_from(&delivery_id);
+        let receipt_path = dir.join(&delivery_id);
+        // Only a receipt makes a package visible; bytes are published first.
+        write_once(&dir.join("blobs").join(&receipt.sha256), bytes)?;
         match write_json(&receipt_path, &receipt) {
             Ok(()) => Ok(Some(receipt)),
             Err(Error::Conflict) => Ok(Some(self.issued_receipt(project, run_id, &delivery_id)?)),
@@ -452,11 +533,7 @@ impl Repository {
         if r.run_id != run_id
             || r.delivery_id != delivery_id
             || !matches!(r.mode.as_str(), "formal" | "limited")
-            || r.delivery_id
-                != digest(format!(
-                    "genzu.issued-delivery.v1\0{run_id}\0{}\0{}\0{}",
-                    r.revision, r.mode, r.sha256
-                ))
+            || r.delivery_id != r.expected_id()?
         {
             return Err(Error::Unavailable);
         }

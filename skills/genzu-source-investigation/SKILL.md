@@ -34,7 +34,8 @@ Web からの引継ぎと別クライアントでの再開時は、利用者か�
 
 - `genzu_read_source` の `sourceRole` は固定資料に基づく。文書（`business_document` / `reference_document`）の引用は `side: "business"`、実装・補助資料は `side: "implementation"` とする。引用者が side を変更しても資料の役割は変わらない。
 - 1 記述の `sourceRefs` は `genzu_get_generation_guide.templates.sourceRefLimits` に従う（`use_case` は 20 箇所、その他は 12 箇所。旧版で上限値がない場合は一律 12 箇所）。画面から更新先までの分岐と失敗時の経路を別々に引用する。引用数そのものを目的としない。
-- 観測済みの `use_case` は `fields` と同じ階層に `claimEvidence` を置く。キーは `genzu_get_generation_guide.claimEvidence.required` の全項目と、`whenWritten` のうち本文を記載した項目。各値は、当該行の `sourceRefs` に登録した `evidenceId` の重複しない配列。各項目に必ず対応する実装資料（`implementation`）の原文を含める。例：`"claimEvidence":{"rules":["実装の判定箇所のID"],"exceptions":["例外処理のID"],"data":["入出力のID"],"transaction":["境界のID"],"failure":["失敗時の処理のID"]}`。プレースホルダーではなく実際の ID を使う。
+- 観測済みの `use_case` は `fields` と同じ階層に `claimEvidence` を置く。キーは `genzu_get_generation_guide.claimEvidence.required` の全項目と、`whenWritten` のうち本文を記載した項目。各値は、当該行の `sourceRefs` に登録した `evidenceId` の重複しない配列。各項目に必ず対応する実装資料（`implementation`）の原文を含める。入口、業務の流れ、処理順・分岐はそれぞれ対応する原文を指定し、一括の引用で代用しない。プレースホルダーではなく実際の ID を使う。
+- 交付対象の観測済み用例には、読取のみなら `writeOutcome=read_only`、書込ありなら `writeOutcome=verified`、`writeSet`、`reconcileBy`（照合する安定した ID・版）、`reconcileAt`（照合する記録）、`retryPolicy=verified|prohibited`、`retryWhen`（照合結果別の再試行条件または中止条件）を記載し、それぞれの根拠を付ける。応答が返らないことを未書込とみなさない。根拠が足りなければ `unknown` と調査方法を残し、確認済みの再送手順を作り出さない。
 - `documented` とする場合は `rules` に実装の引用に加え、`restorationPlan.businessDocumentIds` で利用者が指定した業務資料（`business_document`）の引用も含める。指定がない場合に README・コメント・テスト・資料群名で代用しない。実装の観測だけなら `implementation`、必要な根拠がなければ理由付きの `unresolved` として提出する。関係のない箇所を機械的に全項目へ転記しない。
 
 ## v0.4 の復元案件
@@ -48,7 +49,7 @@ Web からの引継ぎと別クライアントでの再開時は、利用者か�
 
 成功応答には新しい計画版と追加単位が入る。通常の取得ループで追加分も処理する。概要・用例の執筆中に追加した場合は、それらのリースが更新されるので古いリースで提出せず再取得する。競合した場合は `genzu_get_generation` で現状を確認し、必要な場合だけ有効なリースで再提案する。通信の失敗で結果が不明なら同じ入力を同じキーで再送する。利用者に章の選択や再入力を求めない。
 
-差戻し後に `revisionRepair` がある場合は一式生成を再開始せず、`genzu_get_run` から指摘と元の記述を確認する。`genzu_claim_run` で現リビジョンの試行を取得し、`genzu_submit_draft` には `statementIds` に含まれる修正対象だけを送る。元の statement ID、章、UC／BR ID を維持する。記述にない資料を外部から追加せず、不足なら不足として返す。他の正文と判断の保持・再照合は Genzu が管理する。
+差戻し後に `revisionRepair` がある場合は一式生成を再開始せず、`genzu_get_run` から指摘と元の記述を確認する。`genzu_claim_run` で現リビジョンの試行を取得し、`genzu_submit_draft` には `statementIds` に含まれる修正対象だけを送る。元の statement ID、章、UC／BR ID を維持する。記述にない資料を外部から追加せず、不足なら不足として返す。他の正文と判断の保持・再照合は Genzu が管理する。 Web で同一固定版に未調査の用例を登録した場合も、返された修正対象の仮記述 ID と新しい用例 ID を維持して、業務・技術の両内容を一行に提出する。入口候補を引用しただけでは業務網羅の確定にはならない。正式な入口対応は人が Web で照合する。
 
 ## 記述基準とデータアクセスの照合
 

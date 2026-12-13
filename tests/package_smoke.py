@@ -90,11 +90,15 @@ def main(package):
         with ZipFile(package.resolve()) as archive:
             archive.extractall(root)
         if os.name != "nt":
-            (root / "genzu").chmod(0o755)
+            # Some ZIP extractors do not restore Unix mode bits. The launcher,
+            # not this regression test, must make the private copy runnable.
+            (root / "genzu").chmod(0o600)
         prefix = "/api/v1/projects/workspace"
         data = root / "記録 元"
         restored = root / "記録 復元"
         with running(root, data) as base:
+            if os.name != "nt":
+                assert (root / "genzu").stat().st_mode & 0o777 == 0o700
             assert b"/assets/" in call(base, "/")
             snapshot = call(base, prefix+"/snapshots", {"files": [{
                 "sourceSetId": "app", "relativePath": "注文/Order.java", "text": "class Order {}\n"

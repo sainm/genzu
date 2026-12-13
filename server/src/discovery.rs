@@ -13,8 +13,12 @@ pub struct Entry {
     source_id: String,
     path: String,
     line: usize,
+    end_line: usize,
     kind: String,
     label: String,
+    // Overlap is a suggestion, never a reviewer decision.
+    candidates: BTreeSet<String>,
+    entry_candidates: BTreeSet<String>,
     linked: BTreeSet<String>,
 }
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -26,11 +30,14 @@ pub struct Check {
     pub basis: String,
     pub expected: Vec<String>,
     pub exclusions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub bindings: BTreeMap<String, Vec<String>>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Discovery {
     pub eligible: bool,
+    pub can_request: bool,
     pub inventory_hash: String,
     pub entries: Vec<Entry>,
     pub check: Option<Check>,
@@ -59,17 +66,27 @@ impl Discovery {
                 "業務一覧と確認済み用例が一致しません。欠落・重複・範囲外を確認してください",
             ));
         }
-        let missing: BTreeSet<_> = self
-            .entries
-            .iter()
-            .filter(|e| e.linked.is_empty())
-            .map(|e| &e.id)
-            .collect();
-        if missing != c.exclusions.keys().collect()
-            || c.exclusions.values().any(|s| !valid(s, 1000))
+        // Each operation must be explicitly bound to at least one cited,
+        // confirmed case OR excluded with a reason, never both. Validate the
+        // exact key set to reject stale rows and invented operation IDs.
+        if c.bindings.len() + c.exclusions.len() != self.entries.len()
+            || self
+                .entries
+                .iter()
+                .any(|e| match (c.bindings.get(&e.id), c.exclusions.get(&e.id)) {
+                    (Some(bindings), None) => {
+                        bindings.is_empty()
+                            || bindings.len() != bindings.iter().collect::<BTreeSet<_>>().len()
+                            || !bindings
+                                .iter()
+                                .all(|id| e.candidates.contains(id) && ids.contains(id))
+                    }
+                    (None, Some(reason)) => !valid(reason, 1000),
+                    _ => true,
+                })
         {
             return Err(Error::Invalid(
-                "未対応の入口を再調査するか、対象外の理由を個別に記入してください",
+                "入口ごとに引用と用例の対応を確認するか、対象外の理由を個別に記入してください",
             ));
         }
         Ok(())
@@ -113,9 +130,16 @@ impl Repository {
                 if approved.contains(&row.id) {
                     confirmed.insert(id.clone());
                     for r in &row.source_refs {
-                        refs.entry(&r.source_id)
-                            .or_default()
-                            .push((r.start_line, r.end_line, id));
+                        let entry_proof = row
+                            .claim_evidence
+                            .get("entry")
+                            .is_some_and(|ids| ids.contains(&r.evidence_id));
+                        refs.entry(&r.source_id).or_default().push((
+                            r.start_line,
+                            r.end_line,
+                            id,
+                            entry_proof,
+                        ));
                     }
                 }
             }
@@ -133,32 +157,39 @@ impl Repository {
                 incomplete = true;
                 continue;
             };
-            crate::structure::entry_lines(&f.relative_path, &src, |line, end, kind, label| {
+            crate::structure::entry_lines(f, &src, |line, end, kind, label| {
                 if entries.len() >= 16_000 {
                     incomplete = true;
                     return;
                 }
-                let linked = refs
-                    .get(f.source_id.as_str())
-                    .into_iter()
-                    .flatten()
-                    .filter(|(a, b, _)| *a <= end && *b >= line)
-                    .map(|(_, _, id)| (*id).clone())
-                    .collect();
+                let mut candidates = BTreeSet::new();
+                let mut entry_candidates = BTreeSet::new();
+                for (a, b, id, entry_proof) in refs.get(f.source_id.as_str()).into_iter().flatten()
+                {
+                    if *a <= end && *b >= line {
+                        candidates.insert((*id).clone());
+                        if *entry_proof {
+                            entry_candidates.insert((*id).clone());
+                        }
+                    }
+                }
                 entries.push(Entry {
                     id: digest(format!("{}:{line}:{kind}:{}", f.source_id, entries.len())),
                     source_id: f.source_id.clone(),
                     path: format!("{}/{}", f.source_set_id, f.relative_path),
                     line,
+                    end_line: end,
                     kind: kind.into(),
                     label: label.into(),
-                    linked,
+                    candidates,
+                    entry_candidates,
+                    linked: BTreeSet::new(),
                 });
             });
         }
         let hash = digest(
             serde_json::to_vec(&(
-                "discovery-v1",
+                "discovery-v2-operation-bindings",
                 &w.run_id,
                 &w.snapshot_id,
                 w.revision,
@@ -177,8 +208,16 @@ impl Repository {
             Err(Error::Missing) => None,
             Err(e) => return Err(e),
         };
-        let audit = Discovery {
+        let mut audit = Discovery {
             eligible,
+            can_request: matches!(
+                w.state,
+                crate::workflow::State::Reviewed | crate::workflow::State::ReviewReady
+            ) && draft.origin == crate::workflow::Origin::Generated
+                && g.workflow_revision.is_some()
+                && g.planned_profiles
+                    .iter()
+                    .any(|profile| profile == "use_case"),
             inventory_hash: hash,
             entries,
             check,
@@ -189,6 +228,11 @@ impl Repository {
         if let Some(c) = &audit.check
             && audit.validate(c, w.revision).is_ok()
         {
+            for entry in &mut audit.entries {
+                if let Some(ids) = c.bindings.get(&entry.id) {
+                    entry.linked.extend(ids.iter().cloned());
+                }
+            }
             report.discovery_complete = true;
             report.formal_allowed = eligible;
         }

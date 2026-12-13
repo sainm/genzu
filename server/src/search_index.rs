@@ -163,12 +163,12 @@ fn fts_phrase(query: &str) -> String {
 }
 
 impl Repository {
-    fn derived_index(&self, snapshot: &Snapshot, root: &Path) -> Result<Store> {
+    fn derived_index(&self, snapshot: &Snapshot, root: &Path, index_id: &str) -> Result<Store> {
         let dir = root.join("search-index-v1");
         fs::create_dir_all(&dir).map_err(|_| Error::Unavailable)?;
-        let index = dir.join(format!("{}.sqlite", snapshot.snapshot_id));
+        let index = dir.join(format!("{index_id}.sqlite"));
         match fs::symlink_metadata(&index) {
-            Ok(_) => return Store::open(&index, None, &snapshot.snapshot_id),
+            Ok(_) => return Store::open(&index, None, index_id),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return Err(Error::Unavailable),
         }
@@ -198,7 +198,7 @@ impl Repository {
             )).map_err(db_error)?;
             let transaction = db.transaction().map_err(db_error)?;
             transaction
-                .execute("INSERT INTO identity VALUES (?1)", [&snapshot.snapshot_id])
+                .execute("INSERT INTO identity VALUES (?1)", [index_id])
                 .map_err(db_error)?;
             let mut complete = true;
             {
@@ -274,10 +274,10 @@ impl Repository {
                 {
                     return Err(Error::Unavailable);
                 }
-                Store::open(&index, None, &snapshot.snapshot_id)
+                Store::open(&index, None, index_id)
             }
             // Never save an incomplete index permanently. Another query can recover a restored blob.
-            Ok(false) => Store::open(&tmp, Some(tmp.clone()), &snapshot.snapshot_id),
+            Ok(false) => Store::open(&tmp, Some(tmp.clone()), index_id),
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
                 Err(e)
@@ -290,6 +290,26 @@ impl Repository {
         project: &str,
         snapshot_id: &str,
         req: IndexedSearchRequest,
+    ) -> Result<IndexedSearchPage> {
+        self.search_index_in(project, self.snapshot(project, snapshot_id)?, req, None)
+    }
+
+    pub fn run_indexed_search(
+        &self,
+        project: &str,
+        run_id: &str,
+        req: IndexedSearchRequest,
+    ) -> Result<IndexedSearchPage> {
+        let snapshot = self.run_projection(project, run_id, req.source_set_id.as_deref())?;
+        self.search_index_in(project, snapshot, req, Some(run_id))
+    }
+
+    fn search_index_in(
+        &self,
+        project: &str,
+        snap: Snapshot,
+        req: IndexedSearchRequest,
+        run_id: Option<&str>,
     ) -> Result<IndexedSearchPage> {
         let q = req.query.trim();
         let limit = req.limit.unwrap_or(20);
@@ -321,9 +341,15 @@ impl Repository {
             extension: extension.map(str::to_ascii_lowercase),
         };
 
-        let snap = self.snapshot(project, snapshot_id)?;
+        // Ordinals in a projected manifest may differ from whole-Snapshot
+        // ordinals. Share an index only when the exact manifest matches.
+        let index_id = if run_id.is_some() {
+            snap.manifest_hash()?
+        } else {
+            snap.snapshot_id.clone()
+        };
         let root = self.project(project)?;
-        let store = self.derived_index(&snap, &root)?;
+        let store = self.derived_index(&snap, &root, &index_id)?;
         let db = store.connection()?;
         let signatures = signatures(db)?;
         let mut available = Vec::new();
@@ -363,10 +389,17 @@ impl Repository {
         } else {
             "complete"
         };
+        let cursor_scope = match run_id {
+            Some(id) => digest(format!(
+                "genzu.run.page.v1:{}:{id}:{index_id}",
+                snap.snapshot_id
+            )),
+            None => snap.snapshot_id.clone(),
+        };
         let canonical = serde_json::to_vec(&(
             "genzu.index.page.v1",
             project,
-            snapshot_id,
+            &cursor_scope,
             q,
             filter,
             &available,

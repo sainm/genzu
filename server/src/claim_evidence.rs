@@ -101,12 +101,26 @@ impl Repository {
 
 // Mandatory UC columns are always bound. More detailed claims, if supplied,
 // require their own attribution as well; an empty map is not a legacy bypass.
-pub const REQUIRED: &[&str] = &["rules", "exceptions", "data", "transaction", "failure"];
+pub const REQUIRED: &[&str] = &[
+    "workflow",
+    "rules",
+    "exceptions",
+    "entry",
+    "processing",
+    "data",
+    "transaction",
+    "failure",
+];
 pub const WHEN_WRITTEN: &[&str] = &[
     "preconditions",
     "postconditions",
     "readSet",
     "writeSet",
+    "writeOutcome",
+    "retryPolicy",
+    "reconcileBy",
+    "reconcileAt",
+    "retryWhen",
     "normalCondition",
     "normalExpected",
     "errorCondition",

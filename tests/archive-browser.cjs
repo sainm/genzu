@@ -48,6 +48,7 @@ async function main() {
     await page.getByText('取込記録・固定版 ID',{exact:true}).click();
     await page.getByText('索引対象外の資料 1 件', { exact: true }).click();
     await page.getByText('archive-01 / 設計/発送.txt', { exact: false }).waitFor();
+    const excludedVersion=new URL(page.url()).searchParams.get('snapshot');
 
     await encoding.check();
     await file.setInputFiles(zip);
@@ -67,6 +68,17 @@ async function main() {
     }});
     assert(created.ok(),await created.text());
     const managed=await created.json();
+    // The first import saw the exact same file but could not index its bytes.
+    // Neither switching CP932 on nor switching it off changes the file set.
+    const attach=api+'/cases/'+managed.caseId+'/snapshots';
+    const attached=await page.request.post(attach,{headers,data:{snapshotId:excludedVersion}});
+    assert(attached.ok(),await attached.text());
+    await page.goto(url+'/?snapshot='+excludedVersion+'&case='+managed.caseId+'#profile');
+    await page.getByText(/同じ案件の固定版と比較/).click();
+    await page.getByLabel('比較元の Run').selectOption(managed.runId);
+    const changed=page.locator('.change-list li').filter({hasText:'設計/発送.txt'});
+    await changed.waitFor();
+    assert.equal(await changed.locator('strong').innerText(),'今回未索引');
     await page.goto(url+'/?run='+managed.runId+'#intake');
     await page.getByText('資料を固定済み',{exact:true}).first().waitFor();
     await page.getByRole('tab',{name:'ZIP',exact:true}).click();
@@ -83,6 +95,8 @@ async function main() {
     assert.equal(await merge.isChecked(), false);
     const extended=new URL(page.url()).searchParams.get('snapshot');
     assert.notEqual(base,extended);
+    const savedExtended=await page.request.get(api+'/snapshots/'+extended,{headers});
+    assert((await savedExtended.json()).files.some(f=>f.sourceSetId==='archive-02'&&f.relativePath==='app/start.ts'));
     assert.equal(new URL(page.url()).searchParams.get('case'),managed.caseId);
     await page.goBack();
     await page.goBack();
@@ -93,8 +107,8 @@ async function main() {
     await register.waitFor();
     await page.getByText(/同じ案件の固定版と比較/).click();
     await page.getByLabel('比較元の Run').selectOption(managed.runId);
-    await page.locator('.change-list').getByText(/archive-02.*app\/start.ts/).waitFor();
-    const attach=api+'/cases/'+managed.caseId+'/snapshots';
+    await page.getByText(/比較元と今回の対象資料群が異なるため/).waitFor();
+    assert.equal(await page.locator('.change-list li').count(),0);
     await page.route(attach,r=>r.fulfill({status:503,json:{message:'登録を再試行'}}),{times:1});
     await register.click();
     await page.getByText('登録を再試行',{exact:true}).waitFor();

@@ -46,6 +46,137 @@ fn filler(text: &str) -> bool {
             | "未定"
     )
 }
+/// A missing recovery procedure is acceptable in an investigative draft, not
+/// in a newly issued UC. Never infer read-only from an omitted writeSet, nor
+/// a safe retry from a transaction annotation or a successful response.
+pub(crate) fn recovery_gap(profile: &str, fields: &Fields) -> Option<Finding> {
+    if profile != "use_case" {
+        return None;
+    }
+    let get = |key: &str| fields.get(key).map_or("", |s| s.trim());
+    let missing = |key: &str| {
+        let text = get(key);
+        text.is_empty()
+            || filler(text)
+            || matches!(
+                text.trim_end_matches('。'),
+                "未確認"
+                    | "不明"
+                    | "要確認"
+                    | "未調査"
+                    | "対象外"
+                    | "該当なし"
+                    | "なし"
+                    | "unknown"
+            )
+    };
+    // A conditional stop instruction ("不明時は再送しない") is not the same
+    // as an unresolved assertion ("更新範囲は不明。"). Only flag explicit
+    // contradictions; the reviewer must still check substance against sources.
+    let unresolved = |key: &str| {
+        get(key)
+            .split(['。', '；', '\n', '、'])
+            .map(str::trim)
+            .any(|part| {
+                [
+                    "未確認",
+                    "不明",
+                    "要確認",
+                    "未調査",
+                    "確認できない",
+                    "特定できない",
+                    "確認が必要",
+                ]
+                .iter()
+                .any(|suffix| part.ends_with(suffix))
+            })
+    };
+    let gap = |field, action| {
+        Some(Finding {
+            field,
+            label: crate::handoff::author_fields(profile)
+                .iter()
+                .find(|f| f.key == field)
+                .map_or(field, |f| f.label),
+            action,
+            blocking: true,
+        })
+    };
+    match get("writeOutcome") {
+        "read_only" => {
+            if [
+                "writeSet",
+                "reconcileBy",
+                "reconcileAt",
+                "retryPolicy",
+                "retryWhen",
+            ]
+            .iter()
+            .any(|key| !get(key).is_empty())
+                || ["data", "transaction", "processing", "postconditions"]
+                    .iter()
+                    .any(|key| {
+                        [
+                            "登録する",
+                            "書き込む",
+                            "更新する",
+                            "削除する",
+                            "挿入する",
+                            "保存する",
+                            "追加する",
+                        ]
+                        .iter()
+                        .any(|verb| get(key).contains(verb))
+                    })
+            {
+                return gap(
+                    "writeOutcome",
+                    "参照専用と更新・再実行の記述が一致しません。更新先と実装を再調査してください。",
+                );
+            }
+            return None;
+        }
+        "verified" => (),
+        _ => {
+            return gap(
+                "writeOutcome",
+                "更新の有無を原文で照合し、参照専用か更新結果を判定できる処理かを指定してください。結果が不明なまま再送しないでください。",
+            );
+        }
+    }
+    for (key, action) in [
+        ("writeSet", "更新先・条件を確認してください。"),
+        ("transaction", "書込みの確定・取消範囲を確認してください。"),
+        (
+            "failure",
+            "失敗時に残る記録、処理の停止条件を確認してください。",
+        ),
+        (
+            "reconcileBy",
+            "応答が途絶えた際に同じ更新を識別する受付番号や対象版を確認してください。",
+        ),
+        (
+            "reconcileAt",
+            "処理の成否を照合する記録と参照先を確認してください。",
+        ),
+        (
+            "retryWhen",
+            "再実行の許可条件または中止理由と、判断できない場合の確認先を記載してください。",
+        ),
+    ] {
+        if missing(key) || unresolved(key) {
+            return gap(key, action);
+        }
+    }
+    if !matches!(get("retryPolicy"), "prohibited" | "verified") {
+        return gap(
+            "retryPolicy",
+            "再実行の可否を確認してください。判断できない場合は再送せず、差し戻してください。",
+        );
+    }
+    None
+}
+
 pub fn inspect(profile: &str, fields: &Fields) -> Vec<Finding> {
     if !crate::generation::DUAL_PROFILES.contains(&profile) {
         return vec![];
@@ -155,6 +286,61 @@ pub fn validate(profile: &str, fields: &Fields) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unresolved_writes_stay_drafts_even_without_a_declared_write_set() {
+        let mut f = Fields::from([("data".into(), "公開記録を追加する。".into())]);
+        let gap = |f: &Fields| recovery_gap("use_case", f).map(|v| v.field);
+        assert_eq!(gap(&f), Some("writeOutcome"));
+        f.insert("writeOutcome".into(), "unknown".into());
+        assert!(validate("use_case", &f).is_ok());
+        assert_eq!(gap(&f), Some("writeOutcome"));
+        f.insert("writeOutcome".into(), "verified".into());
+        assert_eq!(gap(&f), Some("writeSet"));
+        for (key, val) in [
+            ("writeSet", "公開結果"),
+            ("transaction", "対象版をロックする"),
+            ("failure", "記録の追加を中止する"),
+            ("reconcileBy", "未確認"),
+            ("reconcileAt", "公開履歴"),
+            ("retryWhen", "担当者に照会し、再送を中止する。"),
+        ] {
+            f.insert(key.into(), val.into());
+        }
+        assert_eq!(gap(&f), Some("reconcileBy"));
+        f.insert("reconcileBy".into(), "申請番号・版".into());
+        for policy in ["unknown", "prohibited", "verified"] {
+            f.insert("retryPolicy".into(), policy.into());
+            assert_eq!(gap(&f), (policy == "unknown").then_some("retryPolicy"));
+        }
+        f.insert(
+            "transaction".into(),
+            "レコードを更新する。確定範囲は未確認。".into(),
+        );
+        assert_eq!(gap(&f), Some("transaction"));
+        f.insert("transaction".into(), "対象版をロックする".into());
+        f.insert("reconcileAt".into(), "照合先は不明".into());
+        assert_eq!(gap(&f), Some("reconcileAt"));
+        f.insert("reconcileAt".into(), "公開履歴".into());
+        f.insert(
+            "retryWhen".into(),
+            "結果が不明時は再送しない。公開担当者に照会する。".into(),
+        );
+        assert_eq!(gap(&f), None);
+        f.insert("writeOutcome".into(), "read_only".into());
+        assert_eq!(gap(&f), Some("writeOutcome"));
+        assert_eq!(
+            gap(&Fields::from([
+                ("writeOutcome".into(), "read_only".into()),
+                ("data".into(), "公開記録を登録する。".into())
+            ])),
+            Some("writeOutcome")
+        );
+        assert_eq!(
+            gap(&Fields::from([("writeOutcome".into(), "read_only".into())])),
+            None
+        );
+        assert!(recovery_gap("book_overview", &Fields::new()).is_none());
+    }
     #[test]
     fn separates_placeholder_repetition_and_unsupported_claims() {
         let mut f = Fields::from([("rules".into(), " TBD。 ".into())]);

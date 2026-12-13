@@ -106,6 +106,21 @@ def mcp(binary, env, run, *, observe=None):
             _stop(proc, observe)
 
 
+def check_recorded_contract(recorded, *, delivery=False):
+    """Flag historical fixtures; do not manufacture citations or re-grade them as current."""
+    gaps = {}
+    for fields, claims in recorded:
+        missing = ['claimEvidence.' + key for key in ('workflow', 'entry', 'processing') if not claims.get(key)]
+        if delivery and not fields.get('writeOutcome'):
+            missing.append('writeOutcome')
+        if missing:
+            gaps[fields['useCaseId']] = missing
+    if gaps:
+        raise SystemExit(json.dumps(dict(status='prior_contract', missing=gaps, replayed=False,
+            semanticAcceptance='not_assessed', liveAgent=False,
+            action='Re-author the missing fields with independent source evidence. Previous scores are historical.')))
+
+
 def submit(tool, snapshot, texts, draft, plan):
     # Never send the reviewer rubric or benchmark to MCP.
     files = {f['relativePath']: f['sourceId'] for f in snapshot['files']}
@@ -175,11 +190,12 @@ def validate_zip(raw, run, snapshot, uc, refs):
 
 def replay(binary, case, source, submission, dest):
     uc, title = CASES[case]
-    files, scope = source_manifest(case, source)
     raw = submission.read_bytes()
     draft = json.loads(raw)
     check(draft['uc']['useCaseId'] == uc and draft['uc']['businessBasis'] == 'implementation',
           'Wrong case or non-source basis')
+    check_recorded_contract([(draft['uc'], draft['claims'])])
+    files, scope = source_manifest(case, source)
     texts = {path: (source / path).read_bytes().decode('utf8') for path in files}
     check(all(digest(t.encode()) == files[k] for k, t in texts.items()), 'Input changed after scope check')
     body = [dict(relativePath=k, sourceSetId=k.split('/')[0], text=v) if case == 'petclinic' else

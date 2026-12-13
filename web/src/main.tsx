@@ -1,4 +1,5 @@
 import {VersionDiff} from './VersionDiff';
+import {readIntent,saveIntent,clearIntent,type StartIntent} from './StartIntent';
 import { StrictMode, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
@@ -117,7 +118,8 @@ function App() {
   const proofDialog=useRef<HTMLDialogElement>(null);
   const proofRequest=useRef(0);
   const startingBook=useRef(false);
-  const priorStart=useRef<{scope:string;body:Record<string,unknown>} | null>(null);
+  const [pendingStart,setPendingStart]=useState<StartIntent|null>(null);
+  const [versionCase,setVersionCase]=useState<string>();
   const previousFocus=useRef<HTMLElement|null>(null);
   const navHeading=useRef<HTMLHeadingElement>(null);
   useEffect(()=>{
@@ -157,11 +159,31 @@ function App() {
   const [vcs, setVcs] = useState(blankVcs);
   const [queuedOrigins, setQueuedOrigins] = useState<VcsOrigin[]>([]);
   const [skipped, setSkipped] = useState<Excluded[]>([]);
+  const currentCase=caseId??caseHistory?.caseId;
+  const unsaved=useRef({repository:false,archive:false});
+  // Keep drafts on tab changes and failed requests, never across cases. Only
+  // reset after the new case has actually opened and the user agreed to leave.
+  useEffect(()=>{
+    setQueued([]);setSkipped([]);setQueuedOrigins([]);setVcs(blankVcs);setSourceSet('source-01');
+    unsaved.current={repository:false,archive:false};
+  },[currentCase]);
+  function allowCaseChange(destination?:string,submitting?:SourceEntry){
+    if(currentCase===destination)return true;
+    const otherDraft=(submitting!=='local' && (queued.length||skipped.length||vcs.system))
+      || (submitting!=='repository' && unsaved.current.repository)
+      || (submitting!=='archive' && unsaved.current.archive);
+    return !otherDraft || window.confirm('案件を切り替えると、未保存のファイル選択・版の設定・ZIP・URL は破棄されます。切り替えますか？\nキャンセルすると、選択を残したまま現在の案件に戻れます。');
+  }
   const [lookupId, setLookupId] = useState(() => new URLSearchParams(location.search).get('run') ?? '');
   const [roots, setRoots] = useState<string[]>([]);
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [selection, setSelection] = useState<Source | null>(null);
   const [extendDocument, setExtendDocument] = useState(false);
+  const addingDocument=Boolean(extendDocument && snap?.excluded);
+  const documentGroups=new Set(addingDocument?[...(snap?.files??[]),...(snap?.excluded??[])].map(f=>f.sourceSetId):[]);
+  let docNumber=1;
+  while(documentGroups.has('docs-'+String(docNumber).padStart(2,'0')))docNumber++;
+  const docGroup='docs-'+String(docNumber).padStart(2,'0');
   const [evidence, setEvidence] = useState<Evidence | null>(null);
   const [start, setStart] = useState(1), [end, setEnd] = useState(1);
   const [target, setTarget] = useState('');
@@ -194,17 +216,21 @@ function App() {
     catch (e) { setError(e instanceof Error ? e.message : '操作に失敗しました'); }
     finally { setBusy(false); }
   }
-  function showSnapshot(s: Snapshot, navigate=true, keepCase=false) {
+  function showSnapshot(s: Snapshot, navigate=true, retainedCase?:string, restore=true) {
     ++proofRequest.current; setPeek(false);setPeekLoading(false);setPeekError('');
-    if(!keepCase){setCaseId(undefined);setCaseHistory(undefined);setProjectTitle('');setTarget('');}
+    setCaseId(retainedCase);setVersionCase(undefined);
+    setCaseHistory(record=>retainedCase && record?.caseId===retainedCase?record:undefined);
+    const pending=restore?readIntent(s.snapshotId,retainedCase):null;
+    setPendingStart(pending);
+    setProjectTitle(pending?.title??'');setTarget(pending?.target??'');
     if(snap?.snapshotId!==s.snapshotId)setPreviewRevision(undefined);
-    setSnap(s); setExtendDocument(false); setEvidence(null); setRun(null); setSelection(null); setStart(1); setEnd(1);
-    priorStart.current=null;setBookRetryRun(null); setBookInitial(null); setBookPhase(undefined); setBookGroups([]); setBusinessDocs([]); setDocFilter('');
+    setSnap(s); setExtendDocument(Boolean(s.excluded)); setEvidence(null); setRun(null); setSelection(null); setStart(1); setEnd(1);
+    setBookRetryRun(null); setBookInitial(null); setBookPhase(undefined); setBookGroups(pending?.groups??[]); setBusinessDocs(pending?.documents??[]); setDocFilter('');
     if(navigate){
       const url=new URL(location.href);
       url.searchParams.delete('run');url.searchParams.delete('focus');
-      if(keepCase && caseId)url.searchParams.set('case',caseId);
-      else if(!keepCase)url.searchParams.delete('case');
+      if(retainedCase)url.searchParams.set('case',retainedCase);
+      else url.searchParams.delete('case');
       url.searchParams.set('snapshot',s.snapshotId);url.hash='profile';
       history.pushState(history.state,'',url);
       setFocusStatement('');go('profile', 'profile', true);
@@ -251,24 +277,27 @@ function App() {
     setMessage(`${next.length} 件追加 · 除外は全選択で ${rejected.size} 件${duplicates?" · 同じパスの "+duplicates+" 件は追加せず、先に選んだ内容を保持しました。":""}${ignoredFiles?" · 管理ファイルなど "+ignoredFiles+" 件は対象外です。":""}`);
   }
   async function importNow() {
+    if(!allowCaseChange(versionCase,'local'))return;
     const s = await api<Snapshot>('/snapshots', { files: queued, excluded: skipped, vcsOrigins: queuedOrigins });
-    showSnapshot(s); setQueued([]); setSkipped([]); setQueuedOrigins([]); setVcs(blankVcs);
+    showSnapshot(s,true,versionCase); setQueued([]); setSkipped([]); setQueuedOrigins([]); setVcs(blankVcs);
     setRoots(previous => [...new Set([...previous, s.snapshotId])]);
     setMessage('固定版を保存しました。');
   }
   function imported(s: Snapshot, merged: boolean) {
-    showSnapshot(s,true,merged);
+    unsaved.current.archive=false;
+    showSnapshot(s,true,merged?caseId:versionCase);
     setRoots(previous => [...new Set([...previous, s.snapshotId])]);
     setMessage('ZIP の資料を固定版に保存しました。');
   }
+  const readPath=run?`/runs/${run.runId}/read`:`/snapshots/${snap?.snapshotId}/read`;
   function openEvidence(sourceId: string, startLine: number, endLine: number) {
-    const f = snap?.files.find(x => x.sourceId === sourceId);
+    const f = evidenceFiles.find(x => x.sourceId === sourceId);
     if (!f || !snap) return;
     selectFile(f, startLine); setEnd(endLine);
     const key=++proofRequest.current;
     previousFocus.current=document.activeElement instanceof HTMLElement?document.activeElement:null;
     setPeek(true);setPeekLoading(true);setPeekError('');
-    void api<Evidence>(`/snapshots/${snap.snapshotId}/read`,{sourceId,startLine,endLine}).then(next=>{
+    void api<Evidence>(readPath,{sourceId,startLine,endLine}).then(next=>{
       if(key!==proofRequest.current)return;
       if(next.snapshotId!==snap.snapshotId||next.file.sourceId!==sourceId)throw Error('根拠が選択した固定版と一致しません。');
       setEvidence(next);
@@ -276,33 +305,35 @@ function App() {
       .finally(()=>{if(key===proofRequest.current)setPeekLoading(false);});
   }
   async function importDocument(file: File) {
-    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(sourceSet)) throw Error('資料のソース群 ID を指定してください。');
+    if (queued.length || skipped.length) throw Error('先に選択中のソースを固定版として保存してください。');
     if (file.size > MAX_FILE) throw Error('資料の上限は 1 MiB です。');
+    if(!allowCaseChange(addingDocument?caseId:undefined))return;
     const query = new URLSearchParams({name:file.name});
-    if (extendDocument && snap?.excluded) query.set('baseSnapshotId',snap.snapshotId);
-    const res = await fetch(`${ROOT}/document/${encodeURIComponent(sourceSet)}?${query}`, {
+    if (addingDocument && snap) query.set('baseSnapshotId',snap.snapshotId);
+    const res = await fetch(`${ROOT}/document/${encodeURIComponent(docGroup)}?${query}`, {
       method:'POST', headers:{'X-Genzu-Local':'1','Content-Type':'application/octet-stream'}, body:file,
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) throw Error(data?.message ?? `資料の取込に失敗しました（HTTP ${res.status}）`);
-    showSnapshot(data as Snapshot,true,Boolean(extendDocument && snap?.excluded));
+    showSnapshot(data as Snapshot,true,addingDocument?caseId:undefined);
     setRoots(previous => [...new Set([...previous, (data as Snapshot).snapshotId])]);
     setMessage('設計資料を固定版に保存しました。抽出位置から根拠を確認できます。');
   }
   async function read(e: FormEvent) {
     e.preventDefault();
-    if (!snap || !selection) return;
+    if (!snap || !selection || !evidenceFiles.some(f=>f.sourceId===selection.sourceId)) return;
     setEvidence(null);
-    await handling(async () => setEvidence(await api<Evidence>(`/snapshots/${snap.snapshotId}/read`, {
+    await handling(async () => setEvidence(await api<Evidence>(readPath, {
       sourceId: selection.sourceId, startLine: start, endLine: end,
     })));
   }
   async function freeze(e: FormEvent) {
     e.preventDefault();
-    if (!snap) return;
+    if (!snap || !allowCaseChange()) return;
     await handling(async () => {
       const next = await api<Run>('/runs', { snapshotId: snap.snapshotId, target, idempotencyKey: crypto.randomUUID() });
       setRun(next); setLookupId(next.runId); setBookRetryRun(null); setBookInitial(null); setBookPhase(undefined);
+      setBookGroups([]);setBusinessDocs([]);setPendingStart(null);setVersionCase(undefined);
       const url=new URL(location.href);url.searchParams.set('run',next.runId);url.searchParams.delete('snapshot');url.searchParams.delete('case');setCaseId(undefined);setCaseHistory(undefined);
       history.replaceState(history.state,'',url);
       resource.current=resourceKey();
@@ -313,21 +344,28 @@ function App() {
   const needsRegistration=Boolean(caseId && snap && !run && !caseHistory?.snapshotIds.includes(snap.snapshotId));
   async function startBook() {
     if (!snap || busy || startingBook.current) return;
+    if(!caseId && !bookRetryRun && !allowCaseChange('new-case'))return;
     startingBook.current=true;
     const fixed = snap;
-    const scope=JSON.stringify([fixed.snapshotId,target.trim(),projectTitle.trim(),caseId,bookGroups,selectedDocs,previewRevision]);
-    if(priorStart.current?.scope!==scope) priorStart.current={scope,body:{
-      snapshotId:fixed.snapshotId,target:target.trim()||'固定資料の全範囲',idempotencyKey:crypto.randomUUID(),
-      studio:{sourceSetIds:bookGroups, ...(caseId?{caseId}:{}),
-        ...(selectedDocs.length?{businessDocumentIds:selectedDocs}:{}),
-        ...(!bookGroups.length && !selectedDocs.length && previewRevision!==undefined?{planRevision:previewRevision}:{})},
-    }};
-    const body=priorStart.current.body;
     await handling(async () => {
-      if(!caseId && projectTitle.trim() && !bookRetryRun){
-        const record=await api<CaseHeader>('/cases',{title:projectTitle.trim(),snapshotId:fixed.snapshotId,idempotencyKey:body.idempotencyKey});
+      const intent:StartIntent=pendingStart??{
+        snapshotId:fixed.snapshotId,caseId,title:projectTitle.trim(),target:target.trim(),
+        groups:bookGroups,documents:selectedDocs,revision:selectedDocs.length?undefined:previewRevision,key:crypto.randomUUID()
+      };
+      if(!bookRetryRun){
+        saveIntent(intent);
+        setPendingStart(intent);
+      }
+      const body={
+        snapshotId:fixed.snapshotId,target:intent.target||'固定資料の全範囲',idempotencyKey:intent.key,
+        studio:{sourceSetIds:intent.groups,caseId:intent.caseId,
+          ...(intent.documents.length?{businessDocumentIds:intent.documents}:{}),
+          ...(intent.revision?{planRevision:intent.revision}:{})},
+      };
+      if(!intent.caseId && intent.title && !bookRetryRun){
+        const record=await api<CaseHeader>('/cases',{title:intent.title,snapshotId:fixed.snapshotId,idempotencyKey:intent.key});
         if(record.initialSnapshotId!==fixed.snapshotId || !record.caseId)throw Error('案件と固定版の対応を確認できません。');
-        body.studio={...(body.studio as object),caseId:record.caseId};
+        body.studio.caseId=record.caseId;
       }
       if(caseId && needsRegistration){
         // Re-read before retrying in case the previous response was lost.
@@ -340,6 +378,8 @@ function App() {
         setCaseHistory(record);
       }
       const next=bookRetryRun?.input.snapshotId===fixed.snapshotId?bookRetryRun:await api<Run>('/runs',body);
+      if(!next?.runId || next.input?.snapshotId!==fixed.snapshotId || (body.studio.caseId && next.caseId!==body.studio.caseId))
+        throw Error('回答の案件または固定版を確認できません。同じ依頼で再試行してください。');
       setRun(next); setLookupId(next.runId); setBookRetryRun(next); setBookInitial(null); setBookPhase(undefined);
       // The Run and its immutable selection are durable before generation starts.
       // A reload during a lost/failed response must not start a second Run.
@@ -348,18 +388,18 @@ function App() {
         history.replaceState(history.state,'',`/?run=${encodeURIComponent(next.runId)}#profile`);
         resource.current=resourceKey();
       }
-      const plan = await getGeneration(next.runId, {start:true,sourceSetIds:bookGroups});
+      clearIntent(intent);setPendingStart(null);
+      const plan = await getGeneration(next.runId, {start:true,sourceSetIds:intent.groups});
       if (!plan || plan.snapshotId !== fixed.snapshotId) throw Error('固定版の一式作成計画を確認できません。');
       setBookInitial(plan); setBookPhase(plan.phase); setBookRetryRun(null);
       if(next.caseId)setCaseId(next.caseId);
       history.replaceState(history.state,'',`/?run=${encodeURIComponent(next.runId)}#book`);go('book','book',true);
       setMessage('一式作成の計画を固定しました。「AI 調査」で今回の作業を Claude Code・Codex・Copilot に渡せます。');
-      priorStart.current=null;
     });
     startingBook.current=false;
   }
   function showCaseOnly(){
-    setRun(null);setSnap(null);setCaseId(undefined);setBookPhase(undefined);
+    setRun(null);setSnap(null);setCaseId(undefined);setBookPhase(undefined);setVersionCase(undefined);setPendingStart(null);
     setBookInitial(null);setBookRetryRun(null);setPreviewRevision(undefined);
     setSelection(null);setEvidence(null);setPeek(false);++proofRequest.current;
     setLookupId('');setFocusStatement('');setTarget('');
@@ -368,6 +408,7 @@ function App() {
     if(!/^[a-f0-9]{64}$/.test(id))throw Error('復元案件 ID を確認してください。');
     const record=await api<CaseView>(`/cases/${id}`);
     if(record.caseId!==id || !Array.isArray(record.snapshotIds)||!Array.isArray(record.runIds))throw Error('対象の復元案件を確認できません。');
+    if(!allowCaseChange(record.caseId))return;
     setCaseHistory(record);
     if(navigate){
       showCaseOnly();
@@ -378,14 +419,25 @@ function App() {
   async function openRun(id: string, navigate=true) {
     if (!/^[a-f0-9]{64}$/.test(id)) throw Error('Run ID を確認してください。');
     const found = await api<Run>(`/runs/${id}`);
-    const saved = await api<Snapshot>(`/snapshots/${found.input.snapshotId}`);
-    showSnapshot(saved,false); setRun(found); setCaseId(found.caseId); setLookupId(id);
+    if(found.runId!==id)throw Error('指定した Run と回答が一致しません。');
+    // Resolve the immutable Run scope before mounting review/search. A slow
+    // generation poll must not temporarily expose other groups in the Snapshot.
+    const [saved,access]=await Promise.all([
+      api<Snapshot>(`/snapshots/${found.input.snapshotId}`),api<Snapshot>(`/runs/${id}/sources`)
+    ]);
+    if(saved.snapshotId!==found.input.snapshotId || access.snapshotId!==saved.snapshotId || !access.files?.length)
+      throw Error('この Run の対象資料を確認できません。');
+    const groups=[...new Set([...access.files,...(access.excluded??[])].map(f=>f.sourceSetId))].sort();
+    if(!allowCaseChange(found.caseId))return;
+    showSnapshot(saved,false,found.caseId,false); setRun(found); setCaseId(found.caseId); setLookupId(id);
+    setBookGroups(groups);
     if(!navigate && location.hash==='#profile' && found.caseId && found.bookPlanRevision){
       const opened=resource.current;
       const frozen=await api<FrozenScope>(`/runs/${id}/book-plan`);
       if(resource.current!==opened)return;
       if(frozen.runId!==id || frozen.snapshotId!==saved.snapshotId || frozen.caseId!==found.caseId ||
-        frozen.planRevision!==found.bookPlanRevision || !frozen.sourceSetIds?.length)
+        frozen.planRevision!==found.bookPlanRevision || !frozen.sourceSetIds?.length ||
+        JSON.stringify([...frozen.sourceSetIds].sort())!==JSON.stringify(groups))
         throw Error('この Run の保存済み範囲を確認できません。');
       setBookGroups(frozen.sourceSetIds);
       setBusinessDocs(frozen.businessDocumentIds??[]);
@@ -406,8 +458,7 @@ function App() {
     else if(snapshot && /^[a-f0-9]{64}$/.test(snapshot))void handling(async()=>{
       const saved=await api<Snapshot>(`/snapshots/${snapshot}`);
       if(existingCase)await openCase(existingCase,false);
-      showSnapshot(saved,false,Boolean(existingCase));
-      if(existingCase)setCaseId(existingCase);
+      showSnapshot(saved,false,existingCase??undefined);
     });
     else if(existingCase)void handling(()=>openCase(existingCase,false));
   }, []);
@@ -418,6 +469,20 @@ function App() {
   }
   const sourceGroups = [...new Set(snap?.files.map(file=>file.sourceSetId) ?? [])].sort();
 
+  const selectedGroups=new Set(bookGroups);
+  const subset=Boolean(snap && selectedGroups.size && (sourceGroups.some(id=>!selectedGroups.has(id))
+    || snap.excluded?.some(file=>!selectedGroups.has(file.sourceSetId))));
+  const projected=snap && subset ? {...snap,files:snap.files.filter(f=>selectedGroups.has(f.sourceSetId)),
+    excluded:snap.excluded?.filter(f=>selectedGroups.has(f.sourceSetId))} : snap;
+  const evidenceFiles=(run?projected:snap)?.files??[];
+  const runScope=run && [run.runId,...bookGroups].join(':');
+  useEffect(()=>{
+    // Manual, unplanned Runs keep the same whole Snapshot. Preserve an
+    // already-open quote there, but clear it on a managed or narrowed Run.
+    if(!run || (!run.bookPlanRevision && !bookGroups.length))return;
+    ++proofRequest.current;
+    setSelection(null);setEvidence(null);setPeek(false);setPeekLoading(false);setPeekError('');
+  },[runScope]);
   const current=review?.runId===run?.runId ? review : undefined;
   const draft=current?.draft || bookPhase==='assembled';
   const step=current?.formal ? 3 : draft ? 2 : run && !bookRetryRun ? 1 : 0;
@@ -434,21 +499,30 @@ function App() {
       <Icon name={name}/>{workspaceNames[name]}
   </a>;
   const preparing = !run || Boolean(bookRetryRun);
+  const startLocked=busy||Boolean(pendingStart)||Boolean(bookRetryRun);
   const setupPath = preparing && (workspace==='intake'||workspace==='profile');
-  const scopeSize = snap?.files.filter(file=>!bookGroups.length||bookGroups.includes(file.sourceSetId)).length;
+  const scopeSize = projected?.files.length;
   const startAction=snap && <>
+    {pendingStart && !busy && <div className="rs-banner rs-warn" role="status">
+      <strong>前回の作成依頼の結果を確認できません。</strong>
+      <p>そのまま開始すると、同じ受付番号で再照会します。すでに作成済みなら、その作業から再開します。</p>
+      <details><summary>新しい依頼に変更する場合</summary>
+        <p>保存済みの案件を確認してください。前回の依頼が既に受け付けられていると、同じ内容で別の作業が作成される可能性があります。</p>
+        <button type="button" className="secondary" onClick={()=>{clearIntent(pendingStart);setPendingStart(null);}}>このタブの再開情報を破棄する</button>
+      </details>
+    </div>}
     {needsRegistration && caseId && <p>登録先の案件：{caseHistory?.title ?? caseList.find(c=>c.caseId===caseId)?.title ?? short(caseId)}</p>}
     {sourceGroups.length > 1 && (!run || bookRetryRun) && <details className="pb-groups">
       <summary>資料群を絞る（指定なしは全体）</summary>
-      <fieldset disabled={busy || Boolean(bookRetryRun)}><legend>対象の資料群</legend>
+      <fieldset disabled={startLocked}><legend>対象の資料群</legend>
         {sourceGroups.map(group=><label key={group}><input type="checkbox" checked={bookGroups.includes(group)}
-          onChange={e=>{const selected=e.target.checked;setBookGroups(old=>selected?[...old,group]:old.filter(x=>x!==group));}}/>{group}</label>)}
+          onChange={e=>{const selected=e.target.checked;setPreviewRevision(undefined);setBookGroups(old=>selected?[...old,group]:old.filter(x=>x!==group));}}/>{group}</label>)}
       </fieldset>
     </details>}
     {selectableDocs.length>0 && (!run || bookRetryRun) && <details className="pb-groups">
       <summary>業務資料の指定（任意）・{selectedDocs.length} 件選択</summary>
       <p>業務の判断基準として使える文書だけを指定します。未指定の文書は参考資料です。ソースだけで復元する場合は選択不要です。作成開始後は変更できません。</p>
-      <fieldset disabled={busy||Boolean(bookRetryRun)}><legend>今回の業務資料</legend>
+      <fieldset disabled={startLocked}><legend>今回の業務資料</legend>
         {selectableDocs.length>20 && <label>資料名で検索<input value={docFilter} onChange={e=>setDocFilter(e.target.value)}/></label>}
         {matchingDocs.slice(0,40).map(f=><div key={f.sourceId} className="rr-document">
           <label><input type="checkbox" checked={businessDocs.includes(f.sourceId)}
@@ -462,22 +536,23 @@ function App() {
     </details>}
     {run?.caseId&&!bookRetryRun&&<details className="studio-extra">
       <summary>未発見の業務を追加調査する</summary>
-      <p>現在の Run と交付記録を残し、同じ固定版で新しい作成範囲を準備します。資料群を再指定し、調査対象に不足した業務を記入してください。</p>
-      <button type="button" className="secondary" disabled={busy} onClick={()=>{showSnapshot(snap,true,true);setTarget(run.input.target)}}>別の調査を準備</button>
+      <p>今の範囲で業務が漏れている場合は、<a href="#review" onClick={e=>chapterNav(e,'review')}>照合画面</a>の「見つかった未復元の用例を同じ調査に追加」から補います。</p>
+      <p>資料群や調査範囲を変える場合は、現在の Run と交付記録を残し、同じ固定版で別の調査を準備してください。</p>
+      <button type="button" className="secondary" disabled={busy} onClick={()=>{showSnapshot(snap,true,run.caseId);if(!readIntent(snap.snapshotId,run.caseId))setTarget(run.input.target)}}>別の調査を準備</button>
     </details>}
     {!run&&!caseId&&<div className="project-fields">
-      <label>案件名（任意）<input value={projectTitle} maxLength={100} disabled={busy} onChange={e=>setProjectTitle(e.target.value)} placeholder="例　受注管理システム"/></label>
-      <label>今回確認する業務（任意）<input value={target} maxLength={160} disabled={busy} onChange={e=>setTarget(e.target.value)} placeholder="未入力の場合は資料全体を調査"/></label>
+      <label>案件名（任意）<input value={projectTitle} maxLength={100} disabled={startLocked} onChange={e=>setProjectTitle(e.target.value)} placeholder="例　受注管理システム"/></label>
+      <label>今回確認する業務（任意）<input value={target} maxLength={160} disabled={startLocked} onChange={e=>setTarget(e.target.value)} placeholder="未入力の場合は資料全体を調査"/></label>
       <small>作成開始時に案件を保存します。案件名を省略すると自動で設定されます。</small>
     </div>}
-    {!run&&caseId&&<label>調査対象・追加の確認事項<input value={target} disabled={busy} maxLength={160} onChange={e=>setTarget(e.target.value)}/></label>}
+    {!run&&caseId&&<label>調査対象・追加の確認事項<input value={target} disabled={startLocked} maxLength={160} onChange={e=>setTarget(e.target.value)}/></label>}
     {preparing && <div className="start-scope" aria-live="polite">
       <strong>{bookGroups.length?'選択した資料群：'+bookGroups.join('、'):'すべての資料群'}</strong>
       <span>対象 {scopeSize?.toLocaleString('ja-JP')} 件 · 業務資料の指定 {selectedDocs.length} 件</span>
       {bookRetryRun && <span>対象業務：{bookRetryRun.input.target}</span>}
     </div>}
     {run && !bookRetryRun ? <a className="pb-review-link" href="#book" onClick={e=>chapterNav(e,'book')}>現在の作成状況を開く</a> :
-      <button type="button" disabled={busy} onClick={()=>void startBook()}>{bookRetryRun ? '同じ Run で一式作成を再試行' : needsRegistration ? 'この案件に固定版を登録して一式作成を始める' : '設計書一式の作成を始める'}</button>}
+      <button type="button" disabled={busy||(!previewRevision && !bookRetryRun && !pendingStart)} onClick={()=>void startBook()}>{bookRetryRun ? '同じ Run で一式作成を再試行' : needsRegistration ? 'この案件に固定版を登録して一式作成を始める' : '設計書一式の作成を始める'}</button>}
   </>;
   return <div className="shell studio">
     <aside className="rail">
@@ -515,7 +590,7 @@ function App() {
       <section className="panel rs-case" id="overview" hidden={workspace!=='overview'}>
         <div className="tag">CASE / RESTORATION</div><h2>復元案件</h2>
         <p>{run?.input.target ?? '既存システムの復元・引継ぎ'}</p>
-        <p>{snap ? `固定版の資料 ${snap.files.length} 件` : '固定資料を取得すると、システムの鳥瞰と必要な成果物を確認できます。'}</p>
+        <p>{snap ? `固定版の資料 ${snap.files.length} 件${run && subset?'（今回の調査対象 '+evidenceFiles.length+' 件）':''}` : '固定資料を取得すると、システムの鳥瞰と必要な成果物を確認できます。'}</p>
         <div className="actions"><a className="pb-review-link" href={'#'+progress[step].to} onClick={e=>chapterNav(e,progress[step].to)}>次に必要な作業を開く</a></div>
         {caseError && <p role="alert">案件一覧を取得できません。<button type="button" className="secondary" onClick={()=>setCaseRefresh(v=>v+1)}>再読込</button></p>}
         {caseList.length>0 && <details className="studio-extra"><summary>保存済みの復元案件（{caseList.length} 件）</summary>
@@ -533,7 +608,7 @@ function App() {
           <details className="studio-extra"><summary>案件に属する固定版（{caseHistory.snapshotIds.length} 件）</summary>
             <ul className="rs-refs">{caseHistory.snapshotIds.map(id=><li key={id}>
               <button type="button" className="secondary" onClick={()=>void handling(async()=>{
-                showSnapshot(await api<Snapshot>(`/snapshots/${id}`),true,true); setCaseId(caseHistory.caseId);
+                showSnapshot(await api<Snapshot>(`/snapshots/${id}`),true,caseHistory.caseId);
               })}>固定資料を開く <code>{short(id)}</code></button>
             </li>)}</ul>
           </details>
@@ -543,6 +618,12 @@ function App() {
         <section className="panel studio-intake" id="intake" aria-labelledby="intake-title">
           <h2 id="intake-title">ソースを取り込む</h2>
           <p>パスワード・秘密鍵・個人情報を除いてから、取込方法を選びます。</p>
+          {currentCase && <div className="rs-banner">
+            <label className="inline-check"><input type="checkbox" disabled={busy} checked={versionCase===currentCase}
+              onChange={e=>setVersionCase(e.target.checked?currentCase:undefined)}/>
+              この案件の新版として取り込む：{caseList.find(c=>c.caseId===currentCase)?.title??short(currentCase)}</label>
+            {versionCase && <p>新版のソース一式を選び、前回と同じ資料群 ID を使います。旧版には追加せず、一式作成の開始時にこの案件の別の固定版として登録します。前の承認は引き継ぎません。</p>}
+          </div>}
           <div className="studio-source-tabs" role="tablist" aria-label="ソースの取り込み方法">
             {sources.map((entry,index)=><button key={entry.id} id={'tab-'+entry.id} role="tab" type="button" aria-label={entry.title}
               aria-selected={sourceEntry===entry.id} aria-controls={'source-'+entry.id} tabIndex={sourceEntry===entry.id?0:-1}
@@ -554,14 +635,15 @@ function App() {
                 setSourceEntry(next.id); document.getElementById('tab-'+next.id)?.focus();
               }}><Icon name={entry.id}/><span>{entry.title}<small>{{repository:'Git・SVN の取得先がある',local:'パソコンに保存済み',archive:'圧縮したまま取り込む'}[entry.id]}</small></span></button>)}
           </div>
-          <div className="studio-source-content" id="source-repository" role="tabpanel" aria-labelledby="tab-repository" hidden={sourceEntry!=='repository'}>
+          <div className="studio-source-content" id="source-repository" onChangeCapture={()=>{unsaved.current.repository=true}} role="tabpanel" aria-labelledby="tab-repository" hidden={sourceEntry!=='repository'}>
           {sourceEntry!=='local' && queued.length>0 && <p>選択中のローカルファイル {queued.length} 件は URL からの取込には含まれません。</p>}
-          <RepositoryImport busy={busy} run={async request=>{
+          <RepositoryImport key={currentCase} beforeImport={()=>allowCaseChange(versionCase,'repository')} busy={busy} run={async request=>{
             setBusy(true); setError(''); setMessage('');
             try {return await api<Snapshot>('/vcs-import',request);}
             finally {setBusy(false);}
           }} onImported={s=>{
-            showSnapshot(s); setRoots(previous=>[...new Set([...previous,s.snapshotId])]);
+            unsaved.current.repository=false;
+            showSnapshot(s,true,versionCase); setRoots(previous=>[...new Set([...previous,s.snapshotId])]);
             setMessage('リポジトリを取り込み、取得した版を固定しました。');
           }}/>
           </div>
@@ -586,17 +668,20 @@ function App() {
           {(queued.length > 0 || skipped.length>0) && <div className="actions"><span>{queued.length} 件を準備中</span><button disabled={busy || !queued.length} onClick={() => void handling(importNow)}>固定版として保存</button><button className="secondary" disabled={busy || (!queued.length && !skipped.length)} onClick={() => {setQueued([]); setSkipped([]); setQueuedOrigins([]);}}>選択をクリア</button></div>}
           <VcsOrigins list={queuedOrigins}/>
           {skipped.length > 0 && <Exclusions list={skipped} />}          </div>
-          <div className="studio-source-content" id="source-archive" role="tabpanel" aria-labelledby="tab-archive" hidden={sourceEntry!=='archive'}>
+          <div className="studio-source-content" id="source-archive" onChangeCapture={()=>{unsaved.current.archive=true}} role="tabpanel" aria-labelledby="tab-archive" hidden={sourceEntry!=='archive'}>
             {queued.length>0 && <p>選択中のローカルファイル {queued.length} 件は ZIP には含まれません。</p>}
-          <ArchiveImport busy={busy} onPending={setBusy} onImported={imported} baseSnapshotId={snap?.excluded ? snap.snapshotId : undefined}/>
+          <ArchiveImport key={currentCase} beforeImport={merge=>allowCaseChange(merge?caseId:versionCase,'archive')} busy={busy} onPending={setBusy} onImported={imported} baseSnapshotId={!versionCase && snap?.excluded ? snap.snapshotId : undefined}/>
           </div>
           <details className="studio-extra"><summary>既存の設計資料も使う（任意）</summary>
+          {versionCase ? <p>先に新版のソースを固定してください。保存後に設計資料を追加できます。</p> :
+            queued.length||skipped.length ? <p>選択中のソースを先に固定版として保存してください。保存後にその固定版へ設計資料を追加できます。</p> :
+            <p>{addingDocument?`選択中の ${snap!.files.length} 件と設計資料をまとめて新しい固定版にします。元の固定版は変わりません。`:'設計資料だけで別の固定版を作成します。'} 資料群：{docGroup}</p>}
           <div className="actions">
-            <label className="upload">設計資料を直接取り込む<input type="file" accept=".xls,.xlsx,.doc,.docx,.rtf,.pdf" disabled={busy} onChange={e=>{
+            <label className="upload">設計資料を直接取り込む<input type="file" accept=".xls,.xlsx,.doc,.docx,.rtf,.pdf" disabled={busy||!!versionCase||!!queued.length||!!skipped.length} onChange={e=>{
               const file=e.currentTarget.files?.[0]; e.currentTarget.value='';
               if(file) void handling(()=>importDocument(file));
             }}/></label>
-            {snap?.excluded && <label className="inline-check"><input type="checkbox" checked={extendDocument} disabled={busy} onChange={e=>setExtendDocument(e.target.checked)}/>選択中の固定版に設計資料を追加</label>}
+            {!versionCase && snap?.excluded && <label className="inline-check"><input type="checkbox" checked={extendDocument} disabled={busy} onChange={e=>setExtendDocument(e.target.checked)}/>選択中の固定版に設計資料を追加</label>}
           </div>
           </details>
         </section>
@@ -622,7 +707,7 @@ function App() {
           {roots.length>0 && <details className="studio-extra"><summary>保存済みの固定版を開く</summary>
           <label>保存済みスナップショット<select disabled={busy} value={snap?.snapshotId ?? ''} onChange={e => {
             const id = e.target.value;
-            if(id) void handling(async () => showSnapshot(await api<Snapshot>(`/snapshots/${id}`)));
+            if(id && allowCaseChange()) void handling(async () => showSnapshot(await api<Snapshot>(`/snapshots/${id}`)));
           }}><option value="" disabled>固定版を選択</option>{roots.map(x => <option key={x} value={x}>{short(x)}</option>)}</select></label>
           </details>}
           <details className="studio-extra"><summary>調査範囲の指定・Run の手動操作</summary>
@@ -633,21 +718,21 @@ function App() {
         </section>
       </div>
       {snap && <div className="rs-workspace" hidden={workspace!=='profile'}>
-        {caseId&&workspace==='profile'&&<VersionDiff key={caseId+snap.snapshotId+(run?.runId??'')} caseId={caseId} current={snap} runId={run?.runId}/>}
-        <RestorationOverview key={snap.snapshotId} snapshotId={snap.snapshotId} scopeSelected={Boolean(bookGroups.length && sourceGroups.some(group=>!bookGroups.includes(group)))} showStart={preparing} retryRun={Boolean(bookRetryRun)}
+        {projected&&caseId&&workspace==='profile'&&<VersionDiff key={caseId+snap.snapshotId+(run?.runId??'')} caseId={caseId} current={projected} runId={run?.runId}/>}
+        <RestorationOverview key={snap.snapshotId} snapshotId={snap.snapshotId} selection={run && !subset?[]:bookGroups} subset={subset} fullCount={snap.files.length} showStart={preparing} retryRun={Boolean(bookRetryRun)}
           onEvidence={r=>openEvidence(r.sourceId,r.startLine,r.endLine)} onPlanRevision={setPreviewRevision}>{startAction}</RestorationOverview>
       </div>}
       {!snap && workspace==='profile' && <section className="panel"><p>固定版を読み込むと鳥瞰を表示します。</p><a href="#intake">資料を取り込む</a></section>}
       <div className="rs-workspace" hidden={workspace!=='agent'}><AgentSetup key={run?.runId} runId={run?.runId}/></div>
       {run && <>
         {snap && <div className="rs-workspace" hidden={workspace!=='book'}><ProjectBook active={workspace==='book'} caseId={run.caseId} key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
-          scope={{snapshotId:snap.snapshotId,target:run.input.target,files:snap.files,excludedCount:snap.excluded?.length}}
+          scope={{snapshotId:snap.snapshotId,target:run.input.target,files:evidenceFiles,excludedCount:projected?.excluded?.length}}
           onPlan={plan=>{
             setBookPhase(plan?.phase);
             if(plan?.scope?.sourceSetIds.length && !bookRetryRun)setBookGroups(plan.scope.sourceSetIds);
           }} onEvidence={openEvidence}/></div>}
         <div className="rs-workspace" hidden={workspace!=='review' && workspace!=='deliver'}>
-          <RunReview key={run.runId + "-review"} runId={run.runId} sources={snap?.files} evidence={evidence} onEvidence={openEvidence}
+          <RunReview key={run.runId + "-review"} runId={run.runId} sources={evidenceFiles} evidence={evidence} onEvidence={openEvidence}
             generationPhase={bookPhase} generationStarting={Boolean(busy && bookRetryRun)} deliveryOnly={workspace==='deliver'}
             studioRun={Boolean(run.caseId)} focusStatement={focusStatement} onFocusStatement={setReviewFocus}
             onProgress={setReview} onOpenGraph={()=>go('graph')} onOpenEvidenceWorkspace={()=>go('evidence')}/>
@@ -656,11 +741,12 @@ function App() {
       <section className="panel rs-workspace" id="evidence" hidden={workspace!=='evidence'}>
         <div className="tag">付録 / EVIDENCE</div><h2>固定版の検索と引用</h2>
         {!snap ? <p>検索する資料がありません。<a href="#intake">資料を取り込む</a></p> : <>
+          {run&&<p>この Run の対象資料 {evidenceFiles.length.toLocaleString('ja-JP')} 件から検索・引用します。</p>}
           <details className="studio-extra"><summary>ファイルを指定して開く</summary><label>原文ファイル<select disabled={busy} value={selection?.sourceId ?? ''} onChange={e => {
-            const f = snap.files.find(x => x.sourceId === e.target.value); if (f) selectFile(f);
-          }}><option value="" disabled>ファイルを選択</option>{snap.files.map(f => <option key={f.sourceId} value={f.sourceId}>{f.sourceSetId} / {f.relativePath}</option>)}</select></label></details>
-          <IndexedSearch key={snap.snapshotId} snapshotId={snap.snapshotId} busy={busy}
-            onHit={(sourceId,line)=>{const f=snap.files.find(x=>x.sourceId===sourceId);if(f) selectFile(f,line);}}/>
+            const f = evidenceFiles.find(x => x.sourceId === e.target.value); if (f) selectFile(f);
+          }}><option value="" disabled>ファイルを選択</option>{evidenceFiles.map(f => <option key={f.sourceId} value={f.sourceId}>{f.sourceSetId} / {f.relativePath}</option>)}</select></label></details>
+          <IndexedSearch key={runScope??snap.snapshotId} runId={run?.runId} snapshotId={snap.snapshotId} busy={busy}
+            onHit={(sourceId,line)=>{const f=evidenceFiles.find(x=>x.sourceId===sourceId);if(f) selectFile(f,line);}}/>
           {selection && <form onSubmit={read} className="filter"><p>{selection.sourceSetId} / {selection.relativePath}（{selection.lines} 行）</p>
             <label>開始行<input type="number" min="1" max={selection.lines} required value={start} onChange={e=>setStart(+e.target.value)}/></label>
             <label>終了行<input type="number" min={start} max={Math.min(selection.lines,start+99)} required value={end} onChange={e=>setEnd(+e.target.value)}/></label>
@@ -676,7 +762,7 @@ function App() {
         {workspace==='model'&&<BusinessModel runId={run.runId} onReview={id=>{setReviewFocus(id);go('review');}}
           onGraph={()=>go('graph')} onEvidence={openEvidence}/>}
         <div className="rs-workspace" hidden={workspace!=='graph'}>
-          <BusinessGraph key={run.runId + "-graph"} runId={run.runId} selectedEvidence={evidence} onEvidence={openEvidence} statementScope={focusStatement}/>
+          <BusinessGraph key={run.runId + "-graph"} runId={run.runId} selectedEvidence={evidence} onEvidence={openEvidence} statementScope={focusStatement} active={workspace==='graph'}/>
         </div>
       </>}
       {!run && ['book','review','deliver','model','graph','structure'].includes(workspace) && <section className="panel">

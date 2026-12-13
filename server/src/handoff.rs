@@ -313,6 +313,12 @@ fn validate(p: &Package) -> Result<()> {
                 .get(s.id.as_str())
                 .ok_or(Error::Invalid("未レビューの記述があります"))?;
             if r.decision == "confirmed"
+                && p.delivery_scope.is_some()
+                && let Some(issue) = crate::quality::recovery_gap(&s.profile_id, &s.fields)
+            {
+                return Err(Error::Invalid(issue.action));
+            }
+            if r.decision == "confirmed"
                 && !s.fields.is_empty()
                 && !templates::missing_required(&s.profile_id, &s.section_id, &s.fields).is_empty()
             {
@@ -584,7 +590,7 @@ fn sheet_name(profile: &str, index: usize) -> String {
     format!("{:02}_{}", index + 1, label)
 }
 
-fn canonical_use_case_id(id: &str) -> bool {
+pub(crate) fn canonical_use_case_id(id: &str) -> bool {
     id.len() <= 40
         && id.strip_prefix("UC-").is_some_and(|tail| {
             tail.split('-').all(|part| {
@@ -594,6 +600,58 @@ fn canonical_use_case_id(id: &str) -> bool {
                         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             })
         })
+}
+
+/// Index only links present in this package. This is intentionally not a
+/// Run-wide join: restricted packages must never borrow a rule from another UC.
+struct RuleUse<'a> {
+    id: &'a str,
+    cases: BTreeSet<&'a str>,
+}
+struct TraceScope<'a> {
+    cases: BTreeMap<&'a str, &'a str>,
+    rules: BTreeMap<&'a str, RuleUse<'a>>,
+}
+fn trace_scope<'a>(p: &'a Package, reviews: &BTreeMap<&str, &ReviewRow>) -> TraceScope<'a> {
+    let mut cases = BTreeMap::new();
+    let mut references: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for s in p.statements.iter().filter(|s| {
+        s.profile_id == "use_case" && book::included(s, reviews.get(s.id.as_str()).copied(), p.kind)
+    }) {
+        let Some(id) = s
+            .fields
+            .get("useCaseId")
+            .filter(|id| canonical_use_case_id(id))
+        else {
+            continue;
+        };
+        cases.insert(s.id.as_str(), id.as_str());
+        for rule in s
+            .fields
+            .get("ruleIds")
+            .into_iter()
+            .flat_map(|ids| ids.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            references.entry(rule).or_default().insert(id);
+        }
+    }
+    let mut rules = BTreeMap::new();
+    for s in p.statements.iter().filter(|s| {
+        s.profile_id == "business_rule"
+            && s.status == "observed"
+            && reviews
+                .get(s.id.as_str())
+                .is_some_and(|r| r.decision == "confirmed")
+    }) {
+        if let Some(id) = s.fields.get("ruleId").map(|v| v.trim())
+            && let Some(cases) = references.remove(id)
+        {
+            rules.insert(s.id.as_str(), RuleUse { id, cases });
+        }
+    }
+    TraceScope { cases, rules }
 }
 
 fn trace_index(p: &Package) -> String {
@@ -636,33 +694,39 @@ fn trace_index(p: &Package) -> String {
             |l| literal(l),
         )
     }
-    let emitted = p
-        .statements
+    let reviews = p
+        .reviews
         .iter()
-        .filter_map(|s| {
-            let id = s.fields.get("useCaseId")?;
-            (s.profile_id == "use_case"
-                && s.status == "observed"
-                && canonical_use_case_id(id)
-                && (if let Some(r) = p.reviews.iter().find(|r| r.statement_id == s.id) {
-                    r.decision == "confirmed"
-                } else {
-                    p.kind == OutputKind::Draft
-                }))
-            .then_some((s.id.as_str(), id.as_str()))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut by_case: BTreeMap<&str, Vec<&CitationRow>> = BTreeMap::new();
-    let mut by_file: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+        .map(|r| (r.statement_id.as_str(), r))
+        .collect();
+    let scope = trace_scope(p, &reviews);
+    // Keep direct and rule-mediated references distinct, even on the same file.
+    type Source<'a> = (&'a str, &'a str);
+    type Route<'a> = (&'a str, Option<&'a str>);
+    let mut by_case: BTreeMap<&str, Vec<(&CitationRow, Option<&str>)>> = BTreeMap::new();
+    let mut by_file: BTreeMap<Source<'_>, BTreeSet<Route<'_>>> = BTreeMap::new();
     for c in &p.citations {
-        if let Some(id) = emitted.get(c.statement_id.as_str()) {
-            by_case.entry(id).or_default().push(c);
+        let mut record = |id, rule| {
+            by_case.entry(id).or_default().push((c, rule));
             by_file
                 .entry((&c.source_set_id, &c.relative_path))
                 .or_default()
-                .insert(id);
+                .insert((id, rule));
+        };
+        if let Some(id) = scope.cases.get(c.statement_id.as_str()) {
+            record(*id, None);
+        } else if let Some(rule) = scope.rules.get(c.statement_id.as_str()) {
+            for id in &rule.cases {
+                record(*id, Some(rule.id));
+            }
         }
     }
+    let route = |rule: Option<&str>| {
+        rule.map_or_else(
+            || "直接".to_owned(),
+            |id| format!("共通ルール {} 経由（間接）", literal(id)),
+        )
+    };
     let mut out = format!(
         "# 根拠の双方向索引
 
@@ -670,7 +734,7 @@ fn trace_index(p: &Package) -> String {
 
 固定版：{}
 
-本索引は確認済みの参照関係を示す。未調査の依存関係および原資料の本文は収録対象外とする。
+本索引は本文に収録した用例と根拠の関係を示す。間接参照は確認済みの共通ルールの根拠であり、用例自体の直接の根拠ではない。未調査の依存関係および原資料の本文は収録対象外とする。
 
 ## 用例から資料へ
 
@@ -689,16 +753,19 @@ fn trace_index(p: &Package) -> String {
             link(id, "business-spec.md", "業務仕様書"),
             link(id, "technical-design.md", "システム詳細設計書")
         ));
-        for c in refs {
+        for (c, rule) in refs {
             out.push_str(&format!(
-                "- {} / {} · {} · 根拠 ID {} · {} · {}
+                "- {} / {} · {} · 根拠 ID {} · {} · {} · {}
 ",
                 literal(&c.source_set_id),
                 literal(&c.relative_path),
                 location(c),
                 literal(&c.evidence_id),
                 literal(c.source_role),
-                if c.claim_fields.is_empty() {
+                route(rule),
+                if rule.is_some() {
+                    "共通ルールの判断条件".to_owned()
+                } else if c.claim_fields.is_empty() {
                     "用例全体".to_owned()
                 } else {
                     c.claim_fields
@@ -723,7 +790,11 @@ fn trace_index(p: &Package) -> String {
             literal(set),
             literal(path),
             ids.iter()
-                .map(|id| { link(id, "technical-design.md", &literal(id)) })
+                .map(|(id, rule)| format!(
+                    "{}（{}）",
+                    link(id, "technical-design.md", &literal(id)),
+                    route(*rule)
+                ))
                 .collect::<Vec<_>>()
                 .join("、")
         ));
@@ -795,9 +866,9 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
                 review_label(review_by_id.get(e.statement_id.as_str()).copied()).into(),
                 "なし".into(),
                 if e.locator.is_some() {
-                    "別途保管の固定版原本を相対パスと原本の位置で照合".into()
+                    "別途保管の固定版原本をソース群・相対パスと原本の位置で照合".into()
                 } else {
-                    "別途保管の固定版原本を相対パスと行範囲で照合".into()
+                    "別途保管の固定版原本をソース群・相対パスと行範囲で照合".into()
                 },
                 e.source_role.into(),
                 e.claim_fields
@@ -1425,6 +1496,64 @@ mod tests {
         p.kind = OutputKind::Draft;
         assert!(build(&p).is_ok());
     }
+    #[test]
+    fn offline_proofs_distinguish_same_path_and_lines_in_two_source_sets() {
+        let mut p = sample();
+        p.statements[0].profile_id = "screen_transition".into();
+        p.citations[0].locator = None;
+        p.sources.push(SourceRow {
+            source_id: Some("source-b".into()),
+            source_set_id: "renewal".into(),
+            relative_path: "src/受注.java".into(),
+            sha256: Some("hash-b".into()),
+            original_sha256: None,
+            origin_encoding: None,
+            status: "indexed".into(),
+            reason: None,
+        });
+        p.citations.push(CitationRow {
+            evidence_id: "evidence-b".into(),
+            statement_id: "st-01".into(),
+            side: "implementation".into(),
+            source_role: "実装資料",
+            claim_fields: Vec::new(),
+            source_id: "source-b".into(),
+            source_set_id: "renewal".into(),
+            relative_path: "src/受注.java".into(),
+            start_line: 2,
+            end_line: 3,
+            locator: None,
+            excerpt_sha256: "content-b".into(),
+        });
+        p.graph=Some(serde_json::to_vec(&json!({
+            "revision":1,"runId":p.run_id,"snapshotId":p.snapshot_id,
+            "nodes":[{"id":"impl","label":"受注処理","kind":"implementation"},{"id":"policy","label":"出荷条件","kind":"rule"}],
+            "edges":[{"id":"link","from":"impl","to":"policy","relation":"implements","status":"observed",
+                "evidence":[{"evidenceId":"evidence-b","sourceId":"source-b","startLine":2,"endLine":3,"side":"implementation"}]}]
+        })).unwrap());
+        let reviews = p
+            .reviews
+            .iter()
+            .map(|r| (r.statement_id.as_str(), r))
+            .collect();
+        for edition in [book::Edition::Business, book::Edition::Technical] {
+            let volume = book::Book::from_package(&p, &reviews, edition).unwrap();
+            let (body, appendix) = volume.markdown.split_once("## 付録：根拠と固定版").unwrap();
+            assert!(!body.contains("src/受注"));
+            assert!(appendix.contains(r"legacy / src/受注\.java（2–3 行）"));
+            assert!(appendix.contains(r"renewal / src/受注\.java（2–3 行）"));
+            if edition == book::Edition::Technical {
+                let graph = appendix.split_once("### 業務と実装の関係").unwrap().1;
+                assert!(graph.contains(r"renewal / src/受注\.java（2–3 行）"));
+                assert!(!graph.contains("legacy"));
+                assert_eq!(
+                    volume.relationships[0][5],
+                    "renewal / src/受注.java（2–3 行）"
+                );
+            }
+        }
+    }
+
     #[test]
     fn generated_book_reads_as_business_before_evidence() {
         let mut p = sample();

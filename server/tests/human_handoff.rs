@@ -127,6 +127,15 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
                 ("useCaseId", "UC-PUB-01"),
                 ("title", "版の公開"),
                 ("businessBasis", "implementation"),
+                ("writeSet", "承認済みの版を公開記録へ追加する。"),
+                ("writeOutcome", "verified"),
+                ("reconcileBy", "設計書番号と対象の改訂番号"),
+                ("reconcileAt", "公開記録の対象版を照合する。"),
+                ("retryPolicy", "prohibited"),
+                (
+                    "retryWhen",
+                    "重複を防ぐため再送せず、記録の有無を公開担当に確認する。",
+                ),
                 ("actors", "公開担当"),
                 ("workflow", "審査後に公開する。"),
                 ("rules", "未完了の指摘が残ると拒否する。"),
@@ -134,7 +143,7 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
                 ("entry", "POST /release"),
                 ("processing", "判定後に INSERT する。"),
                 ("data", "release テーブル"),
-                ("transaction", "確認が必要"),
+                ("transaction", "指摘がなければ公開記録を 1 件追加する。"),
                 ("failure", "拒否時は書き込まない。"),
                 ("regression", "指摘が残るケースを再試験する。"),
             ],
@@ -177,10 +186,25 @@ fn generated_handoff_uses_frozen_selection_not_every_snapshot_source() {
                 statements: vec![Statement {
                     id: "test-statement".into(),
                     claim_evidence: if unit.profile_id == "use_case" {
-                        ["rules", "exceptions", "data", "transaction", "failure"]
-                            .into_iter()
-                            .map(|key| (key.to_owned(), vec![evidence.evidence_id.clone()]))
-                            .collect()
+                        [
+                            "workflow",
+                            "rules",
+                            "exceptions",
+                            "entry",
+                            "processing",
+                            "data",
+                            "transaction",
+                            "failure",
+                            "writeSet",
+                            "writeOutcome",
+                            "retryPolicy",
+                            "reconcileBy",
+                            "reconcileAt",
+                            "retryWhen",
+                        ]
+                        .into_iter()
+                        .map(|key| (key.to_owned(), vec![evidence.evidence_id.clone()]))
+                        .collect()
                     } else {
                         BTreeMap::new()
                     },

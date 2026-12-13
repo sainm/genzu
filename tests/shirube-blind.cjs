@@ -105,6 +105,7 @@ async function exercise({page,evalPanel,call,runPath,revision,sourceOnly,base,sn
   // affirmative human form cannot convert omissions into acceptance.
   const execution={clientVersion:'synthetic',launch:'test',promptCount:1,resumeCount:0,elapsedSeconds:3,note:'モデル未使用'};
   const mock={...fixture,mode:'live',traceSha256:'2'.repeat(64),execution};
+  await call(route,{...mock,traceSha256:require('node:crypto').createHash('sha256').digest('hex')},422);
   await call(route,{...mock,execution:undefined},422);
   await call(route,{...mock,mode:'aborted'},422);
   const retry=await call(route,{...mock,execution:{...execution,resumeCount:1}});

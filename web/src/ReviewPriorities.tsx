@@ -20,7 +20,7 @@ const issueLabels:Record<string,string> = {
   conflict:'原文と記述の不一致', unresolved:'根拠の確認が必要', candidate:'候補のままの記述',
   deferred:'留保', rejected:'差し戻し', review_pending:'人による照合待ち',
 };
-const technicalKeys = new Set(['entry','processing','data','readSet','writeSet','transaction','failure','regression',
+const technicalKeys = new Set(['writeOutcome','reconcileBy','reconcileAt','retryPolicy','retryWhen','entry','processing','data','readSet','writeSet','transaction','failure','regression',
   'normalCondition','normalExpected','errorCondition','errorExpected','boundaryCondition','boundaryExpected']);
 
 // One task per statement, not per referring use case. A UC citation never becomes
