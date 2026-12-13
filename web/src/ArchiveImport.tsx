@@ -20,9 +20,9 @@ export type ArchiveSnapshot = {
   }[];
 };
 
-type Props = { busy: boolean; onImported: (snapshot: ArchiveSnapshot, merged: boolean) => void; baseSnapshotId?: string };
+type Props = { onPending:(value:boolean)=>void; busy: boolean; onImported: (snapshot: ArchiveSnapshot, merged: boolean) => void; baseSnapshotId?: string };
 
-export function ArchiveImport({ busy, onImported, baseSnapshotId }: Props) {
+export function ArchiveImport({ onPending, busy, onImported, baseSnapshotId }: Props) {
   const [archive, setArchive] = useState<File | null>(null);
   const [sourceGroup, setSourceGroup] = useState('archive-01');
   const [vcs, setVcs] = useState(blankVcs);
@@ -51,7 +51,7 @@ export function ArchiveImport({ busy, onImported, baseSnapshotId }: Props) {
       setError('ZIP ファイルの上限は 16 MiB です。');
       return;
     }
-    setPending(true);
+    setPending(true); onPending(true);
     try {
       const query = new URLSearchParams({ cp932: String(cp932) });
       const origin = readVcs(vcs, group);
@@ -77,12 +77,12 @@ export function ArchiveImport({ busy, onImported, baseSnapshotId }: Props) {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ZIP の取込に失敗しました。');
     } finally {
-      setPending(false);
+      setPending(false); onPending(false);
     }
   }
 
   return <div className="studio-archive">
-    <p>ZIP を解凍せずに取り込みます。暗号化 ZIP・分割 ZIP・ZIP64 は対象外です。</p>
+    <p>16 MiB 以下の ZIP を解凍せずに取り込みます。日本語が文字化けする場合は設定から Windows-31J を選択してください。暗号化 ZIP・分割 ZIP・ZIP64 は対象外です。</p>
     <form onSubmit={submit}>
       <div className="actions">
       <label className="upload">ZIP ファイル<input type="file" accept=".zip,application/zip" disabled={disabled} required onChange={e => setArchive(e.currentTarget.files?.[0] ?? null)}/></label>

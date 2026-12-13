@@ -37,7 +37,7 @@ jobs:
           tests/node_modules/.bin/playwright install --with-deps chromium
           python tests/archive_smoke.py
           python tests/document_smoke.py
-          for suite in archive-browser business-graph document_browser five-track-workbench index-browser project-book-browser restoration-studio-browser review-workbench source_structure_browser workbench-mcp; do
+          for suite in archive-browser business-graph document_browser five-track-workbench index-browser project-book-browser persistence-browser restoration-studio-browser review-workbench source_structure_browser workbench-mcp; do
             node "tests/$suite.cjs"
           done
       - run: cargo build --manifest-path server/Cargo.toml --release --locked

@@ -159,7 +159,7 @@ export default function ProjectBook({runId,scope,initial,onPlan,onEvidence}: Pro
     : 'waiting';
 
   return <section className="panel pb-panel" id="book" aria-labelledby="book-heading">
-    <div className="tag">03 / DESIGN BOOK</div>
+    <div className="tag">02 / DESIGN BOOK</div>
     <h2 id="book-heading">設計書を一式にまとめる</h2>
     <p>一つの固定版から、業務仕様書とシステム詳細設計書をまとめて作成します。</p>
     <div className="pb-scope">

@@ -95,7 +95,7 @@ export default function RestorationOverview({snapshotId,onEvidence,children,scop
   const moduleLabel=(id:string)=>p?.modules.find(m=>m.moduleId===id)?.label??id;
   const allGroups=p?[...new Set([...groupNames,...p.plan.entries.map(e=>e.book)])]:groupNames;
   return <section id="profile" className="panel rs-overview" aria-labelledby="rs-overview-title">
-    <header className="rs-heading"><div><div className="tag">02 / SYSTEM OVERVIEW</div>
+    <header className="rs-heading"><div><div className="tag">01 / SYSTEM OVERVIEW</div>
       <h2 id="rs-overview-title">システム鳥瞰と生成計画</h2>
       <p>固定した資料から構成と初期の生成計画を提案します。調査中に追加した章は AI 調査で確認できます。個別の文書を選ぶ必要はありません。</p></div>
       {p?.status && <RestorationStatus code={p.status}/>}

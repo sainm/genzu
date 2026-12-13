@@ -11,7 +11,7 @@ use std::{
     time::SystemTime,
 };
 
-const SCANNER: &str = "project-profile-v1";
+const SCANNER: &str = "project-profile-v2";
 const CATALOG: &str = "reconstruction-v0.4";
 const MAX_EXAMPLES: usize = 8;
 const MAX_MODULES: usize = 128;
@@ -372,14 +372,14 @@ fn pom(body: &str) -> Option<Pom> {
                 if n.as_bytes() != e.local_name().as_ref() {
                     return None;
                 }
-                if (n == "parent" && chain.len() == 1)
-                    || (n == "dependency" && chain.len() == 2 && chain[1] == "dependencies")
+                if ((n == "parent" && chain.len() == 1)
+                    || (n == "dependency" && chain.len() == 2 && chain[1] == "dependencies"))
+                    && let Some((g, a, begin)) = current.take()
+                    && !g.is_empty()
+                    && !a.is_empty()
+                    && out.coordinates.len() < 1024
                 {
-                    if let Some((g, a, begin)) = current.take() {
-                        if !g.is_empty() && !a.is_empty() && out.coordinates.len() < 1024 {
-                            out.coordinates.push((g, a, begin, end_line));
-                        }
-                    }
+                    out.coordinates.push((g, a, begin, end_line));
                 }
             }
             Event::DocType(_) => return None,
@@ -659,6 +659,8 @@ fn inspect(src: &Source<'_>, path: &str, kind: &str, out: &mut ModuleAccum, buil
             src.find("<Project").or_else(|| src.proof(1, 1)),
         );
     }
+    let mapstruct = src.body.contains("import org.mapstruct.Mapper;")
+        || src.body.contains("@org.mapstruct.Mapper");
     let mut route_pending = false;
     let mut class_seen = false;
     let mut class_prefix = String::new();
@@ -674,6 +676,26 @@ fn inspect(src: &Source<'_>, path: &str, kind: &str, out: &mut ModuleAccum, buil
         let lower = line.to_ascii_lowercase();
         let proof = || src.proof(line_no, line_no);
         let ext = extension(path);
+        if (ext == "xml"
+            && line.starts_with("<mapper")
+            && (line.contains("namespace") || line == "<mapper"))
+            || (ext == "java"
+                && (line.starts_with("import org.apache.ibatis.")
+                    || (!mapstruct && (line == "@Mapper" || line.starts_with("@Mapper ")))))
+        {
+            put(signals, "mybatis", proof());
+        }
+        if ext == "java"
+            && (line.starts_with("import jakarta.persistence.")
+                || line.starts_with("import javax.persistence.")
+                || line.contains("extends JpaRepository<")
+                || line == "@Entity"
+                || line.starts_with("@Entity(")
+                || line.starts_with("@Entity ")
+                || line.starts_with("import org.springframework.data.jpa."))
+        {
+            put(signals, "jpa", proof());
+        }
         if matches!(ext, "jsp" | "jspx")
             && (lower.contains("<html:form") || lower.contains("<%@ taglib"))
         {
@@ -1066,8 +1088,8 @@ const PLAN: &[PlanRule] = &[
         book: "technical",
         title: "データ設計・テーブル定義",
         required: false,
-        signals: &["ddl", "orm"],
-        accepted: "DDL または明示的なデータ定義を確認したため採用します。ORM だけの場合、物理列・制約は未確認とします。",
+        signals: &["ddl", "orm", "mybatis", "jpa"],
+        accepted: "データ定義またはデータアクセスの記述を検出しました。テーブル定義がない場合、物理列・制約は別途確認します。",
         pending: "DDL、マイグレーションまたは明示的なテーブル定義を確認できませんでした。",
     },
     PlanRule {
@@ -1125,6 +1147,8 @@ const TECHNOLOGIES: &[(&str, &str, &str)] = &[
     ("express", "framework", "Express"),
     ("next", "framework", "Next.js"),
     ("spring_batch", "framework", "Spring Batch"),
+    ("mybatis", "framework", "MyBatis"),
+    ("jpa", "framework", "JPA／Spring Data JPA"),
     ("ddl", "data_definition", "DDL 宣言"),
     ("api_contract", "interface", "OpenAPI／Swagger 宣言"),
     (

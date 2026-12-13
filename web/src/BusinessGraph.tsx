@@ -1,3 +1,4 @@
+import {linkLabels} from './SourceStructure';
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import './business-graph.css';
 
@@ -178,7 +179,7 @@ function GraphPanel({runId, onEvidence, selectedEvidence, statementScope}: Props
 
   return <section className="panel bz-graph" id="graph">
     <header className="bz-head">
-      <div><div className="tag">GRAPH / ONTOLOGY</div><h2>業務関係グラフ</h2><p>業務概念・状態・ルールを結び、固定版の原文を関係ごとに確認します。</p></div>
+      <div><div className="tag">GRAPH / ONTOLOGY</div><h2>業務関係グラフ</h2><p>業務やルールを表す項目（ノード）を矢印で結び、関係ごとに原文を確認します。</p></div>
       <div className="bz-actions">
         <button type="button" disabled={!graph || busy} onClick={() => {setNode(newNode()); setEdge(null);}}>ノードを追加</button>
         <button type="button" className="secondary" disabled={!graph || busy || graph.nodes.length < 2} onClick={() => {if (graph) setEdge(newEdge(graph.nodes[0].id, graph.nodes[1].id)); setProof(newProof()); setNode(null);}}>関係を追加</button>
@@ -199,7 +200,7 @@ function GraphPanel({runId, onEvidence, selectedEvidence, statementScope}: Props
         {!candidates.length ? <p>取り込める構造候補はありません。</p> : <>
           <label>取込候補<select value={candidateId} onChange={e => selectCandidate(e.target.value)}>
             <option value="">選択してください</option>
-            {candidates.map(c => <option key={c.candidateId} value={c.candidateId}>{anchorMap.get(c.fromAnchorId)?.relativePath} → {anchorMap.get(c.toAnchorId)?.relativePath} ({c.kind})</option>)}
+            {candidates.map(c => <option key={c.candidateId} value={c.candidateId}>{anchorMap.get(c.fromAnchorId)?.relativePath} → {anchorMap.get(c.toAnchorId)?.relativePath} ({linkLabels[c.kind]??c.kind})</option>)}
           </select></label>
           {selectedCandidate && <ul>{[selectedCandidate.fromAnchorId,selectedCandidate.toAnchorId].map(id => {
             const a = anchorMap.get(id);

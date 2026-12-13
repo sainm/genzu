@@ -130,7 +130,7 @@ pub(super) struct Chapter<'a> {
     pub rows: Vec<(&'a StatementRow, &'a str)>,
 }
 
-const TEXT_EMPTY: &str = "この項目を説明できる確認済みの記述はありません。";
+const TEXT_EMPTY: &str = "未確認（本項の記載に必要な根拠が不足しているため）";
 
 impl<'a> Book<'a> {
     pub fn from_package(
@@ -141,11 +141,11 @@ impl<'a> Book<'a> {
         let mut summary = vec![
             vec!["対象".into(), p.target.clone()],
             vec![
-                "読み方".into(),
+                "文書の位置付け".into(),
                 match p.kind {
-                    OutputKind::Draft => "照合前の草案です。根拠をレビューしてから利用してください。",
-                    OutputKind::Handoff if p.is_limited() => "限定交付：指定された確認済み用例のみです。範囲外の設計・調査は確定しません。",
-                    OutputKind::Handoff => "レビュー済みの内容です。未確認・採用外・資料範囲の留保は本文と区別しています。",
+                    OutputKind::Draft => "レビュー用草案。原資料との照合および担当者による承認を経て確定する。",
+                    OutputKind::Handoff if p.is_limited() => "限定交付。確認済みの指定ユースケースを対象とする。対象外の業務および設計の妥当性は未確認である。",
+                    OutputKind::Handoff => "レビュー済みの記述を本文に収録する。未確認事項、採用を見送った記述および調査範囲の制約は、本文と区別して記載する。",
                 }.into(),
             ],
         ];
@@ -175,18 +175,26 @@ impl<'a> Book<'a> {
                 let reference = p
                     .statements
                     .iter()
-                    .position(|s| {
-                        approved_overview
-                            .first()
-                            .is_some_and(|approved| s.id == approved.id)
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        s.profile_id == edition.overview_profile()
+                            && included(s, reviews.get(s.id.as_str()).copied(), p.kind)
+                            && s.fields.get(*key).is_some_and(|x| !x.trim().is_empty())
                     })
-                    .map(|index| format!("記述 {:03}", index + 1))
-                    .unwrap_or_default();
+                    .map(|(index, _)| format!("記述 {:03}", index + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 value.push(reference);
             }
             summary.push(value);
         }
 
+        if edition != Edition::Legacy {
+            summary.push(vec!["参照方法".into(),match edition {
+                Edition::Business=>"利用者の役割、処理手順および判断条件を業務単位で示す。実装上の処理は、別冊「システム詳細設計書」の同一ユースケース ID を参照する。",
+                _=>"処理の起点、データの入出力、異常時の動作および回帰試験の観点を示す。業務上の判断条件は、別冊「業務仕様書」の同一ユースケース ID を参照する。",
+            }.into(),String::new()]);
+        }
         let mut chapters: Vec<Chapter<'_>> = Vec::new();
         let mut open = Vec::new();
         let references: BTreeMap<_, _> = p
@@ -289,14 +297,14 @@ impl<'a> Book<'a> {
         }
         chapters.sort_by_key(|c| ORDER.iter().position(|title| *title == c.title));
         let scope = p.excluded_count.map_or_else(
-            || "索引対象外の件数は不明です。".to_owned(),
+            || "索引対象外の資料数は未確認。".to_owned(),
             |count| format!("索引対象外の資料：{count} 件。"),
         );
         if let Some(generation) = &p.generation {
             summary.push(vec![
                 "調査の範囲".into(),
                 format!(
-                    "対象ファイル {} 件。調査単位のうち結果あり {} 件、留保 {} 件。自動分類できなかった対象ファイル {} 件。単位の完了は記述の網羅性を保証しません。",
+                    "対象ファイル {} 件。調査完了 {} 単位、保留 {} 単位。自動分類できなかった対象ファイル {} 件。調査の完了件数は、仕様の網羅性を示すものではない。",
                     generation.indexed_count, generation.completed_units,
                     generation.blocked_units, generation.unclassified_count
                 ),
@@ -304,32 +312,16 @@ impl<'a> Book<'a> {
         }
         summary.push(vec![
             "重要な残課題".into(),
-            format!(
-                "{scope} 本文に採用していない事項：{} 件。「残課題」で理由と次の確認を読めます。",
-                open.len()
-            ),
+            format!("{scope} 本文への未採用事項：{} 件。", open.len()),
         ]);
         if !open.is_empty() {
             summary.push(vec![
-                "最初に確認すること".into(),
+                "優先確認事項".into(),
                 open.iter()
                     .take(3)
                     .map(|row| format!("・{}（{}）", row[1], row[4]))
                     .collect::<Vec<_>>()
                     .join("\n"),
-            ]);
-        }
-        if edition != Edition::Legacy {
-            summary.push(vec![
-                "対応する別冊".into(),
-                format!(
-                    "{}で同じユースケース ID を参照してください。",
-                    if edition == Edition::Business {
-                        "システム詳細設計書"
-                    } else {
-                        "業務仕様書"
-                    }
-                ),
             ]);
         }
         let mut result = Self {
@@ -444,6 +436,10 @@ impl<'a> Book<'a> {
             out.push_str("## ");
             block(&mut out, &title);
             block(&mut out, &row[1]);
+            if let Some(ids) = row.get(2).filter(|v| !v.is_empty()) {
+                out.push_str("> 照合番号　");
+                block(&mut out, &ids.replace('\n', "、"));
+            }
         }
         if !self.chapters.is_empty() {
             out.push_str(if self.edition == Edition::Business {
@@ -506,11 +502,10 @@ impl<'a> Book<'a> {
                 }
                 for f in &chapter.fields {
                     let v = Self::field_value(s, f.key);
-                    if !v.trim().is_empty()
-                        && !(s.profile_id == "use_case"
-                            && f.key == "useCaseId"
-                            && self.edition != Edition::Legacy)
-                    {
+                    let is_heading = s.profile_id == "use_case"
+                        && f.key == "useCaseId"
+                        && self.edition != Edition::Legacy;
+                    if !v.trim().is_empty() && !is_heading {
                         if s.profile_id == "use_case" && self.edition != Edition::Legacy {
                             out.push_str("**");
                             out.push_str(&literal(f.label));
@@ -536,6 +531,10 @@ impl<'a> Book<'a> {
                 out.push_str("### ");
                 block(&mut out, &row[0]);
                 block(&mut out, &row[1]);
+                if let Some(id) = row.get(5).filter(|v| !v.is_empty()) {
+                    out.push_str("> 照合番号　");
+                    block(&mut out, id);
+                }
                 if !row[2].is_empty() {
                     out.push_str("理由：");
                     block(&mut out, &row[2]);
@@ -549,7 +548,7 @@ impl<'a> Book<'a> {
             }
         }
         out.push_str("## 付録：根拠と固定版\n\n");
-        out.push_str("資料を照合する場合だけ参照します。引用本文は同梱しません。\n\n");
+        out.push_str("照合番号を起点に原資料のファイル名と参照箇所を示す。引用元の本文は収録対象外とする。\n\n");
         if self.edition != Edition::Legacy {
             block(
                 &mut out,
@@ -577,13 +576,13 @@ impl<'a> Book<'a> {
         {
             out.push_str("- ");
             out.push_str(&self.references[e.statement_id.as_str()]);
-            out.push_str("：");
+            out.push('：');
             out.push_str(&literal(&e.relative_path.replace(['\r', '\n'], " ")));
             let location = e
                 .locator
                 .clone()
                 .unwrap_or_else(|| format!("{}–{} 行", e.start_line, e.end_line));
-            out.push_str("（");
+            out.push('（');
             out.push_str(&literal(&location.replace(['\r', '\n'], " ")));
             out.push_str("）\n");
         }

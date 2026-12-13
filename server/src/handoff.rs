@@ -84,7 +84,7 @@ impl Package {
 
     fn delivery_label(&self) -> &'static str {
         if self.is_limited() {
-            "限定交付（指定済みの確認済み用例のみ）"
+            "限定交付（確認済みの指定ユースケース）"
         } else if self
             .delivery_scope
             .as_ref()
@@ -412,21 +412,37 @@ fn add_reading_sheet(
     evidence_rows: &BTreeMap<&str, usize>,
 ) -> Result<()> {
     let heading = Format::new()
+        .set_font_name("Yu Gothic")
         .set_bold()
         .set_font_color(Color::White)
-        .set_background_color(Color::RGB(0x143E50));
+        .set_background_color(Color::RGB(0x14384D));
     let accent = Format::new()
+        .set_font_name("Yu Gothic")
         .set_bold()
-        .set_font_color(Color::RGB(0x143E50))
-        .set_background_color(Color::RGB(0xE5F0F1))
+        .set_font_color(Color::RGB(0x14384D))
+        .set_background_color(Color::RGB(0xE2F3EF))
         .set_text_wrap()
         .set_align(rust_xlsxwriter::FormatAlign::Top);
     let body = Format::new()
-        .set_font_size(12)
+        .set_font_name("Yu Gothic")
+        .set_font_size(11)
+        .set_font_color(Color::RGB(0x203748))
         .set_text_wrap()
         .set_align(rust_xlsxwriter::FormatAlign::Top);
-    let link = Format::new().set_hyperlink();
+    let stripe = body.clone().set_background_color(Color::RGB(0xF3F7FA));
+    let link = Format::new().set_font_name("Yu Gothic").set_hyperlink();
     let sheet = book.add_worksheet();
+    sheet
+        .set_landscape()
+        .set_print_fit_to_pages(1, 0)
+        .set_tab_color(Color::RGB(if overview { 0x128573 } else { 0x235573 }));
+    sheet
+        .set_repeat_rows(0, 0)
+        .map_err(|_| Error::Unavailable)?;
+    sheet
+        .set_row_height(0, 30.0)
+        .map_err(|_| Error::Unavailable)?;
+    sheet.set_footer("&LGenzu&C&A&R&P / &N");
     sheet.set_name(name).map_err(|_| Error::Unavailable)?;
     sheet
         .set_freeze_panes(1, 0)
@@ -475,6 +491,8 @@ fn add_reading_sheet(
             height = height.max(7.0 + lines as f64 * 16.0);
             let format = if overview && column == 0 {
                 &accent
+            } else if idx % 2 == 1 {
+                &stripe
             } else {
                 &body
             };
@@ -599,7 +617,7 @@ fn trace_index(p: &Package) -> String {
 
 固定版：{}
 
-索引にない依存が存在しないことを意味しません。原文・引用本文の同梱はありません。
+本索引は確認済みの参照関係を示す。未調査の依存関係および原資料の本文は収録対象外とする。
 
 ## 用例から資料へ
 
@@ -615,8 +633,8 @@ fn trace_index(p: &Package) -> String {
 
 ",
             literal(id),
-            link(id, "business-spec.md", "業務冊"),
-            link(id, "technical-design.md", "技術冊")
+            link(id, "business-spec.md", "業務仕様書"),
+            link(id, "technical-design.md", "システム詳細設計書")
         ));
         for c in refs {
             out.push_str(&format!(
@@ -661,7 +679,9 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         .collect();
     let indexed = p.sources.iter().filter(|s| s.status == "indexed").count();
     let scope = if p.is_limited() {
-        format!("選択済みの確認済み用例の引用資料 {indexed} 件のみ。固定版の全体を含みません。")
+        format!(
+            "指定ユースケースの根拠資料 {indexed} 件。固定版のうち、当該資料のみを照合対象とする。"
+        )
     } else {
         p.excluded_count.map_or_else(
             || format!("索引済み {indexed} 件。旧版のため除外数不明。"),
@@ -915,12 +935,27 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
     };
     let readme = if dual {
         format!(
-            "# Genzu 業務仕様書・システム詳細設計書\n\n区分：{}\n\n対象範囲：{}\n\n
-            - 業務担当・受入担当：business-spec.md または business-spec.xlsx。\n
-            - 開発・保守担当：technical-design.md または technical-design.xlsx。\n
-            - 両冊は同じ固定版・調査・文書版です。同じユースケース ID で照合できます。\n
-            - 本文に採用していない事項は「残課題」と台帳で確認します。原文・引用本文は同梱しません。\n
-            - Genzu や接続は不要です。元 ZIP を保管し、コピーを手動で編集してください。\n",
+            "# 設計成果物　引継ぎ要領
+
+## 交付区分
+
+{}
+
+対象範囲：{}
+
+## 成果物一覧
+
+| 対象読者 | 文書 | 閲覧用 | 編集用 |
+| --- | --- | --- | --- |
+| 業務・受入担当者 | 業務仕様書 | [Markdown](business-spec.md) | [Excel](business-spec.xlsx) |
+| 開発・保守担当者 | システム詳細設計書 | [Markdown](technical-design.md) | [Excel](technical-design.xlsx) |
+
+## 照合・改訂手順
+
+1. 各冊の概要で対象範囲を確認し、共通のユースケース ID で業務仕様と詳細設計を照合する。
+2. 記載の根拠は照合番号から参照する。原資料の本文は同梱しない。未確認事項と対応方針は「残課題」を参照する。
+3. 受領した ZIP を原本として保管し、改訂作業は展開したファイルの複製に対して行う。閲覧と編集に Genzu への接続は不要である。
+",
             p.delivery_label(), scope
         )
     } else if human.is_some() {
@@ -951,7 +986,7 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
             "
 ## 交付範囲と逆引き
 
-範囲外や未発見の処理まで網羅したという保証はありません。
+未調査の処理および交付範囲外の業務については、追加調査を要する。
 
 ",
         );
@@ -1107,7 +1142,7 @@ fn write_reading_book(
         if human.edition == book::Edition::Legacy {
             &["確認すること", "本文"][..]
         } else {
-            &["確認すること", "本文", "照合番号"][..]
+            &["項目", "記載内容", "照合番号"][..]
         },
         &human.summary,
         true,
@@ -1476,7 +1511,8 @@ mod tests {
     fn template_payloads_are_editable_and_preserve_required_field_gaps() {
         let mut p = sample();
         p.kind = OutputKind::Draft;
-        let cases: &[(&str, &str, &str, &[(&str, &str)])] = &[
+        type TemplateCase<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
+        let cases: &[TemplateCase<'_>] = &[
             (
                 "screen_spec",
                 "image",

@@ -281,10 +281,8 @@ fn unpack_ooxml(bytes: &[u8], spreadsheet: bool) -> Result<Option<Vec<u8>>> {
             if book_area > MAX_BOOK_AREA {
                 return Err(TOO_LARGE);
             }
-        } else if name == "word/document.xml" {
-            if main_doc.replace(raw).is_some() {
-                return Err(UNREADABLE);
-            }
+        } else if name == "word/document.xml" && main_doc.replace(raw).is_some() {
+            return Err(UNREADABLE);
         }
     }
     Ok(main_doc)

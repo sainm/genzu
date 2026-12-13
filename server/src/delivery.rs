@@ -456,7 +456,7 @@ impl Repository {
             revision,
             target: if let Some(ids) = &selected {
                 format!(
-                    "確認済みの指定用例のみ：{}",
+                    "対象ユースケース（確認済み）：{}",
                     ids.iter().cloned().collect::<Vec<_>>().join("、")
                 )
             } else {

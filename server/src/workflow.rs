@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -302,7 +302,7 @@ impl Repository {
         Ok(Some(Self::workflow_event(dir, base, highest)?))
     }
 
-    fn workflow_event(dir: &PathBuf, base: &Workflow, revision: u64) -> Result<Event> {
+    fn workflow_event(dir: &Path, base: &Workflow, revision: u64) -> Result<Event> {
         let event: Event = read_json(&dir.join(revision.to_string()))?;
         if event.view.revision != revision
             || event.view.run_id != base.run_id

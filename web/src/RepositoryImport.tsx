@@ -39,6 +39,7 @@ export function RepositoryImport<T>({busy, run, onImported}: Props<T>) {
           <label><input type="radio" name="repo-type" value="git" checked={isGit} onChange={()=>setType('git')}/> Git</label>
           <label><input type="radio" name="repo-type" value="svn" checked={!isGit} onChange={()=>setType('svn')}/> SVN</label>
         </div>
+        <p>{isGit?'Git の「Code」などから HTTPS のクローン用 URL をコピーします。ファイル一覧ページの URL は使用できません。':'取得するフォルダーの HTTPS URL を指定します。'}認証情報は入力しないでください。</p>
         <label>リポジトリ URL
           <input type="url" inputMode="url" autoComplete="off" spellCheck={false} value={url}
             onChange={e=>setUrl(e.target.value)} required maxLength={2048}

@@ -186,11 +186,11 @@ impl Repository {
             duplicates,
             confirmed,
         };
-        if let Some(c) = &audit.check {
-            if audit.validate(c, w.revision).is_ok() {
-                report.discovery_complete = true;
-                report.formal_allowed = eligible;
-            }
+        if let Some(c) = &audit.check
+            && audit.validate(c, w.revision).is_ok()
+        {
+            report.discovery_complete = true;
+            report.formal_allowed = eligible;
         }
         if !report.discovery_complete {
             report.reasons.push(

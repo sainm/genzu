@@ -44,7 +44,7 @@ export default function BusinessModel({runId,onReview,onGraph,onEvidence}:{
     {pending&&<p role="status">固定版の業務情報を取得しています。</p>}
     {error&&<p role="alert" className="status error">{error}</p>}
     {!pending&&!cases.length&&!rules.length&&!concepts.length&&
-      <p className="muted">まだ業務用例や概念が登録されていません。AI 調査の草案が戻ると、用例と根拠をここから開けます。</p>}
+      <p className="muted">まだ業務用例や概念が登録されていません。AI 調査の草案が戻ると、用例と根拠をここから開けます。<a href="#book">調査の状況を見る</a></p>}
     {!!cases.length&&<div className="rs-inset"><h3>業務用例</h3><ul className="rs-refs">{cases.map(row=>
       <li key={row.id}><button type="button" className="secondary" onClick={()=>onReview(row.id)}>
         <strong>{row.fields?.useCaseId} · {row.fields?.title??row.text}</strong>

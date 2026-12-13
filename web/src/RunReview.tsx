@@ -529,7 +529,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
 
   return <section className="panel rr-panel" id={deliveryOnly?'deliver':'review'} aria-labelledby="review-heading">
     <div className="rr-head">
-      <div><div className="tag">{deliveryOnly?'05 / HANDOFF':'04 / DOCUMENT REVIEW'}</div><h2 id="review-heading">{deliveryOnly?'引継ぎパッケージ':'設計書の草案・照合'}</h2>
+      <div><div className="tag">{deliveryOnly?'04 / HANDOFF':'03 / DOCUMENT REVIEW'}</div><h2 id="review-heading">{deliveryOnly?'引継ぎパッケージ':'設計書の草案・照合'}</h2>
       <p>{deliveryOnly?'確認済みの範囲と留保を確認し、Genzu なしで引き継げる ZIP にまとめます。':'固定された原文を見ながら記述を整え、人の判断を残します。'}</p></div>
       {workflow && <div className="rr-meta"><span className="rr-pill">{workflowLabels[workflow.state]}</span><details><summary>改訂 {workflow.revision}</summary><p>固定版 <code>{short(workflow.snapshotId)}</code></p></details></div>}
     </div>
@@ -539,6 +539,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
       {deliveryOnly && <div className="rs-delivery">
         <div className="rs-banner" role="status"><strong>{canDeliver?'正式交付可能':coverage.value?.limitedAllowed?'限定交付可能':'正式交付はまだできません'}</strong>
           <p>{coverage.status==='pending'?'固定版の交付条件を確認しています。':coverage.status==='unavailable' || (studioRun && coverage.status==='legacy')?'交付条件を取得できません。草案のみ取得するか、再読み込みしてください。':'正式交付と草案は別の出力です。限定交付は選択した確定範囲のみです。'}</p>
+          {!workflow.draft&&<a href="#book">AI 調査の進捗を確認する</a>}
           {Boolean(coverage.value?.reasons.length) && <ul>{coverage.value!.reasons.map((x,i)=><li key={i}>{x}</li>)}</ul>}
         </div>
         {workflow.draft && workflow.state!=='scope_frozen' && <div className="rr-actions">
