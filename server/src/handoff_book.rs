@@ -324,7 +324,8 @@ impl<'a> Book<'a> {
         }
         summary.push(vec![
             "重要な残課題".into(),
-            format!("{scope} 本文への未採用事項：{} 件。", open.len()),
+            p.limited_residual_summary()
+                .unwrap_or_else(|| format!("{scope} 本文への未採用事項：{} 件。", open.len())),
         ]);
         if !open.is_empty() {
             summary.push(vec![

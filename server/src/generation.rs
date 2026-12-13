@@ -1051,9 +1051,7 @@ impl Repository {
         }
         let profile = PROFILES
             .iter()
-            .find(|p| {
-                p.id == input.profile_id && !matches!(p.id, "implementation_map" | "business_rule")
-            })
+            .find(|p| p.id == input.profile_id && p.id != "implementation_map")
             .ok_or(Error::Invalid("追加できるのは登録済みの明細章だけです"))?;
         let reason = input.reason.trim();
         if reason.is_empty()
@@ -1088,6 +1086,18 @@ impl Repository {
                 .ok_or(Error::Invalid(
                     "対象資料群に含まれない根拠は章追加に使用できません",
                 ))?;
+            // The normal rule queue is document-driven. A code-only Run can
+            // discover a shared rule, but a label on a build/test file, unknown
+            // input or reference document cannot turn it into implementation.
+            if profile.id == "business_rule"
+                && (reference.side != Side::Implementation
+                    || crate::claim_evidence::SourceRole::in_plan(f, Some(&frozen))?
+                        != crate::claim_evidence::SourceRole::Implementation)
+            {
+                return Err(Error::Invalid(
+                    "共通ルールの追加には固定範囲内の実装資料を指定してください",
+                ));
+            }
             self.verified_quote(project, &book.snapshot_id, reference)?;
             files.insert(&f.source_id, f);
         }
@@ -1504,11 +1514,26 @@ impl Repository {
         if input.partial && combined.len() == unit.rows.len() {
             return Err(Error::Invalid("続きの記述を少なくとも一件指定してください"));
         }
-        if unit.view.profile_id == "use_case" {
+        let profile = unit.view.profile_id.as_str();
+        if profile == "use_case" {
             validate_use_cases(&combined)?;
-            // The closing queue guarantees that ordinary units have already
-            // reported. Validate their rule references before accepting this unit
-            // so the writer can correct a bad ID with the same lease.
+        }
+        if profile == "business_rule"
+            && book
+                .additions
+                .iter()
+                .any(|a| a.addition.unit_id == input.unit_id)
+            && combined
+                .iter()
+                .any(|r| r.status == Status::Observed && business_rule_id(r).is_none())
+        {
+            return Err(Error::Invalid(
+                "追加した共通ルールには BR- 形式の ID が必要です",
+            ));
+        }
+        if matches!(profile, "business_rule" | "use_case") {
+            // Check a rule before consuming its lease, not just when a later
+            // use case tries to reference it. A sealed bad ID cannot be edited.
             validate_rule_links(
                 book.units
                     .iter()

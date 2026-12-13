@@ -426,6 +426,16 @@ fn rejects_managed_formal_holes_and_limits_both_books_and_source_register() {
     for book in ["business-spec.md", "technical-design.md"] {
         let t = read(&mut zip, book);
         assert!(t.contains("限定交付"));
+        let pending = r
+            .rows
+            .iter()
+            .filter(|row| row.status != "confirmed")
+            .count();
+        assert!(pending > 1); // uninvestigated units plus a conflicting use case
+        assert!(t.contains(&format!(
+            "未確認・留保等の記述：{pending} 件。確認済みで交付対象外の用例：0 件。"
+        )));
+        assert!(!t.contains("本文への未採用事項：0 件"));
         assert!(!t.contains("UC\\-HOLD"));
         assert!(!t.contains("UNSELECTED_PRIVATE_"));
         assert!(t.contains("UC\\-PUB"));
@@ -602,9 +612,16 @@ fn confirmed_linked_rule_is_in_both_formal_and_limited_packages() {
         .repo
         .limited_delivery(PROJ, &f.id, f.reviewed, vec!["UC-PUB-01".into()])
         .unwrap();
-    for bytes in [formal, limited] {
+    for (bytes, is_limited) in [(formal, false), (limited, true)] {
         let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
         let business = read(&mut zip, "business-spec.md");
+        if is_limited {
+            assert!(
+                business.contains("未確認・留保等の記述：0 件。確認済みで交付対象外の用例：1 件。")
+            );
+        } else {
+            assert!(!business.contains("確認済みで交付対象外の用例"));
+        }
         assert!(business.contains("BR-PUBLISH"));
         assert!(business.contains("公開前の確認"));
         assert!(read(&mut zip, "technical-design.md").contains("BR-PUBLISH"));
@@ -758,4 +775,174 @@ fn a_reference_document_cannot_be_promoted_by_revising_the_use_case() {
     let revised = update("observe-implementation", rows).unwrap();
     assert_eq!(revised.state, genzu::workflow::State::ReviewReady);
     assert!(!f.repo.coverage(PROJ, &f.id).unwrap().limited_allowed);
+}
+
+#[test]
+fn source_only_shared_rule_needs_scoped_implementation_and_a_checked_identity() {
+    use genzu::generation::AddGenerationChapter;
+    let dir = Scratch(std::env::temp_dir().join(format!("genzu-rules-{}", uuid::Uuid::new_v4())));
+    let repo = Repository::open(dir.0.clone()).unwrap();
+    let files = [
+        ("app", "Publish.java"),
+        ("app", "pom.xml"),
+        ("other", "Foreign.java"),
+    ]
+    .into_iter()
+    .map(|(group, path)| InputFile {
+        source_set_id: group.into(),
+        relative_path: path.into(),
+        text: if path == "pom.xml" {
+            "<project/>"
+        } else {
+            "class Publish { boolean ready(int n) {return n==0;} }"
+        }
+        .into(),
+        archive_origin: None,
+    })
+    .collect();
+    let snap = repo
+        .import(
+            PROJ,
+            Import {
+                files,
+                excluded: Some(vec![]),
+                vcs_origins: vec![],
+            },
+        )
+        .unwrap();
+    let run = repo
+        .create_studio_run(
+            PROJ,
+            NewRun {
+                snapshot_id: snap.snapshot_id.clone(),
+                target: "公開の条件".into(),
+                idempotency_key: "fixture".into(),
+            },
+            genzu::restoration::StudioSelection {
+                case_id: None,
+                source_set_ids: vec!["app".into()],
+                plan_revision: None,
+                business_document_ids: vec![],
+            },
+        )
+        .unwrap()
+        .run_id;
+    let initial = repo
+        .start_generation(PROJ, &run, StartGeneration::default())
+        .unwrap();
+    assert!(
+        !initial
+            .planned_profiles
+            .iter()
+            .any(|p| p == "business_rule")
+    );
+    let quote = |name: &str| {
+        let file = snap.files.iter().find(|f| f.relative_path == name).unwrap();
+        let source_id = file.source_id.clone();
+        let e = repo
+            .evidence(
+                PROJ,
+                &snap.snapshot_id,
+                ReadRequest {
+                    source_id: source_id.clone(),
+                    start_line: 1,
+                    end_line: 1,
+                },
+            )
+            .unwrap();
+        SourceRef {
+            source_id,
+            evidence_id: e.evidence_id,
+            side: Side::Implementation,
+            start_line: 1,
+            end_line: 1,
+        }
+    };
+    let claim = repo.claim_generation_unit(PROJ, &run).unwrap();
+    let unit_id = claim.unit.unwrap().unit_id;
+    let lease_id = claim.lease_id.unwrap();
+    let add = |source_refs| {
+        repo.add_generation_chapter(
+            PROJ,
+            &run,
+            AddGenerationChapter {
+                expected_revision: 1,
+                idempotency_key: "rule".into(),
+                unit_id: unit_id.clone(),
+                lease_id: lease_id.clone(),
+                profile_id: "business_rule".into(),
+                reason: "複数の入口に同じ判定がある".into(),
+                source_refs,
+            },
+        )
+    };
+    let code = quote("Publish.java");
+    for refs in [
+        vec![quote("Foreign.java")],
+        vec![quote("pom.xml")],
+        vec![code.clone(), quote("pom.xml")],
+        vec![SourceRef {
+            side: Side::Business,
+            ..code.clone()
+        }],
+    ] {
+        assert!(matches!(add(refs), Err(Error::Invalid(_))));
+    }
+    let added = add(vec![code.clone()]).unwrap();
+    assert_eq!(added.plan_revision, 2);
+    assert_eq!(added.plan_additions.len(), 1);
+    assert_eq!(add(vec![code]).unwrap().plan_revision, 2);
+    repo.complete_generation_unit(
+        PROJ,
+        &run,
+        CompleteUnit {
+            unit_id,
+            lease_id,
+            statements: vec![],
+            blocked_reason: Some("調査対象外".into()),
+            partial: false,
+        },
+    )
+    .unwrap();
+    let next = repo.claim_generation_unit(PROJ, &run).unwrap();
+    let unit = next.unit.unwrap();
+    assert_eq!(unit.profile_id, "business_rule");
+    let submit = |rule_id: &str| {
+        repo.complete_generation_unit(
+            PROJ,
+            &run,
+            CompleteUnit {
+                unit_id: unit.unit_id.clone(),
+                lease_id: next.lease_id.clone().unwrap(),
+                partial: false,
+                blocked_reason: None,
+                statements: vec![Statement {
+                    id: "rule".into(),
+                    profile_id: unit.profile_id.clone(),
+                    section_id: unit.section_id.clone(),
+                    text: "未解消なら公開しない".into(),
+                    status: Status::Observed,
+                    reason: None,
+                    source_refs: vec![quote("Publish.java")],
+                    claim_evidence: BTreeMap::new(),
+                    fields: Some(
+                        [
+                            ("ruleId", rule_id),
+                            ("title", "公開判定"),
+                            ("scope", "記事"),
+                            ("condition", "未解消ゼロ"),
+                            ("outcome", "公開可"),
+                        ]
+                        .into_iter()
+                        .map(|(k, v)| (k.into(), v.into()))
+                        .collect(),
+                    ),
+                }],
+            },
+        )
+    };
+    for bad_id in ["", "not-br"] {
+        assert!(matches!(submit(bad_id), Err(Error::Invalid(_))));
+    }
+    submit("BR-PUB").unwrap();
 }

@@ -1,0 +1,92 @@
+"""Static Roller submission fixtures. A tuple is (field text, local evidence keys)."""
+
+EDITOR = 'app/src/main/java/org/apache/roller/weblogger/ui/struts2/editor/EntryEdit.java'
+MANAGER = 'app/src/main/java/org/apache/roller/weblogger/business/jpa/JPAWeblogEntryManagerImpl.java'
+EVIDENCE = {
+    'branch': (EDITOR, 188, 217),
+    'prepare': (EDITOR, 95, 127),
+    'save': (EDITOR, 305, 335),
+    'catch': (EDITOR, 337, 353),
+    'return': (EDITOR, 608, 614),
+    'cleanup': (EDITOR, 539, 562),
+    'copy': (EDITOR, 238, 265),
+    'editor': ('app/src/main/webapp/WEB-INF/jsps/editor/EntryEdit.jsp', 270, 283),
+    'label': ('app/src/main/resources/ApplicationResources_ja.properties', 1320, 1322),
+    'rights': ('app/src/main/java/org/apache/roller/weblogger/pojos/WeblogEntry.java', 911, 938),
+    'form': ('app/src/main/java/org/apache/roller/weblogger/ui/struts2/editor/EntryBean.java', 258, 340),
+    'store': (MANAGER, 204, 265),
+    'query': (MANAGER, 420, 453),
+    'task': ('app/src/main/java/org/apache/roller/weblogger/business/runnable/ScheduledEntriesTask.java', 135, 179),
+    'tx': ('app/src/main/java/org/apache/roller/weblogger/business/jpa/JPAPersistenceStrategy.java', 132, 162),
+}
+RULE_ID = 'BR-ROLL-POST'
+REVIEW, SCHEDULE, RETRY = 'UC-ROLL-REVIEW', 'UC-ROLL-SCHEDULE', 'UC-ROLL-RETRY'
+RULE = dict(ruleId=RULE_ID, title='投稿時の状態判定', scope='書き込み可能な記事の投稿・再投稿',
+            condition='対象ブログでの投稿権限と投稿日時を、保存の前に判定する。',
+            outcome='権限なしは審査待ち。権限ありは指定時刻が現在より1分を超えて先なら予約、それ以外は投稿済みとして保存へ進む。',
+            exception='書き込みの拒否や記事の取得失敗では保存に進まない。')
+BUSINESS = dict(purpose='記事の投稿依頼・予約と、保存エラー時の再確認を扱う。',
+                actors='執筆者が依頼し、公開担当者が投稿する。予約記事は定期処理が公開する。',
+                workflow='権限と希望時刻に応じて保存し、記事の状態を確認する。',
+                rules=RULE['outcome'], exceptions='エラー表示だけで未保存とは判断せず、記事を照合してから再操作する。')
+TECHNICAL = dict(architecture='編集画面からの保存と予約記事の定期処理は別の経路。両方が記事管理と永続化処理を経由する。',
+                 components='EntryEdit が投稿可否を判断し、ScheduledEntriesTask が期限到来分を処理する。',
+                 sharedServices='保存後の flush で確定し、検索索引とキャッシュを更新する。',
+                 boundaries='実装の静的な照合。実環境の遅延、配信の成否、再試行回数は未確認。')
+CASES = {
+    REVIEW: dict(
+        title='下書きのレビュー依頼', actors='投稿権限のない下書き編集者。',
+        preconditions=('対象ブログの下書き編集権限があり、記事が下書き又は審査待ちである。', 'rights prepare'),
+        postconditions=('審査待ちで保存される。メール設定時は通知を依頼する。到達の保証はない。', 'branch save'),
+        workflow='自分が編集できる下書きを開き、「レビュー依頼を送信」を押す。保存後は公開担当者の判断を待つ。',
+        rules=('投稿権限がなければ未来の日時を指定しても審査待ちであり、予約にはならない。', 'branch'),
+        exceptions=('下書き編集だけの利用者は公開中・予約中の記事を変更できない。', 'prepare rights branch'),
+        entry='EntryEdit.jsp のレビュー依頼で publish に送信する。',
+        processing='myPrepare で対象記事の書込可否を確認し、publish で POST 権限がない場合は PENDING にする。',
+        data=('ブログと記事 ID で取得し、状態を PENDING に設定する。メール設定があれば審査通知を依頼する。', 'prepare branch save'),
+        transaction=('画面で記事保存後に flush で確定し、通知はその後に行う。', 'save tx'),
+        failure=('書込不可なら DENIED。記事を取得できなければ INPUT を返し、保存を呼ばない。', 'prepare branch'),
+        regression='審査待ちと予約を混同しないこと、既存の公開記事が変更されないことを照合する。',
+        normalCondition=('下書き編集のみの利用者が翌日の日付でレビューを依頼する。', 'editor label rights branch'),
+        normalExpected=('保存された状態は審査待ちで、予約の指定にはならない。', 'branch save'),
+        errorCondition=('同じ利用者で既に公開済みの記事を編集対象とする。', 'rights prepare'),
+        errorExpected=('書込不可として保存に進まない。', 'rights prepare branch')),
+    SCHEDULE: dict(
+        title='予約記事の公開', actors='投稿権限を持つ担当者と予約処理。',
+        preconditions=('投稿権限があり、対象記事の書込みが許可されている。', 'branch'),
+        postconditions=('予約保存後、期限到来時に抽出された記事は定期処理が成功すると公開済みになる。', 'branch save task query'),
+        workflow='ブログの時刻帯で将来の日時を指定する。保存した予約は、時刻到来後に定期処理で公開される。',
+        rules=('判定時点から1分を超える将来の投稿だけが予約となる。公開処理は表示対象のブログに限る。', 'branch store task query'),
+        exceptions=('日時の変換失敗で指定がなくなると、予約ではなく投稿済みになる可能性がある。', 'form branch copy'),
+        entry='画面の publish と独立した ScheduledEntriesTask.runTask がある。',
+        processing='公開日時をブログの時刻帯で解釈する。定期処理が期限の来た予約をまとめて公開し、確定後にキャッシュと索引を更新する。',
+        data=('ブログ指定なしでは visible=true、pubTime が現在以下かつ SCHEDULED の記事を取得。PUBLISHED に更新しタグを集計する。', 'query task store'),
+        transaction=('定期処理は各記事を保存してから一括で flush する。確定後に検索索引の再作成を依頼する。', 'task tx'),
+        failure=('処理例外は記録し、最後に release する。未確定の取引が有効なら取消を試みる。', 'task tx'),
+        regression='指定時刻の境界に加え、非表示ブログの除外を確認する。',
+        normalCondition=('表示対象ブログの予約が現在時刻に到達し、定期処理が起動する。', 'query task'),
+        normalExpected=('予約が抽出され、公開に更新されて確定する。', 'task tx'),
+        errorCondition=('同じ時刻に非表示のブログの予約も存在する。', 'query task'),
+        errorExpected=('ブログ指定なしの定期処理では非表示ブログの記事は抽出されない。', 'query task'),
+        boundaryCondition=('判定時計を固定し、60秒後と61秒後の二つの日時で投稿する。', 'branch store'),
+        boundaryExpected=('60秒後は投稿済み、61秒後は予約として保存へ進む。', 'branch store')),
+    RETRY: dict(
+        title='保存エラー後の再投稿判断', actors='投稿を行った担当者。',
+        preconditions=('記事の保存操作でエラーが表示され、実際の保存結果を照合する必要がある。', 'save catch return'),
+        postconditions=('確定済みの内容は再送不要。未確定なら再操作後の保存結果を確認する。', 'branch save catch tx'),
+        workflow='エラー表示後に記事を開き直し、保存したかった内容と現在の内容・状態を照合する。未反映分だけを修正して再投稿する。',
+        rules=('再投稿も投稿時の権限と日時で判定される。保存確定後の処理失敗と、保存前の失敗を分ける。', 'branch save catch tx'),
+        exceptions=('新規登録で画面上の状態が消えても、保存済みである可能性がある。状態の消去は取消の証拠にならない。', 'save catch return tx'),
+        entry='EntryEdit.save の保存・索引更新中に例外が発生した場合を扱う。',
+        processing='entrySaved が確定の前後を区別する。再操作の前に記事を照合するのは運用上の確認であり、自動再送を示さない。',
+        data=('本文・要約を退避し、未確定の例外時には送信内容を入力に戻す。新規なら failedSave で状態を空にする。', 'copy catch return'),
+        transaction=('flush 復帰後に entrySaved が真になる。確定後の例外では未保存時の取消処理に入らない。', 'save catch tx'),
+        failure=('確定前なら release で未確定取引の取消を試み、作成した画像の後始末を呼ぶ。確定後は記事の保存状態を別途照合する。', 'catch save tx'),
+        regression='失敗時の再入力値と記事の保存状態を別々に確認する。',
+        normalCondition=('未保存と確認した記事の入力を修正し、権限のある利用者が再投稿する。', 'branch copy'),
+        normalExpected=('保存と確定が成功すれば索引更新に進む。', 'save tx'),
+        errorCondition=('確定直後に索引更新が例外を返す。', 'save catch'),
+        errorExpected=('失敗表示になるが未確定時の取消には進まない。既存の保存結果を照合する。', 'save catch tx return')),
+}
+REPAIRED_FAILURE = ('確定前なら release 後、作成した画像を再取得して残存分の削除を試みる。画像作成記録があれば後始末を別途 flush する。削除・確定失敗は警告のため、完全な削除は保証されない。記事確定後の例外時はこの後始末を行わず保存結果を照合する。',
+                    'catch save tx cleanup')

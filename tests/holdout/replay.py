@@ -1,6 +1,6 @@
 """Replay one independently authored case over Genzu HTTP and stdio MCP. No model invocation."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import csv
 import hashlib
 from http.client import HTTPConnection
@@ -36,9 +36,17 @@ def write(path, value):
         f.write('\n')
 
 
+def _stop(proc, observe):
+    try:
+        if observe:
+            observe(proc.pid)
+    finally:
+        proc.terminate()
+
+
 @contextmanager
-def server(binary):
-    with tempfile.TemporaryDirectory() as tmp:
+def server(binary, *, data_dir=None, observe=None):
+    with (tempfile.TemporaryDirectory() if data_dir is None else nullcontext(str(data_dir))) as tmp:
         env = dict(os.environ, GENZU_DATA_DIR=tmp, GENZU_PORT='0', GENZU_REQUIRE_STUDIO='1')
         with subprocess.Popen([binary], env=env, stdout=subprocess.PIPE) as proc:
             try:
@@ -62,11 +70,11 @@ def server(binary):
 
                 yield http, env
             finally:
-                proc.terminate()
+                _stop(proc, observe)
 
 
 @contextmanager
-def mcp(binary, env, run):
+def mcp(binary, env, run, *, observe=None):
     with subprocess.Popen([binary, 'mcp'], env=dict(env, GENZU_RUN_ID=run),
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         seq = 0
@@ -95,7 +103,7 @@ def mcp(binary, env, run):
             rpc('notifications/initialized', {}, True)
             yield tool
         finally:
-            proc.terminate()
+            _stop(proc, observe)
 
 
 def submit(tool, snapshot, texts, draft, plan):

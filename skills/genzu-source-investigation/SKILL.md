@@ -44,7 +44,7 @@ Web からの引継ぎと別クライアントでの再開時は、利用者か�
 共通ルールは business_rule / 主処理の `ruleId`（BR- 形式）、`title`、`scope`、`condition`、`outcome`、例外と根拠を記述する。用例から `ruleIds`（カンマ区切り）で同じルールを参照する。似た文言でも実装・適用条件が異なる判断を統合しない。未確認事項には関連用例、原文から分かる範囲、該当する材料を示す。Run の単位がすべて済んでも交付の可否は人とサーバー側の判定による。
 
 
-同じ Run で調査中に、未割当の実装資料から必要な明細章を見つけたら、単位の提出前に `genzu_add_generation_chapter` を使う。入力は `{runId,chapter:{expectedRevision,idempotencyKey,unitId,leaseId,profileId,reason,sourceRefs}}`。現在の `planRevision` と調査中のリースを指定し、`genzu_read_source` で取得した行範囲・根拠 ID（少なくとも一つは `side:implementation`）を渡す。追加可能な種別は `screen_spec`、`screen_transition`、`api_spec`（公開契約に限る）、`database`、`er`、`batch`、`report`、`interface`。同じ資料・同じ章は既存の担当分で扱い、関連資料の引用は執筆時に加える。証拠のない想定や範囲外の資料を理由に追加しない。その場合は未確認と理由を残す。
+同じ Run で調査中に、未割当の実装資料から必要な明細章を見つけたら、単位の提出前に `genzu_add_generation_chapter` を使う。入力は `{runId,chapter:{expectedRevision,idempotencyKey,unitId,leaseId,profileId,reason,sourceRefs}}`。現在の `planRevision` と調査中のリースを指定し、`genzu_read_source` で取得した行範囲・根拠 ID（少なくとも一つは `side:implementation`）を渡す。追加可能な種別は `screen_spec`、`screen_transition`、`api_spec`（公開契約に限る）、`database`、`er`、`batch`、`report`、`interface`、`business_rule`。コードだけの案件で複数用例に共通する判定を確認したら、`business_rule` の追加時は全引用を `sourceRole:implementation` の実装資料に限定する。観測したルールには一意の `BR-` ID と適用範囲・条件・結果・名称を付け、用例は `businessBasis:implementation` とする。これは業務資料に記載された要件の確認ではない。同じ資料・同じ章は既存の担当分で扱い、関連資料の引用は執筆時に加える。証拠のない想定や範囲外の資料を理由に追加しない。その場合は未確認と理由を残す。
 
 成功応答には新しい計画版と追加単位が入る。通常の取得ループで追加分も処理する。概要・用例の執筆中に追加した場合は、それらのリースが更新されるので古いリースで提出せず再取得する。競合した場合は `genzu_get_generation` で現状を確認し、必要な場合だけ有効なリースで再提案する。通信の失敗で結果が不明なら同じ入力を同じキーで再送する。利用者に章の選択や再入力を求めない。
 

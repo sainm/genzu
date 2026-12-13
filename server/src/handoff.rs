@@ -91,6 +91,22 @@ impl Package {
             .is_some_and(|s| s.mode == "limited")
     }
 
+    // A limited package only contains approved statements. Counting its
+    // filtered rows would incorrectly imply the full Run has no issues.
+    // Report counts only; omitted narratives and evidence must stay omitted.
+    fn limited_residual_summary(&self) -> Option<String> {
+        let rows = &self
+            .delivery_scope
+            .as_ref()
+            .filter(|s| s.mode == "limited")?
+            .residuals;
+        let outside = rows.iter().filter(|r| r.status == "outside_scope").count();
+        let pending = rows.len() - outside;
+        Some(format!(
+            "未確認・留保等の記述：{pending} 件。確認済みで交付対象外の用例：{outside} 件。付録（appendix/residuals.csv）を参照。業務全体の網羅性は未確認。"
+        ))
+    }
+
     fn delivery_label(&self) -> &'static str {
         if self.is_limited() {
             "限定交付（確認済みの指定ユースケース）"
@@ -880,7 +896,8 @@ pub fn build(p: &Package) -> Result<Vec<u8>> {
         vec!["対象範囲".into(), scope.clone()],
         vec![
             "留保・未確認".into(),
-            format!("{} 件。残課題シートを参照。", open_rows.len()),
+            p.limited_residual_summary()
+                .unwrap_or_else(|| format!("{} 件。残課題シートを参照。", open_rows.len())),
         ],
         vec![
             "原文の取扱い".into(),
