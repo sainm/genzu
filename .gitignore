@@ -3,3 +3,6 @@
 /web/dist/
 /.genzu/
 __pycache__/
+
+/tests/node_modules/
+/genzu-*.zip*

@@ -85,6 +85,8 @@ async function main() {
     assert.equal(installed.mcpServers.genzu.env.GENZU_DATA_DIR,data);
     assert.deepEqual(installed.mcpServers.genzu.args,['mcp']);
     assert((await setup.locator('pre').nth(1).textContent()).includes('[mcp_servers.genzu]'));
+    const claude=await setup.locator('pre').filter({hasText:'claude mcp add'}).textContent();
+    assert(claude.includes('--scope local') && claude.includes(data));
     const setupEndpoint=base+'/api/v1/local-agent/setup';
     assert.equal((await page.request.get(setupEndpoint)).status(),403);
     assert.equal((await page.request.get(setupEndpoint,{headers:{'X-Genzu-Local':'1','Origin':'https://outside.invalid'}})).status(),403);
@@ -122,6 +124,10 @@ async function main() {
     assert.equal(codex.hostname,'threads'); assert.equal(codex.pathname,'/new');
     const payload=copilot.searchParams.get('prompt');
     assert.equal(payload,codex.searchParams.get('prompt'));
+    assert(payload.includes('genzu_resume'));
+    for(const client of ['Claude Code','Copilot CLI','Codex CLI']){
+      await book.getByRole('button',{name:client+' の起動コマンドをコピー',exact:true}).waitFor();
+    }
     assert(payload.includes(plan.runId)&&payload.includes(snapshotId)&&payload.includes('genzu_get_generation_guide'));
     assert(!payload.includes(data) && !payload.includes('業務を記録する'));
     await book.getByText('Agent の受付待ち',{exact:true}).waitFor();

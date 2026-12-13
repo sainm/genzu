@@ -33,6 +33,7 @@ struct App {
     repo: Repository,
     web: PathBuf,
     authority: String,
+    studio_only: bool,
     agent_setup: Option<serde_json::Value>,
 }
 struct ApiError(Error);
@@ -232,11 +233,30 @@ async fn case_snapshot(
 async fn book_plan(State(a): State<App>, Path((p, id)): Path<(String, String)>) -> Api<FrozenPlan> {
     work(move || a.repo.frozen_plan(&p, &id)?.ok_or(Error::Missing)).await
 }
+async fn attest(
+    State(a): State<App>,
+    Path((p, id)): Path<(String, String)>,
+    Json(input): Json<genzu::discovery::Check>,
+) -> Api<genzu::coverage::Coverage> {
+    work(move || a.repo.attest_discovery(&p, &id, input)).await
+}
 async fn coverage(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
 ) -> Api<genzu::coverage::Coverage> {
-    work(move || a.repo.coverage(&p, &id)).await
+    work(move || {
+        let mut result = a.repo.coverage(&p, &id)?;
+        if a.studio_only && a.repo.run(&p, &id)?.case_id.is_none() {
+            result.studio_required = true;
+            result.formal_allowed = false;
+            result.reasons.push(
+                "運用設定により旧 Run は草案のみです。固定版から設計書一式を開始してください"
+                    .into(),
+            );
+        }
+        Ok(result)
+    })
+    .await
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -393,12 +413,27 @@ async fn workflow(
     State(a): State<App>,
     Path((p, id)): Path<(String, String)>,
     Query(q): Query<WorkflowQuery>,
-) -> Api<Workflow> {
-    work(move || match q.revision {
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let record = work(move || match q.revision {
         Some(revision) => a.repo.workflow_at(&p, &id, revision),
         None => a.repo.workflow(&p, &id),
     })
-    .await
+    .await?;
+    let tag = format!(r#""{}-{}""#, record.run_id, record.revision);
+    let mut res = if headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|v| v.as_bytes() == tag.as_bytes())
+    {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        record.into_response()
+    };
+    res.headers_mut().insert(
+        header::ETAG,
+        HeaderValue::from_str(&tag).map_err(|_| ApiError(Error::Unavailable))?,
+    );
+    Ok(res)
 }
 async fn draft(
     State(a): State<App>,
@@ -449,6 +484,11 @@ async fn export(
 ) -> Result<Response, ApiError> {
     let is_handoff = matches!(q.kind, OutputKind::Handoff);
     let (bytes, receipt) = tokio::task::spawn_blocking(move || {
+        if is_handoff && a.studio_only && a.repo.run(&p, &id)?.case_id.is_none() {
+            return Err(Error::Invalid(
+                "この環境では復元案件に属する Run のみ正式交付できます",
+            ));
+        }
         let bytes = a
             .repo
             .delivery(&p, &id, q.revision, q.kind, q.graph_revision)?;
@@ -587,6 +627,10 @@ async fn main() -> io::Result<()> {
             .map(PathBuf::from)
             .unwrap_or_else(|| "web/dist".into()),
         authority: authority.clone(),
+        studio_only: match env::var_os("GENZU_REQUIRE_STUDIO").as_deref(){
+          None=>false,Some(v) if v=="1"=>true,Some(v) if v=="0"=>false,
+          _=>return Err(io::Error::new(io::ErrorKind::InvalidInput,"GENZU_REQUIRE_STUDIO must be 1 or 0")),
+        },
     };
     let router = Router::new()
         .route("/", get(index))
@@ -646,7 +690,7 @@ async fn main() -> io::Result<()> {
         )
         .route(
             "/api/v1/projects/{project}/runs/{id}/coverage",
-            get(coverage),
+            get(coverage).post(attest),
         )
         .route(
             "/api/v1/projects/{project}/runs/{id}/deliveries/limited",

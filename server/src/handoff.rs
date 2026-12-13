@@ -103,6 +103,10 @@ pub struct DeliveryScope {
     pub mode: &'static str,
     pub use_case_ids: Vec<String>,
     pub discovery_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery_check: Option<crate::discovery::Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery_entries: Option<Vec<crate::discovery::Entry>>,
     pub residuals: Vec<ResidualScopeRow>,
     pub reasons: Vec<String>,
 }

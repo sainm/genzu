@@ -1,5 +1,8 @@
 """Real HTTP structured template authoring, confirmation gate and offline handoff."""
 import io
+import sys
+import json
+import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
@@ -82,6 +85,33 @@ def main():
             assert book["画面項目"].cell(2, 1 + header("画面項目").index("項目名")).value == "注文番号"
             assert book["API仕様"].cell(2, 1 + header("API仕様").index("未入力の必須項目")).value == "パス"
             assert book["API仕様"].cell(2, 1 + header("API仕様").index("レビュー判断")).value == "留保・引継ぎ"
+        script = Path(__file__).resolve().parents[1] / "tools/delivery.py"
+        def tool(*args, status=0):
+            result = subprocess.run([sys.executable, script, delivery, *args], capture_output=True)
+            assert result.returncode == status, result.stderr.decode()
+            return json.loads(result.stdout) if result.stdout else None
+        tool("verify")
+        suite = Path(temp) / "criteria.json"
+        rule = dict(id="screen", book="design.xlsx", terms=["注文番号"], source="screen.md",
+                    statementId="screen-1", reviewer="fixture", reason="screen item", verdict="pass")
+        for verdict in ("pending", "pass"):
+            rule["verdict"] = verdict
+            suite.write_text(json.dumps(dict(runId=run["runId"], snapshotId=snapshot["snapshotId"],
+                             client="fixture", model="none", criteria=[rule])))
+            report = tool("evaluate", suite, status=2 if verdict=="pending" else 0)
+            assert report["allDeclaredChecksPassed"] == (verdict=="pass")
+        template = Path(temp) / "customer.xlsx"
+        out = Path(temp) / "output.xlsx"
+        config = Path(temp) / "map.json"
+        dst = openpyxl.Workbook()
+        dst.active["A1"] = "保護"
+        dst.save(template)
+        col = openpyxl.utils.get_column_letter(header("画面項目").index("項目名")+1)
+        config.write_text(json.dumps([dict(book="design.xlsx",sheet="画面項目",range=col+"2",targetSheet="Sheet",target="B4")]))
+        tool("adapt", template, config, out)
+        converted = openpyxl.load_workbook(out)
+        assert converted.active["A1"].value == "保護" and converted.active["B4"].value == "注文番号"
+        tool("adapt", template, config, out, status=1)
     print("Passed: HTTP template schema, structured draft, required fields gate, and released Japanese XLSX.")
 
 

@@ -91,6 +91,9 @@ async function main() {
     await page.goForward();
     const register=page.getByRole('button',{name:'この案件に固定版を登録して一式作成を始める'});
     await register.waitFor();
+    await page.getByText(/同じ案件の固定版と比較/).click();
+    await page.getByLabel('比較元の Run').selectOption(managed.runId);
+    await page.locator('.change-list').getByText(/archive-02.*app\/start.ts/).waitFor();
     const attach=api+'/cases/'+managed.caseId+'/snapshots';
     await page.route(attach,r=>r.fulfill({status:503,json:{message:'登録を再試行'}}),{times:1});
     await register.click();

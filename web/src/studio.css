@@ -122,3 +122,31 @@
 .studio .rs-coverage-scroll table { min-width:660px; }
 .studio .rs-coverage-scroll thead th { position:sticky; top:0; background:#eaf4f1; z-index:1; }
 .studio .rs-coverage-scroll tbody tr:has([aria-pressed=true]) { background:#edf8f3; }
+.audit { background:#f6faf9; border:1px solid #d6e5e0; padding:1rem; border-radius:12px; }
+.audit summary { color:var(--pine); font-weight:700; }
+.audit fieldset { border:0; min-width:0; padding:.8rem 0; }
+.audit textarea { width:100%; font:inherit; padding:.5rem; }
+.audit article { border-top:1px solid #c6d8d4; padding:10px 0; }
+.audit article button { text-align:left; overflow-wrap:anywhere; }
+.studio .case-index { display:grid; align-content:start; gap:.4rem; max-height:64vh; overflow:auto; }
+.studio .case-index button { text-align:left; width:100%; }
+.studio .case-index button[aria-pressed=true] { background:#d6ede5; }
+.proof-column,.body-copy { min-width:0; display:grid; gap:.75rem; align-content:start; }
+@media(min-width:1100px){
+ .studio .la-config-grid,.studio .la-clients {grid-template-columns:repeat(3,minmax(0,1fr));}
+ .studio .compare-mode { display:grid; grid-template-columns:minmax(145px,21%) minmax(0,1fr); align-items:start; gap:1rem; }
+ .compare-mode > * { grid-column:1/-1; }
+ .compare-mode > .case-index { grid-column:1; position:sticky; top:1rem; }
+ .compare-mode > .rr-card { grid-column:2; display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr); gap:1rem; }
+ .proof-column { border-left:1px solid var(--line); padding-left:1rem; }
+}
+@media(max-width:1099px){.studio .case-index{max-height:10rem;}}
+.change-list { max-height:17rem; overflow:auto; padding:0; margin:8px 0; list-style:none; }
+.change-list li { padding:.45rem; font-size:.86rem; border-bottom:1px solid var(--line); }
+.module-flow { padding:14px; border-radius:10px; background:#f1f7f6; margin:12px 0; }
+.module-flow h3 { margin:0; }
+.module-pair { display:grid; grid-template-columns:1fr minmax(70px,22%) 1fr; gap:.6rem; align-items:center; margin:10px 0; }
+.module-pair button { min-width:0; overflow-wrap:anywhere; }
+.module-pair button[aria-pressed=true] { color:white; background:#195f52; }
+.module-pair span { text-align:center; color:#266453; font-size:.75rem; }
+.module-pair svg { display:block; width:100%; }

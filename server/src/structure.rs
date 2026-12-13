@@ -1550,3 +1550,59 @@ app.get('/dup', second);"#,
         assert_eq!(result.excluded_count, None);
     }
 }
+
+// Independent of the graph display limit. A candidate is not proof of execution.
+pub(crate) fn entry_lines(
+    path: &str,
+    source: &str,
+    mut emit: impl FnMut(usize, usize, &str, &str),
+) {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or("");
+    if [".jsp", ".jspx", ".html", ".vue"]
+        .iter()
+        .any(|e| name.ends_with(e))
+    {
+        emit(1, source.lines().count().max(1), "screen", name);
+    }
+    if [
+        "job.java",
+        "batch.java",
+        "tasklet.java",
+        ".sh",
+        ".bat",
+        ".ps1",
+        ".ksh",
+        ".job",
+        "job.xml",
+    ]
+    .iter()
+    .any(|e| name.ends_with(e))
+    {
+        emit(1, source.lines().count().max(1), "batch", name);
+    }
+    if let Some(p) = profile(path) {
+        scan(p, source, |m| {
+            if matches!(
+                m.kind,
+                "jsp_form_action"
+                    | "struts_action"
+                    | "spring_request"
+                    | "spring_get"
+                    | "spring_post"
+                    | "spring_put"
+                    | "spring_patch"
+                    | "spring_delete"
+                    | "express_get"
+                    | "python_route_candidate"
+            ) {
+                emit(
+                    m.first,
+                    m.last,
+                    m.kind,
+                    m.value.as_deref().unwrap_or("動的・未解決"),
+                );
+            }
+        });
+    }
+}

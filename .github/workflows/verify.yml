@@ -1,0 +1,51 @@
+name: Verify studio
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt
+      - run: rustup override set 1.90.0
+      - run: npm --prefix web ci
+      - run: npm --prefix web run build
+      - run: cargo fmt --manifest-path server/Cargo.toml --check
+      - run: cargo build --manifest-path server/Cargo.toml --locked
+      - run: cargo test --manifest-path server/Cargo.toml --locked
+      - run: python -m pip install openpyxl==3.1.5
+      - run: python tests/smoke.py
+      - run: python tests/template_delivery_smoke.py
+      - run: node tests/restoration-studio-http.cjs
+      - if: runner.os == 'Linux'
+        run: |
+          npm install --prefix tests --no-save --package-lock=false playwright@1.62.1
+          tests/node_modules/.bin/playwright install --with-deps chromium
+          python tests/archive_smoke.py
+          python tests/document_smoke.py
+          for suite in archive-browser business-graph document_browser five-track-workbench index-browser project-book-browser restoration-studio-browser review-workbench source_structure_browser workbench-mcp; do
+            node "tests/$suite.cjs"
+          done
+      - run: cargo build --manifest-path server/Cargo.toml --release --locked
+      - run: python tools/package.py
+      - if: runner.os == 'Linux'
+        run: python tests/package_smoke.py genzu-Linux-*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genzu-${{ runner.os }}
+          path: genzu-*.zip*
+          if-no-files-found: error

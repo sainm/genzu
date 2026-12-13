@@ -1,3 +1,4 @@
+import {VersionDiff} from './VersionDiff';
 import { StrictMode, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
@@ -319,7 +320,7 @@ function App() {
       setBookInitial(plan); setBookPhase(plan.phase); setBookRetryRun(null);
       if(next.caseId)setCaseId(next.caseId);
       history.replaceState(history.state,'',`/?run=${encodeURIComponent(next.runId)}#book`);go('book','book',true);
-      setMessage('一式作成の計画を固定しました。下の連携欄から、同じ Run を Copilot または Codex で開けます。');
+      setMessage('一式作成の計画を固定しました。下の連携欄から、同じ Run を Claude Code・Codex・Copilot に渡せます。');
       priorStart.current=null;
     });
     startingBook.current=false;
@@ -393,6 +394,12 @@ function App() {
           onChange={e=>{const selected=e.target.checked;setBookGroups(old=>selected?[...old,group]:old.filter(x=>x!==group));}}/>{group}</label>)}
       </fieldset>
     </details>}
+    {run?.caseId&&!bookRetryRun&&<details className="studio-extra">
+      <summary>未発見の業務を追加調査する</summary>
+      <p>現在の Run と交付記録を残し、同じ固定版で新しい作成範囲を準備します。資料群を再指定し、調査対象に不足した業務を記入してください。</p>
+      <button type="button" className="secondary" disabled={busy} onClick={()=>{showSnapshot(snap,true,true);setTarget(run.input.target)}}>別の調査を準備</button>
+    </details>}
+    {!run&&caseId&&<label>調査対象・追加の確認事項<input value={target} disabled={busy} maxLength={160} onChange={e=>setTarget(e.target.value)}/></label>}
     {run && !bookRetryRun ? <a className="pb-review-link" href="#book" onClick={e=>chapterNav(e,'book')}>現在の作成状況を開く</a> :
       <button type="button" disabled={busy} onClick={()=>void startBook()}>{bookRetryRun ? '同じ Run で一式作成を再試行' : needsRegistration ? 'この案件に固定版を登録して一式作成を始める' : '設計書一式の作成を始める'}</button>}
   </>;
@@ -541,11 +548,12 @@ function App() {
         </section>
       </div>
       {snap && <div className="rs-workspace" hidden={workspace!=='profile'}>
+        {caseId&&workspace==='profile'&&<VersionDiff key={caseId+snap.snapshotId+(run?.runId??'')} caseId={caseId} current={snap} runId={run?.runId}/>}
         <RestorationOverview key={snap.snapshotId} snapshotId={snap.snapshotId} scopeSelected={Boolean(bookGroups.length)}
           onEvidence={r=>openEvidence(r.sourceId,r.startLine,r.endLine)} onPlanRevision={setPreviewRevision}>{startAction}</RestorationOverview>
       </div>}
       {!snap && workspace==='profile' && <section className="panel"><p>固定版を読み込むと鳥瞰を表示します。</p><a href="#intake">資料を取り込む</a></section>}
-      <div className="rs-workspace" hidden={workspace!=='agent'}><AgentSetup/></div>
+      <div className="rs-workspace" hidden={workspace!=='agent'}><AgentSetup key={run?.runId} runId={run?.runId}/></div>
       {run && <>
         {snap && <div className="rs-workspace" hidden={workspace!=='book'}><ProjectBook key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
           scope={{snapshotId:snap.snapshotId,target:run.input.target,files:snap.files,excludedCount:snap.excluded?.length}}

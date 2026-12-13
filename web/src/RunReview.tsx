@@ -1,3 +1,4 @@
+import {Discovery} from './Discovery';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import './run-review.css';
 import {LocalAgentRepair} from './LocalAgent';
@@ -21,7 +22,7 @@ type Workflow = {
   revision: number;
   state: 'scope_frozen' | 'investigating' | 'review_ready' | 'reviewed' | 'cancelled';
   leaseUntil?: number | null;
-  draft?: { origin: 'human' | 'agent' | 'generated'; statements: Statement[] } | null;
+  draft?: { draftId?:string; origin: 'human' | 'agent' | 'generated'; statements: Statement[] } | null;
   review?: { reviewer: string; decisions: Decision[] } | null;
 };
 type Props = {
@@ -175,7 +176,8 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
       .catch(()=>{if(!controller.signal.aborted)setReceiptError(true);});
     return()=>controller.abort();
   },[root,deliveryOnly,studioRun,refreshReceipts]);
-  const coverage=useCoverage(runId,workflow?.snapshotId,workflow?.revision);
+  const [refresh,setRefresh]=useState(0);
+  const coverage=useCoverage(runId,workflow?.snapshotId,workflow?.revision,refresh);
   useEffect(()=>{setSelectedLimited([]);setLimitedQuery('');},[workflow?.revision]);
   const [historical, setHistorical] = useState<Workflow | null>(null);
   const [historyRev, setHistoryRev] = useState('');
@@ -197,14 +199,48 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
   const currentRun = useRef(runId);
   currentRun.current = runId;
 
+  const storageKey=(rev:number)=>`genzu.review.v1.${runId}.${workflow?.snapshotId}.${rev}`;
+  const [recovery,setRecovery]=useState('');
+  function clearReview(){
+    if(reviewBase!==null)try{sessionStorage.removeItem(storageKey(reviewBase));}catch{/* no browser storage */}
+    setRecovery('');setReviewBase(null);setDecisions({});setAck(false);
+  }
+  function beginReview(record:Workflow){
+    setReviewBase(record.revision);setAck(false);setRecovery('');
+    const prior=studioRun?Object.fromEntries(record.review?.decisions.map(d=>[d.statementId,d])??[]):{};
+    setDecisions(prior);setReviewer(record.review?.reviewer??'');
+    try{
+      const saved=JSON.parse(sessionStorage.getItem(storageKey(record.revision))??'null');
+      if(saved && saved.draftId===record.draft?.draftId && typeof saved.reviewer==='string' && saved.decisions){
+        const allowed=new Set(record.draft?.statements.map(s=>s.id));
+        if(Object.entries(saved.decisions as Record<string,Decision>).every(([id,d])=>allowed.has(id)&&d?.statementId===id&&['confirmed','rejected','deferred'].includes(d.decision)
+          &&[d.reason,d.nextAction,d.nextOwner].every(v=>v==null||typeof v==='string'))){
+          setDecisions(saved.decisions);setReviewer(saved.reviewer);setRecovery('入力を復元しました。内容を再確認してから保存してください。');
+        }
+      }
+    }catch{setRecovery('ブラウザーの一時保存を利用できません。');}
+  }
+  useEffect(()=>{
+    if(reviewBase===null||reviewBase!==workflow?.revision)return;
+    try{sessionStorage.setItem(storageKey(reviewBase),JSON.stringify({draftId:workflow.draft?.draftId,reviewer,decisions}));}
+    catch{setRecovery('一時保存ができません。移動前に入力した判断を保存してください。');}
+    const warn=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue=true;};
+    window.addEventListener('beforeunload',warn);
+    return ()=>window.removeEventListener('beforeunload',warn);
+  },[reviewBase,workflow?.revision,reviewer,decisions,runId]);
+
+  const tag=useRef<string|null>(null);
   async function requestFlow(signal?: AbortSignal) {
     const version = ++loadVersion.current;
     try {
-      const res = await fetch(root + '/workflow', { headers: { 'X-Genzu-Local': '1' }, signal });
+      const res = await fetch(root + '/workflow', { headers: { 'X-Genzu-Local': '1', ...(signal&&tag.current?{'If-None-Match':tag.current}:{}) }, signal });
+      if(res.status===304){if(!signal?.aborted&&version===loadVersion.current)setPollError('');return;}
       if (!res.ok) throw await responseError(res);
       const next = await res.json() as Workflow;
       if (signal?.aborted || currentRun.current !== runId) return;
-      setWorkflow(previous => previous?.runId === next.runId && previous.revision > next.revision ? previous : next);
+      if(next.runId!==runId)throw Error('Run が一致しません。');
+      if(version===loadVersion.current)tag.current=res.headers.get('etag');
+      setWorkflow(previous => previous?.runId === next.runId && previous.revision >= next.revision ? previous : next);
       if (version === loadVersion.current) setPollError('');
       return next;
     } catch (e) {
@@ -218,14 +254,16 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
     const controller = new AbortController();
     let timer: number;
     async function poll() {
-      if (!inFlight.current) await requestFlow(controller.signal);
+      if (!inFlight.current && !document.hidden) await requestFlow(controller.signal);
       if (!controller.signal.aborted) timer = window.setTimeout(poll, 2500);
     }
-    retryKeys.current = new Map();
+    tag.current=null;retryKeys.current = new Map();
     setWorkflow(null); setHistorical(null); setHistoryRev(''); setRows([]); setDraftBase(null); setReviewBase(null); setDecisions({});
     setNotice(''); setError(''); setPollError(''); setReviewer(''); setAck(false); setOverwrite(false);
+    const resume=()=>{if(!document.hidden&&!inFlight.current)void requestFlow(controller.signal);};
+    document.addEventListener('visibilitychange',resume);
     void poll();
-    return () => { controller.abort(); window.clearTimeout(timer); };
+    return () => { document.removeEventListener('visibilitychange',resume);controller.abort(); window.clearTimeout(timer); };
   }, [runId]);
 
   async function perform(fn: () => Promise<void>) {
@@ -262,7 +300,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
     retryKeys.current.delete(signature);
     const next = await res.json().catch(() => null) as Workflow | null;
     if (next?.runId === runId && currentRun.current === runId) {
-      setWorkflow(previous => previous?.runId === next.runId && previous.revision > next.revision ? previous : next);
+      setWorkflow(previous => previous?.runId === next.runId && previous.revision >= next.revision ? previous : next);
       setPollError('');
       return next;
     }
@@ -343,7 +381,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
       if(!ordered.length){setError('保存する照合内容を選択してください。');return;}
       const updated = await mutate(studioRun?'/review-decisions':'/review', { expectedRevision: reviewBase, reviewer: reviewer.trim(), decisions: ordered });
       if (updated?.state !== 'reviewed' && !(studioRun && updated?.state==='review_ready')) return;
-      setReviewBase(null); setDecisions({}); setAck(false);
+      clearReview();
       setNotice(ordered.some(x => x.decision === 'rejected') ? '照合を保存しました。差し戻しがあるため、交付範囲を再確認してください。' : '照合を保存しました。引継ぎパッケージで交付可否を確認してください。');
     });
   }
@@ -356,7 +394,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
       if (!updated) return;
       setOverwrite(false);
       if (path === '/reopen' && updated.state === 'scope_frozen') {
-        setReviewBase(null); setDecisions({}); setAck(false);
+        clearReview();
         openAuthor(updated.revision, updated.draft?.statements ?? was.draft?.statements);
         setNotice('改訂を開始しました。以前の判断は履歴に残り、新しい草案を照合し直します。');
       } else if (path === '/cancel' && updated.state === 'cancelled') {
@@ -455,12 +493,14 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
   const staleDraft = draftBase !== null && (draftBase !== workflow?.revision || !canAuthor(workflow) || generationActive);
   const staleReview = reviewBase !== null && (reviewBase !== workflow?.revision || workflow.state !== 'review_ready');
   const hasReturned = workflow?.review?.decisions.some(x => x.decision === 'rejected') ?? false;
-  const canDeliver = studioRun ? coverage.value?.formalAllowed===true : deliverable(workflow);
+  const legacyBlocked=coverage.value?.studioRequired===true;
+  const canDeliver = !legacyBlocked && (studioRun ? coverage.value?.formalAllowed===true : deliverable(workflow));
   const limited=Boolean(coverage.value?.limitedAllowed);
   const hasDraft=Boolean(workflow?.draft && workflow.state!=='scope_frozen');
   useEffect(()=>{
     onProgress?.({runId,draft:hasDraft,formal:canDeliver,limited});
   },[runId,hasDraft,canDeliver,limited,onProgress]);
+  const savedDecisions=new Map(workflow?.review?.decisions.map(d=>[d.statementId,d]));
   const reviewed = new Map(workflow?.review?.decisions.map(d=>[d.statementId,d.decision]));
   const limitedCases=(coverage.value?.rows??[]).filter(r=>r.useCaseId && (r.profileId==null||r.profileId==='use_case') && r.status==='confirmed')
     .map(r=>({...r,useCaseId:r.useCaseId!}));
@@ -483,7 +523,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
   const completeCount = statements.filter(row => decisions[row.id]?.decision).length;
   const changedCount = statements.filter(row=> {
     const current=decisions[row.id];
-    return current && JSON.stringify(current)!==JSON.stringify(workflow?.review?.decisions.find(d=>d.statementId===row.id));
+    return current && JSON.stringify(current)!==JSON.stringify(savedDecisions.get(row.id));
   }).length;
   const problem = error || pollError;
 
@@ -589,6 +629,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
         (workflow.state==='scope_frozen'||workflow.state==='investigating') && <LocalAgentRepair runId={runId} snapshotId={workflow.snapshotId}
           count={workflow.review.decisions.filter(d=>d.decision==='rejected'||d.decision==='deferred').length}
           active={workflow.state==='investigating' && (workflow.leaseUntil??0)>Date.now()/1000}/>}
+      {studioRun&&coverage.value?.discovery&&<Discovery key={coverage.value.discovery.inventoryHash} audit={coverage.value.discovery} revision={workflow.revision} root={root} open={onEvidence} refresh={()=>setRefresh(x=>x+1)}/>}
       {statements.length > 0 && <div className="rr-current">
         <div className="rr-title-line"><h3>{wholeBook ? '設計書一式の草案' : '保存済みの草案'}</h3><span className="rr-pill">{wholeBook ? '固定版から統合' : workflow.draft?.origin === 'agent' ? 'ローカル Agent 提出' : '人の入力'}</span></div>
         {wholeBook && <div className="rr-book-intro">
@@ -629,13 +670,11 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
           </select></label>}
         </div>}
         {workflow.state === 'review_ready' && reviewBase === null && <button type="button" disabled={busy} onClick={() => {
-          setReviewBase(workflow.revision);
-          setDecisions(studioRun?Object.fromEntries(workflow.review?.decisions.map(d=>[d.statementId,d])??[]):{});
-          if(studioRun && workflow.review?.reviewer)setReviewer(workflow.review.reviewer);
-          setAck(false);
+          beginReview(workflow);
         }}>照合を開始</button>}
+        {reviewBase!==null && <p className="muted" role="status">{recovery||'このタブ内に一時保存します。再読込後は「照合を開始」で復元できます。'}</p>}
         {staleReview && <p className="rr-band rr-warning" role="status">別の操作で草案が更新されました。現在の照合は保存できません。再開する場合は最初から照合してください。</p>}
-        <form className="rr-editor" noValidate={studioRun} onSubmit={saveReview}>
+        <form className={foundFocus?'rr-editor compare-mode':'rr-editor'} noValidate={studioRun} onSubmit={saveReview}>
           {studioRun && !foundFocus && <div className="review-tools">
             <label>記述を検索<input type="search" value={search} placeholder="用例 ID・タイトル・本文" onChange={e=>setSearch(e.target.value)}/></label>
             <label className="rs-select">記述の絞り込み<select value={reviewFilter} onChange={e=>setReviewFilter(e.target.value as typeof reviewFilter)}>
@@ -650,17 +689,22 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
             <button type="button" className="secondary" aria-pressed={bookSide==='technical'} onClick={()=>setBookSide('technical')}>システム詳細設計書を表示</button>
             {onOpenGraph && <button type="button" className="secondary" onClick={onOpenGraph}>この用例の関係グラフ</button>}
           </div>}
+          {foundFocus && <nav className="case-index" aria-label="用例間の移動"><strong>用例一覧</strong>
+            {focusCases.map(c=><button type="button" className="secondary" key={c.id} aria-pressed={c.id===foundFocus.id} onClick={()=>onFocusStatement?.(c.id)}>{c.fields?.useCaseId}　{c.fields?.title??c.text}</button>)}
+            <button type="button" className="secondary" onClick={()=>onFocusStatement?.('')}>一覧に戻る</button>
+          </nav>}
           {visibleStatements.map(({row, i}) => {
-            const existing = workflow.review?.decisions.find(x => x.statementId === row.id);
+            const existing = savedDecisions.get(row.id);
             const local = decisions[row.id];
             return <article className="rr-card" key={row.id} id={wholeBook && chapterStart.has(i) ? `rr-chapter-${i}` : undefined}>
-              <div className="rr-title-line"><strong>{wholeBook ? (templateSection(row)?.sheet ?? profileName(row.profileId)) : `記述 ${i + 1} · ${profileName(row.profileId)} / ${row.sectionId}`}</strong><span className={`rr-pill rr-${row.status}`}>{statusLabels[row.status]}</span></div>
+              <div className="body-copy"><div className="rr-title-line"><strong>{wholeBook ? (templateSection(row)?.sheet ?? profileName(row.profileId)) : `記述 ${i + 1} · ${profileName(row.profileId)} / ${row.sectionId}`}</strong><span className={`rr-pill rr-${row.status}`}>{statusLabels[row.status]}</span></div>
               {row.id === overview?.id ? <p><a href="#rr-overview-title">上段の全体像を読み直す</a></p> : <>
                 <p className="rr-statement">{row.profileId === 'use_case' ? `${row.fields?.useCaseId ?? ''} · ${row.fields?.title ?? row.text}` : row.text}</p>
                 {displayedFields(row,foundFocus && row.profileId==='use_case'?bookSide:undefined)}
               </>}
               {row.reason && <p>{wholeBook ? '判断・未確認の理由：' : '判定理由：'}{row.reason}</p>}
-              {wholeBook ? <details className="rr-book-evidence"><summary>根拠と原文位置（{row.sourceRefs.length} 件）</summary>{refs(row)}</details> : refs(row)}
+              </div><div className="proof-column">
+              {wholeBook ? <details className="rr-book-evidence" open={foundFocus?true:undefined}><summary>根拠と原文位置（{row.sourceRefs.length} 件）</summary>{refs(row)}</details> : refs(row)}
               {existing && <DecisionsView decisions={[existing]}/>}
               {reviewBase !== null && <fieldset disabled={busy || staleReview} className="rr-disposition">
                 <legend>記述 {i + 1} の人による処置</legend>
@@ -675,7 +719,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
                   <label>次担当<input required maxLength={120} value={local.nextOwner ?? ''} onChange={e => setDecision(row.id, { nextOwner: e.target.value })}/></label>
                   <label>次の確認<input required maxLength={400} value={local.nextAction ?? ''} onChange={e => setDecision(row.id, { nextAction: e.target.value })}/></label>
                 </div>}
-              </fieldset>}
+              </fieldset>}</div>
             </article>;
           })}
           {reviewBase !== null && <>
@@ -688,7 +732,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
               <button type="submit" disabled={busy || staleReview || (studioRun?changedCount===0:completeCount!==statements.length) || !ack}>{studioRun?'入力した判断を保存':'照合結果を保存'}</button>
               <button type="button" className="secondary" disabled={busy} onClick={() => {
                 if ((studioRun?changedCount:completeCount) && !window.confirm('保存していない照合入力を破棄しますか？')) return;
-                setReviewBase(null); setDecisions({}); setAck(false);
+                clearReview();
               }}>照合入力を閉じる</button>
             </div>
           </>}
@@ -731,7 +775,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
           })}
           {historical.draft ? <div className="rr-actions">
             <button type="button" className="secondary" onClick={() => download('draft', historical)} disabled={busy}>履歴の草案 ZIP</button>
-            <button type="button" onClick={() => download('handoff', historical)} disabled={busy || studioRun || !deliverable(historical)}>履歴の交付 ZIP</button>
+            <button type="button" onClick={() => download('handoff', historical)} disabled={busy || legacyBlocked || studioRun || !deliverable(historical)}>履歴の交付 ZIP</button>
           </div> : <p>この改訂には草案がありません。</p>}
         </div>}
       </details>}
