@@ -47,3 +47,10 @@
 .rr-panel .rr-claim-links{display:flex;flex-wrap:wrap;gap:.45rem;margin-top:.35rem}
 .rr-panel .rr-claim-links button{font-size:.79rem;max-width:100%;overflow-wrap:anywhere;white-space:normal;text-align:left}
 .rr-panel .rr-claim-links small,.rr-panel .rr-claim-issue{color:#823d12}
+/* The wide coverage matrix scrolls inside its own panel, not the whole page. */
+.rr-body>.rs-workspace,.rr-current>.rs-review-tool,.rr-head>div {min-width:0}
+.rr-meta summary+p {overflow-wrap:anywhere}
+@media(max-width:660px){
+  .rr-head .rr-meta {display:flex;align-items:center;flex-wrap:wrap}
+  .rr-head .rr-meta summary {margin:0}
+}

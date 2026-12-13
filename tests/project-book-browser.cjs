@@ -107,6 +107,10 @@ async function main() {
     snapshot=await (await ctx.get(base+API+'/snapshots/'+snapshotId,{headers})).json();
     await page.getByText('資料群を絞る（指定なしは全体）',{exact:true}).click();
     await page.getByRole('checkbox',{name:'source-01',exact:true}).check();
+    const proposal=page.getByRole('region',{name:'推奨の設計書と作成範囲'});
+    await proposal.getByText(/提案は固定版全体/).waitFor();
+    assert.match(await proposal.locator('.start-scope').innerText(),/選択した資料群：source-01/);
+    assert.match(await proposal.locator('.start-scope').innerText(),/対象 1 件/);
     await page.getByRole('button',{name:'設計書一式の作成を始める',exact:true}).click();
     await page.getByRole('alert').filter({hasText:'再試行できる計画エラー'}).waitFor();
     await page.getByRole('button',{name:'同じ Run で一式作成を再試行',exact:true}).click();

@@ -156,6 +156,63 @@ async function main(){
     await page.setViewportSize({width:390,height:850});
     const panel=await page.locator('#deliver').boundingBox();
     assert(panel.x>=0 && panel.x+panel.width<=390);
+    // A confirmed UC with a pending shared rule points to the rule, never to the UC's citation.
+    const original=workflow;
+    const rule={id:'rule-01',profileId:'business_rule',sectionId:'主処理',text:'出荷可否を判定する',
+      status:'observed',fields:{ruleId:'BR-SHIP',title:'出荷の許可',condition:'在庫あり',outcome:'出荷を許可'},
+      sourceRefs:original.draft.statements[0].sourceRefs};
+    workflow={...original,revision:8,draft:{origin:'generated',statements:[{...original.draft.statements[0],sourceRefs:[]},rule]}};
+    const coverageRoute=`**${API}/runs/${runId}/coverage`;
+    const ruleCoverage=route=>route.fulfill({json:{runId,snapshotId:snapshot.snapshotId,revision:workflow.revision,
+      formalAllowed:false,limitedAllowed:false,reasons:['未確認の共通ルール'],rows:[
+        {useCaseId:'UC-SHIP-01',statementId:'ship-1',status:'confirmed',title:'受注を引継ぐ',pendingRuleIds:['BR-SHIP']},
+        {statementId:rule.id,profileId:'business_rule',title:rule.fields.title,status:'review_pending',evidenceCount:1}]}});
+    await page.route(coverageRoute,ruleCoverage);
+    await page.goto(origin+'/?run='+runId+'#review');
+    const priority=page.getByRole('region',{name:'優先して確認する記述'});
+    await priority.getByRole('heading',{name:/BR-SHIP.*出荷の許可/}).waitFor();
+    assert.match(await priority.innerText(),/UC-SHIP-01/);
+    assert.match(await priority.innerText(),/照合が済んでいません/);
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'review mobile overflow');
+    if(process.env.GENZU_PREVIEWS)await page.screenshot({path:path.join(process.env.GENZU_PREVIEWS,'priority-mobile.png')});
+    await page.setViewportSize({width:1360,height:900});
+    if(process.env.GENZU_PREVIEWS)await page.screenshot({path:path.join(process.env.GENZU_PREVIEWS,'priority-review.png')});
+    const proof=priority.getByRole('button',{name:/原文を開く.*build.gradle.kts.*1–1/});
+    await proof.press('Enter');
+    await page.getByRole('dialog').getByText('plugins { java }',{exact:true}).waitFor();
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(()=>document.activeElement?.textContent?.includes('原文を開く'));
+    await priority.getByRole('button',{name:'対象の記述を照合する'}).press('Enter');
+    await page.waitForSelector('.compare-mode .rr-card:focus');
+    assert.equal(new URL(page.url()).searchParams.get('focus'),rule.id);
+    assert.equal(await page.getByLabel('処置',{exact:true}).inputValue(),'','never pre-authorize a decision');
+    assert.equal(reviewed,1);
+    await page.getByRole('button',{name:'照合入力を閉じる'}).click();
+    await page.unroute(coverageRoute,ruleCoverage);
+    // A valid implementation quote on another field cannot be used to fill the missing transaction reference.
+    const item={...original.draft.statements[0],claimEvidence:Object.fromEntries(
+      ['rules','exceptions','data','failure'].map(k=>[k,['a'.repeat(64)]]))};
+    workflow={...original,revision:9,state:'review_ready',review:null,draft:{origin:'generated',statements:[item]}};
+    let outOfDate=true;
+    const missingClaim=route=>route.fulfill({json:{runId,snapshotId:snapshot.snapshotId,revision:outOfDate?8:9,
+      formalAllowed:false,limitedAllowed:false,reasons:['用例に根拠不足'],rows:[
+        {statementId:item.id,useCaseId:item.fields.useCaseId,title:item.fields.title,profileId:'use_case',
+         status:'review_pending',claimIssue:'項目別の引用を確認してください。'}]}});
+    await page.route(coverageRoute,missingClaim);
+    await page.goto(origin+'/?run='+runId+'#review');
+    const retry=page.getByRole('button',{name:'照合状況を再取得'});
+    await retry.waitFor();
+    assert.equal(await priority.count(),0,'old revision cannot suggest the wrong source');
+    outOfDate=false;
+    await retry.click();
+    await priority.getByText('トランザクション・ロック',{exact:true}).waitFor();
+    assert.equal(await priority.getByRole('button',{name:/原文を開く/}).count(),0);
+    await priority.getByRole('button',{name:'対象の記述を照合する'}).click();
+    await page.getByRole('button',{name:'システム詳細設計書を表示',pressed:true}).waitFor();
+    assert(await page.getByLabel('処置',{exact:true}).locator('option[value="confirmed"]').evaluate(option=>option.disabled));
+    await page.getByRole('button',{name:'照合入力を閉じる'}).click();
+    await page.unroute(coverageRoute,missingClaim);
+    workflow=original;
     // An otherwise eligible Run still requires an independent human inventory.
     let check=null;
     await page.route(`**${API}/runs/${runId}/coverage`,async route=>{
@@ -171,7 +228,7 @@ async function main(){
           duplicates:[],check,entries:[{id:'unused',label:'sample',kind:'screen',path:'test.jsp',line:1,linked:[]}]}}});
     });
     await page.goto(origin+'/?run='+runId+'#review');
-    await page.getByText(/業務一覧と実装入口の照合/).click();
+    await page.getByRole('button',{name:'業務一覧の照合へ'}).click();
     await page.getByLabel('業務一覧の出典・版').fill('業務一覧 1');
     await page.getByLabel('網羅性の確認者').fill('担当者');
     const expected=page.getByLabel(/業務一覧の用例 ID/);

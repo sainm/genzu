@@ -29,9 +29,15 @@ jobs:
       - run: cargo test --manifest-path server/Cargo.toml --locked
       - if: runner.os == 'Linux'
         run: cargo test --manifest-path server/Cargo.toml --locked --test large_project -- --ignored
-      - run: python -m pip install openpyxl==3.1.5
+      - name: Install workbook test dependency
+        run: python -m pip install openpyxl==3.1.5
+      - if: runner.os == 'Linux'
+        name: Install PDF fixture generator
+        run: python -m pip install reportlab==4.4.9
       - run: python tests/smoke.py
       - run: python tests/template_delivery_smoke.py
+      - name: Check offline holdout and independent-reader contracts
+        run: python -m unittest discover -s tests/holdout -p "test_*.py"
       - if: runner.os == 'Windows'
         run: node tests/restoration-studio-http.cjs
       - if: runner.os == 'Linux'

@@ -72,8 +72,8 @@ function Refs({items,open}: {items:ProfileEvidence[];open:(ref:ProfileEvidence)=
 }
 const n=(v:number|null|undefined)=>v==null?'記録なし':`${v.toLocaleString('ja-JP')} 件`;
 const groupNames=['business','technical','appendix'];
-export default function RestorationOverview({snapshotId,onEvidence,children,scopeSelected=false,onPlanRevision}:{
-  snapshotId:string;onEvidence:(ref:ProfileEvidence)=>void;children?:ReactNode;scopeSelected?:boolean;onPlanRevision?:(revision:string|undefined)=>void;
+export default function RestorationOverview({snapshotId,onEvidence,children,scopeSelected=false,showStart,retryRun,onPlanRevision}:{
+  snapshotId:string;onEvidence:(ref:ProfileEvidence)=>void;children?:ReactNode;scopeSelected?:boolean;showStart:boolean;retryRun:boolean;onPlanRevision?:(revision:string|undefined)=>void;
 }) {
   const [result,setResult]=useState<FetchState<ProjectProfile>>(pending);
   const [retry,setRetry]=useState(0);
@@ -95,9 +95,8 @@ export default function RestorationOverview({snapshotId,onEvidence,children,scop
   const moduleLabel=(id:string)=>p?.modules.find(m=>m.moduleId===id)?.label??id;
   const allGroups=p?[...new Set([...groupNames,...p.plan.entries.map(e=>e.book)])]:groupNames;
   return <section id="profile" className="panel rs-overview" aria-labelledby="rs-overview-title">
-    <header className="rs-heading"><div><div className="tag">01 / SYSTEM OVERVIEW</div>
-      <h2 id="rs-overview-title">システム鳥瞰と生成計画</h2>
-      <p>固定した資料から構成と初期の生成計画を提案します。調査中に追加した章は AI 調査で確認できます。個別の文書を選ぶ必要はありません。</p></div>
+    <header className="rs-heading"><div><h2 id="rs-overview-title">システム鳥瞰と生成計画</h2>
+      <p>{showStart?'固定版全体の内訳です。取込除外・読取不能の資料は調査できません。':'固定版全体の初期提案です。実際の対象範囲と追加した章は AI 調査で確認できます。'}</p></div>
       {p?.status && <RestorationStatus code={p.status}/>}
     </header>
     {result.status==='pending' && <p className="rs-banner" role="status">固定版を読み取り、システム構成と必要な章を確認しています。</p>}
@@ -105,13 +104,31 @@ export default function RestorationOverview({snapshotId,onEvidence,children,scop
       <p>鳥瞰・生成計画を表示できません。固定版は保存されています。{result.message && <>（{result.message}）</>}</p>
       <button type="button" className="secondary" onClick={()=>setRetry(i=>i+1)}>鳥瞰を再取得</button>
     </div>}
-    {p && <>
-      <dl className="rs-facts">
+    {p && <dl className="rs-facts">
         <div><dt>索引された資料</dt><dd>{n(p.coverage.indexedCount)}</dd></div>
         <div><dt>取込除外</dt><dd>{n(p.coverage.excludedCount)}</dd></div>
         <div><dt>分類未確定</dt><dd>{n(p.coverage.unclassifiedCount)}</dd></div>
         <div><dt>読取不能</dt><dd>{n(p.coverage.unavailableCount)}</dd></div>
-      </dl>
+      </dl>}
+    {(p || retryRun || !showStart) && <section className="rs-proposal" aria-label="推奨の設計書と作成範囲">
+      {p && <div className="suggested-books">
+        <h3>推奨の設計書</h3>
+        <dl>{allGroups.map(group=>{
+          const titles=p.plan.entries.filter(e=>e.book===group && e.status==='adopted').map(e=>e.title);
+          return titles.length>0 && <div key={group}><dt>{label(group)}</dt><dd>{titles.join(' ／ ')}</dd></div>;
+        })}</dl>
+        <button type="button" className="secondary" onClick={()=>document.getElementById('rs-reasons')?.focus()}>
+          採用理由・判定待ち（{p.plan.entries.filter(e=>e.status==='pending').length} 件）を見る
+        </button>
+      </div>}
+      <div className="rs-next">
+        {showStart && <><h3>{retryRun?'保存済みの範囲で再試行':'二冊の草案をまとめて作成'}</h3>
+          <p>章の選択は不要です。ここで範囲を固定し、次の画面からローカル Agent に依頼します。</p></>}
+        {scopeSelected && <p className="rs-banner rs-warn" role="status">提案は固定版全体です。{showStart&&!retryRun?'絞り込んだ資料群に合わせて章を再判定します。依頼前に AI 調査で確認してください。':'この Run は一部の資料群に限定されています。実際の章は AI 調査で確認してください。'}</p>}
+        {children}
+      </div>
+    </section>}
+    {p && <>
       {p.modules.length>0&&<section className="module-flow">
         <h3>システム構成と参照方向</h3>
         <p>モジュールを選択して下の根拠を確認します。矢印は資料上の参照候補です。</p>
@@ -153,8 +170,7 @@ export default function RestorationOverview({snapshotId,onEvidence,children,scop
           </div>}
         </div>
         <div className="rs-inset">
-          <h3>何を作るか</h3>
-          {scopeSelected && <p className="rs-banner rs-warn">この提案は固定版全体です。絞った資料群で開始した場合、実際の対象と章は調査画面で確認してください。</p>}
+          <h3 id="rs-reasons" tabIndex={-1}>採用理由と判定待ちの章</h3>
           {allGroups.map(group=>{
             const entries=p.plan.entries.filter(e=>e.book===group);
             return entries.length>0 && <section key={group} className="rs-plan-group">
@@ -172,7 +188,7 @@ export default function RestorationOverview({snapshotId,onEvidence,children,scop
         <ul>{p.gaps!.map((g,i)=><li key={`${g.kind}-${i}`}>{g.reason} {g.count==null?'':`（${n(g.count)}）`}</li>)}</ul>
       </details>}
     </>}
-    <footer className="rs-next">{children}
+    <footer>
       {p && <details className="studio-extra"><summary>固定版と検出・カタログの版</summary><p><code>{snapshotId}</code></p><p>検出 {p.scannerVersion} ／カタログ {p.plan.catalogVersion}</p></details>}
     </footer>
   </section>;

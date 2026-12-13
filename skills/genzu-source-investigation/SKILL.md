@@ -33,6 +33,7 @@ Web からの引継ぎと別クライアントでの再開時は、利用者か�
 ## 用例の項目別根拠（新規作成・再調査とも必須）
 
 - `genzu_read_source` の `sourceRole` は固定資料に基づく。文書（`business_document` / `reference_document`）の引用は `side: "business"`、実装・補助資料は `side: "implementation"` とする。引用者が side を変更しても資料の役割は変わらない。
+- 1 記述の `sourceRefs` は `genzu_get_generation_guide.templates.sourceRefLimits` に従う（`use_case` は 20 箇所、その他は 12 箇所。旧版で上限値がない場合は一律 12 箇所）。画面から更新先までの分岐と失敗時の経路を別々に引用する。引用数そのものを目的としない。
 - 観測済みの `use_case` は `fields` と同じ階層に `claimEvidence` を置く。キーは `genzu_get_generation_guide.claimEvidence.required` の全項目と、`whenWritten` のうち本文を記載した項目。各値は、当該行の `sourceRefs` に登録した `evidenceId` の重複しない配列。各項目に必ず対応する実装資料（`implementation`）の原文を含める。例：`"claimEvidence":{"rules":["実装の判定箇所のID"],"exceptions":["例外処理のID"],"data":["入出力のID"],"transaction":["境界のID"],"failure":["失敗時の処理のID"]}`。プレースホルダーではなく実際の ID を使う。
 - `documented` とする場合は `rules` に実装の引用に加え、`restorationPlan.businessDocumentIds` で利用者が指定した業務資料（`business_document`）の引用も含める。指定がない場合に README・コメント・テスト・資料群名で代用しない。実装の観測だけなら `implementation`、必要な根拠がなければ理由付きの `unresolved` として提出する。関係のない箇所を機械的に全項目へ転記しない。
 

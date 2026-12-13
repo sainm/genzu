@@ -12,6 +12,8 @@
 
 `genzu_get_generation_guide.restorationPlan.businessDocumentIds` に指定済み文書を返す（省略時は空集合）。`genzu_read_source.sourceRole` は `business_document`（指定済み業務資料）、`reference_document`（その他の文書）、`implementation`（実装・画面・DDL・構成）、`supporting`（テスト・ビルド等）、`unknown`（分類不能）。引用者が指定する `sourceRefs[].side` とは別の値である。文書の引用は business、その他は implementation。補助資料と分類不能資料だけでは実装の根拠にならない。
 
+1 記述の引用は通常 12 箇所まで。業務・技術両冊の記述と項目別根拠を束ねる `use_case` のみ 20 箇所まで。Web は `GET /api/v1/templates`、MCP は `genzu_get_generation_guide.templates` の `sourceRefLimits` を参照する。旧版でこの項目がなければ一律 12 箇所とする。引用 1 件につき 100 行、草案全体で通常 500 件・生成管理下 30,000 件の上限は変えない。引用 ID の重複・範囲外・改変は従来どおり拒否する。
+
 観測済みの use_case では各項目の引用先を `fields` と同じ階層の `claimEvidence` に指定する。各値は同じ行の `sourceRefs` にある重複しない evidence ID の配列で、少なくとも一つは実装資料とする。異なる項目を同じ引用箇所で裏付ける場合は、実際に両方を確認できることを原文で確かめる。
 
 | 適用条件 | キー |

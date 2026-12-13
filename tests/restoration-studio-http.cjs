@@ -277,10 +277,52 @@ async function main() {
     assert.match(zipRead(zip,'business-spec.md'),/対象項目：.*業務判断/);
     assert.equal((await http(run+'/deliveries'))[0].sha256.length,64);
     const remains=workflow.draft.statements.find(s=>s.fields?.useCaseId==='UC-RETEST');
-    const recorded=await http(run+'/review-decisions',{expectedRevision:revis,idempotencyKey:'retake-gap',reviewer:'担当者',decisions:[
-      {statementId:remains.id,decision:'deferred',reason:'再試験の定義未取得',nextOwner:'担当者',nextAction:'再試験条件を調査'}
-    ]});
-    const opened=await http(run+'/reopen',{expectedRevision:recorded.revision,idempotencyKey:'reopen-active'});
+    let opened;
+    if(process.env.CHROMIUM_BIN){
+      // Drive the production review, decision and reopen endpoints, then resume via stdio.
+      const {chromium}=require('playwright');
+      browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN});
+      const page=await browser.newPage({viewport:{width:1280,height:900}});
+      page.setDefaultTimeout(9000);
+      await page.goto(line.replace('Genzu: ','')+'/?run='+started.runId+'#review');
+      const priority=page.getByRole('region',{name:'優先して確認する記述'});
+      await priority.getByRole('heading',{name:/UC-RETEST/}).waitFor();
+      await priority.getByText('再試験の定義が未取得',{exact:true}).waitFor();
+      assert.equal(await priority.getByRole('button',{name:/原文を開く/}).count(),0);
+      if(process.env.GENZU_PREVIEWS)await page.screenshot({path:path.join(process.env.GENZU_PREVIEWS,'retest-review.png')});
+      await priority.getByRole('button',{name:/固定版を検索/}).click();
+      assert.equal(new URL(page.url()).hash,'#evidence');
+      await page.goBack();
+      await priority.getByRole('button',{name:'対象の記述を照合する'}).click();
+      assert.equal(new URL(page.url()).searchParams.get('focus'),remains.id);
+      await page.getByLabel('処置',{exact:true}).selectOption('deferred');
+      await page.getByLabel('処置の理由').fill('再試験の定義未取得');
+      await page.getByLabel('次担当',{exact:true}).fill('担当者');
+      await page.getByLabel('次の確認',{exact:true}).fill('再試験条件を調査');
+      await page.getByRole('checkbox',{name:'原文と留保の内容を照合しました。'}).check();
+      await page.getByRole('button',{name:'入力した判断を保存'}).click();
+      await priority.getByText(/担当者：再試験条件を調査/).waitFor();
+      const repair=page.getByRole('button',{name:'差戻し・留保を同じ Run で再調査'});
+      await page.waitForFunction(()=>document.activeElement?.textContent==='差戻し・留保を同じ Run で再調査');
+      page.once('dialog',d=>d.dismiss());
+      await repair.click();
+      assert.equal((await http(run+'/workflow')).state,'review_ready');
+      page.once('dialog',d=>d.accept());
+      await repair.click();
+      const handoff=page.getByRole('region',{name:'差戻し・留保の再調査'});
+      const prompt=new URL(await handoff.getByRole('link',{name:'Copilot で再調査する'}).getAttribute('href')).searchParams.get('prompt');
+      assert(prompt.includes(started.runId)&&prompt.includes(snap.snapshotId)&&prompt.includes('repair_only'));
+      assert.equal(new URL(page.url()).searchParams.get('run'),started.runId);
+      opened=await http(run+'/workflow');
+      assert.equal(opened.snapshotId,snap.snapshotId);
+      await browser.close();
+      browser=undefined;
+    } else {
+      const recorded=await http(run+'/review-decisions',{expectedRevision:revis,idempotencyKey:'retake-gap',reviewer:'担当者',decisions:[
+        {statementId:remains.id,decision:'deferred',reason:'再試験の定義未取得',nextOwner:'担当者',nextAction:'再試験条件を調査'}
+      ]});
+      opened=await http(run+'/reopen',{expectedRevision:recorded.revision,idempotencyKey:'reopen-active'});
+    }
     assert.equal((await resume()).nextAction,'repair_only');
     const repairGuide=(await tool('genzu_get_generation_guide')).revisionRepair;
     assert.deepEqual(repairGuide.statementIds,[remains.id]);

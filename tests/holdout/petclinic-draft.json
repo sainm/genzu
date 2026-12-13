@@ -1,0 +1,180 @@
+{
+  "evidence": {
+    "route": [
+      "angular/src/app/pets/pet-list/pet-list.component.ts",
+      55,
+      57
+    ],
+    "form": [
+      "angular/src/app/visits/visit-add/visit-add.component.ts",
+      53,
+      103
+    ],
+    "view": [
+      "angular/src/app/visits/visit-add/visit-add.component.html",
+      21,
+      80
+    ],
+    "rules": [
+      "angular/src/app/visits/visit-form.ts",
+      14,
+      21
+    ],
+    "post": [
+      "angular/src/app/visits/visit.service.ts",
+      61,
+      69
+    ],
+    "api": [
+      "rest/src/main/resources/openapi.yml",
+      528,
+      585
+    ],
+    "controller": [
+      "rest/src/main/java/org/springframework/samples/petclinic/rest/controller/v1/OwnerRestControllerV1.java",
+      172,
+      184
+    ],
+    "service": [
+      "rest/src/main/java/org/springframework/samples/petclinic/service/ClinicServiceImpl.java",
+      201,
+      224
+    ],
+    "entity": [
+      "rest/src/main/java/org/springframework/samples/petclinic/model/Visit.java",
+      28,
+      51
+    ],
+    "schema": [
+      "rest/src/main/resources/db/h2/schema.sql",
+      42,
+      60
+    ],
+    "config": [
+      "rest/src/main/resources/application.properties",
+      13,
+      52
+    ],
+    "errors": [
+      "rest/src/main/java/org/springframework/samples/petclinic/rest/advice/ExceptionControllerAdvice.java",
+      80,
+      148
+    ]
+  },
+  "business": {
+    "purpose": "登録済みのペットに今回の診療日と内容を追記し、以前の診療と区別して飼い主の詳細画面からたどれるようにする。",
+    "actors": "ペットの診療を記録する担当者が操作する。飼い主は記録の照合先であり、操作する人とは限らない。担当者の職種や院内の権限分担は未確認。",
+    "workflow": "対象のペットから「New Visit」を開く。名前・生年月日・種類・飼い主名を照合し、「Previous Visits」で過去の記録を確認する。今回の日付を「Date」、内容を「Description」に入力して「Add Visit」を押す。成功すると飼い主の詳細に戻る。登録せずに戻る場合は「Back」を使う。",
+    "rules": "診療日と内容はともに必須。内容は1～255文字で、空白だけでは登録できない。既存の履歴を選んで修正する操作ではなく、選択中のペットに1件を追加する。",
+    "exceptions": "入力に不備があれば登録ボタンは使えない。送信に失敗すると画面上部にエラーを表示する。飼い主名が表示されない場合は、対象の確認が取れるまで登録を見合わせる。通信が途切れた場合は、二重登録を避けるため再入力前に履歴を確認することを推奨する。"
+  },
+  "technical": {
+    "architecture": "Angularのペット一覧から新規診療画面を開き、飼い主とペットを指定したREST操作を呼び出す。Spring側の受付は飼い主用のOwnerRestControllerV1。診療情報をVisitに変換し、業務サービスからリポジトリへ保存を委ねる。",
+    "components": "PetListComponent.addVisitがペットIDを渡す。VisitAddComponentが照会・入力・送信結果を管理し、VisitServiceが送信先を組み立てる。addVisitToOwnerがパスのペットIDを関連付け、ClinicServiceImpl.saveVisitが保存境界を担う。",
+    "sharedServices": "追加・編集画面はvisitSchemaを共有する。サーバー側はVisitMapperで入出力を変換し、ExceptionControllerAdviceで例外をProblemDetailに変換する。既定の構成はH2とSpring Data JPA。JPAとJDBCも選択肢にあり、同時に実行される経路ではない。",
+    "boundaries": "登録メソッドにはOWNER_ADMINの権限指定があるが、同梱設定は認証無効。配備先の認証・DB構成、実際の発行SQL、コミット結果は未確認。API仕様は飼い主に該当ペットがいない場合を404とするが、登録メソッドに飼い主との所属照合は見当たらない。"
+  },
+  "uc": {
+    "useCaseId": "UC-PET-01",
+    "title": "診療履歴の新規登録",
+    "businessBasis": "implementation",
+    "actors": "診療内容を記録する担当者。対象は登録済みのペットとその飼い主。操作を獣医師だけに限定するかは未確認。",
+    "workflow": "ペットの一覧で対象を選び、「New Visit」で名前・生年月日・種類・飼い主と過去の診療を照合する。「Date」に今回の診療日、「Description」に内容を入力し、「Add Visit」で登録する。「Back」なら登録せず飼い主の詳細に戻る。",
+    "rules": "日付と内容は必須。内容は空白だけを認めず、1～255文字とする。記録先は画面で選択したペットであり、診療ごとに飼い主を選び直す操作はない。",
+    "exceptions": "必須項目の不足や文字数超過があれば「Add Visit」は押せない。送信が失敗した場合はエラーを確認し、成功扱いにしない。通信が途切れた場合は、保存済みの可能性があるため再送前に履歴を確認することを推奨する。",
+    "preconditions": "登録済みのペットを選び、その飼い主を照合できること。登録処理はOWNER_ADMINを指定しているが、同梱設定は認証無効。配備先で権限確認が有効かは未確認。",
+    "postconditions": "成功時は対象ペットの診療履歴に日付と内容を持つ新しい1件を追加し、飼い主詳細に戻る。新規登録で過去の診療を置き換えない。画面遷移後の再表示結果は未確認。",
+    "entry": "ペット一覧のaddVisitから /pets/:id/visits/add へ遷移する。VisitService.addVisitは取得したペットのownerIdとidで、REST_API_URL配下の POST owners/{ownerId}/pets/{petId}/visits を呼ぶ。単独のvisits宛てではない。",
+    "processing": "VisitAddComponentは日付をYYYY-MM-DDに整形し、idをnullにした診療情報にペットと内容を添えて送る。OwnerRestControllerV1.addVisitToOwnerはVisitFieldsDtoをVisitに変換し、パスのpetIdを設定したPetを関連付ける。保存後はVisitDtoと採番IDに基づくLocationを付けて201を返す。画面は成功時に /owners/{飼い主ID} へ遷移する。",
+    "data": "Visitはvisitsに対応し、診療日はvisit_date（LocalDate）、内容はdescription、対象はpet_idに対応する。H2ではidが自動採番の主キー、他の3列は必須。pet_idはpets.idを参照し、飼い主はpets.owner_idを介してたどる。診療行に飼い主IDを直接保存しない。",
+    "transaction": "ClinicServiceImpl.saveVisitの@Transactionalが保存境界。visitRepository.saveを呼び、データアクセス例外をここで捕捉しない。画面用の事前照会や保存後の応答生成までが同一取引とはいえない。保存時例外のロールバック結果は未確認であり、応答を受け取れないことは未保存の証明にならない。",
+    "failure": "共通例外処理はMethodArgumentNotValidExceptionを400、DataIntegrityViolationExceptionを404、一般例外を500に変換する。仕様の「この飼い主に該当ペットなし」は404だが、登録処理はownerIdを照合しない。外部キーが保証するのはペットの存在であり、所属不一致時の実応答は未確認。画面のエラー表示対象は送信とペット取得で、飼い主取得の失敗は含まれない。",
+    "regression": "異なるペットの履歴が混在しないこと、1文字・255文字の登録、未入力・空白のみ・256文字の送信抑止、「Back」での未送信を確認する。保存時の例外と応答途絶を分け、再照会で行数と内容を確認する。飼い主の取得失敗時は表示と戻り先を別に確認する。",
+    "readSet": "画面はルートのidでgetPetByIdを呼び、ペットのownerIdが得られてからgetOwnerByIdを呼ぶ。過去の履歴は取得済みペットのvisitsを参照する。登録メソッド内で飼い主やペットを再検索する処理はない。",
+    "writeSet": "登録の保存対象はVisit 1件。既定のH2ではvisitsのpet_id、visit_date、descriptionに対応し、idは自動採番される。飼い主・ペットの更新処理は登録メソッドにない。実際に発行されるINSERT文は未確認。",
+    "normalCondition": "以前の診療履歴があるペットと飼い主を取得済みとし、診療日を選び、空白以外を含む255文字の内容を入力して1回登録する。",
+    "normalExpected": "201応答にVisitDtoと新しい診療を指すLocationが含まれ、飼い主詳細へ戻る。再照会では対象ペットに入力日・内容と一致する履歴が1件増え、以前の履歴が残ることを確認する。",
+    "errorCondition": "①日付なし、内容が空白のみ、または256文字。②送信後にサーバーがデータ整合性例外を共通例外処理へ渡した場合。",
+    "errorExpected": "①登録ボタンが無効になり、この操作による送信はない。②共通処理は404とProblemDetailを返す。画面で送信エラーを受けた場合は成功フラグを立てず、詳細へ自動遷移しない。保存失敗時に新規行が残らないことは再照会で確認する。"
+  },
+  "claims": {
+    "rules": [
+      "rules",
+      "form",
+      "view",
+      "controller"
+    ],
+    "exceptions": [
+      "view",
+      "form",
+      "rules",
+      "service",
+      "controller"
+    ],
+    "preconditions": [
+      "route",
+      "form",
+      "controller",
+      "config"
+    ],
+    "postconditions": [
+      "form",
+      "controller",
+      "service",
+      "entity",
+      "schema"
+    ],
+    "data": [
+      "entity",
+      "schema"
+    ],
+    "transaction": [
+      "service",
+      "controller",
+      "form"
+    ],
+    "failure": [
+      "errors",
+      "api",
+      "controller",
+      "schema",
+      "form",
+      "view"
+    ],
+    "readSet": [
+      "form",
+      "view",
+      "controller"
+    ],
+    "writeSet": [
+      "controller",
+      "service",
+      "entity",
+      "schema",
+      "config"
+    ],
+    "normalCondition": [
+      "rules",
+      "form",
+      "view"
+    ],
+    "normalExpected": [
+      "controller",
+      "api",
+      "form",
+      "entity",
+      "schema"
+    ],
+    "errorCondition": [
+      "rules",
+      "view",
+      "errors"
+    ],
+    "errorExpected": [
+      "view",
+      "form",
+      "errors",
+      "service"
+    ]
+  }
+}

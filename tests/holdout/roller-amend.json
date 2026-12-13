@@ -1,0 +1,253 @@
+{
+  "evidence": {
+    "buttons": [
+      "app/src/main/webapp/WEB-INF/jsps/editor/EntryEdit.jsp",
+      185,
+      283
+    ],
+    "routes": [
+      "app/src/main/resources/struts.xml",
+      403,
+      425
+    ],
+    "prepare": [
+      "app/src/main/java/org/apache/roller/weblogger/ui/struts2/editor/EntryEdit.java",
+      95,
+      159
+    ],
+    "guard": [
+      "app/src/main/java/org/apache/roller/weblogger/ui/struts2/editor/EntryEdit.java",
+      608,
+      680
+    ],
+    "rights": [
+      "app/src/main/java/org/apache/roller/weblogger/pojos/WeblogEntry.java",
+      911,
+      938
+    ],
+    "publish": [
+      "app/src/main/java/org/apache/roller/weblogger/ui/struts2/editor/EntryEdit.java",
+      167,
+      265
+    ],
+    "form": [
+      "app/src/main/java/org/apache/roller/weblogger/ui/struts2/editor/EntryBean.java",
+      258,
+      340
+    ],
+    "save": [
+      "app/src/main/java/org/apache/roller/weblogger/ui/struts2/editor/EntryEdit.java",
+      267,
+      352
+    ],
+    "store": [
+      "app/src/main/java/org/apache/roller/weblogger/business/jpa/JPAWeblogEntryManagerImpl.java",
+      183,
+      264
+    ],
+    "mapping": [
+      "app/src/main/resources/org/apache/roller/weblogger/pojos/WeblogEntry.orm.xml",
+      6,
+      102
+    ],
+    "tx": [
+      "app/src/main/java/org/apache/roller/weblogger/business/jpa/JPAPersistenceStrategy.java",
+      132,
+      178
+    ],
+    "schedule": [
+      "app/src/main/java/org/apache/roller/weblogger/business/runnable/ScheduledEntriesTask.java",
+      134,
+      179
+    ],
+    "fields": [
+      "app/src/main/webapp/WEB-INF/jsps/editor/EntryEdit.jsp",
+      63,
+      145
+    ],
+    "validation": [
+      "app/src/main/resources/org/apache/roller/weblogger/ui/struts2/editor/EntryEdit-validation.xml",
+      6,
+      33
+    ],
+    "labels": [
+      "app/src/main/resources/ApplicationResources_ja.properties",
+      687,
+      721
+    ],
+    "reserved": [
+      "app/src/main/resources/ApplicationResources_ja.properties",
+      994,
+      996
+    ],
+    "review": [
+      "app/src/main/resources/ApplicationResources_ja.properties",
+      1320,
+      1322
+    ],
+    "query": [
+      "app/src/main/java/org/apache/roller/weblogger/business/jpa/JPAWeblogEntryManagerImpl.java",
+      420,
+      453
+    ],
+    "task": [
+      "app/src/main/resources/org/apache/roller/weblogger/config/roller.properties",
+      231,
+      248
+    ],
+    "lookup": [
+      "app/src/main/java/org/apache/roller/weblogger/business/jpa/JPAWeblogEntryManagerImpl.java",
+      783,
+      802
+    ]
+  },
+  "business": {
+    "purpose": "ブログの記事を、執筆者の権限と希望する公開日時に応じて、公開済み・公開予約・審査待ちのいずれかで保存する。執筆を続けたい場合は、公開を申し込まずに下書きとして保存できる。",
+    "actors": "執筆者は記事を作成・修正する。下書き編集だけを許された人は公開を依頼し、公開権限を持つ人が審査待ちの記事を確認して公開する。予約記事の公開処理はシステムが担う。",
+    "workflow": "① 対象ブログで記事を作成・編集する。題名（255文字以内）、本文、カテゴリ、言語を確認する。言語は多言語設定時のみ選べる。② 予約する場合は「詳細設定」でブログの時刻帯と投稿日時を確認する。③ 「投稿する」または「レビュー依頼を送信」を押す。④ 「状態」で「投稿済み」「スケジュール済み」「中途」を見分ける。「中途」はレビュー待ちで、まだ公開されていない。",
+    "rules": "投稿権限がある場合、投稿日時が判定時点より1分を超えて先なら予約、それ以外は投稿済み。日時の省略時は保存処理中の時刻となる。予約は指定時刻に必ず公開されるわけではない。表示対象のブログで、時刻が到来した記事を定期処理が取得し、保存を確定して公開する。投稿権限がない場合、レビュー依頼だけで自動公開されることはない。",
+    "exceptions": "下書き編集だけの人は公開済み・予約中の記事を変更できない。予約したい場合は日付と時刻の両方を確認する。日付が取り込めないと予約にならず、そのまま投稿済みになる可能性がある。保存後の通知などでエラーになることもあるため、再登録する前に記事の有無と状態を確認する。"
+  },
+  "technical": {
+    "architecture": "記事の新規作成と編集は同じStruts 2アクションを通る。EntryEdit.jspの公開・審査依頼はともにpublishを呼び、EntryEditが記事の書込可否とブログの公開権限を別々に判定する。予約の実行は画面リクエストから独立したScheduledEntriesTaskが担う。",
+    "components": "EntryBeanは指定日時の解釈と記事への転記、WeblogEntryは既存記事の編集可否を担当する。JPAWeblogEntryManagerImplは公開時刻を再判定し、タグ集計と記事の保存を行う。WeblogEntry.orm.xmlが記事とweblogentry表を対応付け、JPAPersistenceStrategyが永続化と取引の確定を受け持つ。",
+    "sharedServices": "画面からの保存では確定後に検索索引の更新とキャッシュの無効化を要求する。公開時は保存処理側と画面側の双方に自動Pingのキュー登録呼出しがある。審査待ちの通知はメール設定がある場合に限る。予約処理は対象記事をまとめて確定してからキャッシュと索引を更新する。",
+    "boundaries": "画面での保存と予約の実行が対象。JPAの検索はブログ指定のない予約処理で表示対象（visible=true）に絞る。標準設定では予約処理は有効で間隔は1分だが、稼働環境の実行周期・遅延は未確認。保存状態と閲覧画面への反映・通知完了は別。発行SQL、Pingの実送信回数、通知到達は未確認。"
+  },
+  "uc": {
+    "useCaseId": "UC-ROLL-01",
+    "title": "記事の公開",
+    "businessBasis": "implementation",
+    "actors": "対象ブログの執筆者と公開担当者。下書き編集だけの執筆者は審査を依頼できる。公開権限を持つ担当者は、執筆した記事や審査待ちの記事を公開または予約できる。",
+    "workflow": "対象ブログで題名・本文・カテゴリを入力し、多言語対応時は言語を選ぶ。予約する場合は「詳細設定」でブログの時刻帯を見て、日付と時・分・秒を指定する。「投稿する」があれば投稿し、「レビュー依頼を送信」の場合は依頼する。後者は「状態」が「中途」（レビュー待ち）になる。投稿担当者が記事と投稿日時を確認し、「投稿する」を押すと「投稿済み」または「スケジュール済み」になる。",
+    "rules": "題名（255文字以内）、本文、カテゴリ、言語は必須。投稿権限なしのレビュー依頼は日時にかかわらず審査待ち。権限ありで投稿日時が判定時点の1分後を超える場合だけ予約する。ちょうど1分後、過去、未指定はいずれも投稿済みとなり、未指定なら保存時に日時を補う。「下書きとして保存」は別の操作で、公開中の記事を下書きに戻せる。",
+    "exceptions": "下書き編集のみの人が変更できる既存記事は下書きと審査待ちに限る。記事が見つからない場合や、カテゴリが未指定、存在しない、別ブログに属する場合は保存しない。日付の変換に失敗すると、投稿権限者の操作では予約にならず投稿済みになり得る。保存後の通知などが失敗すると未保存に見えることもある。再送前に記事を開き直して状態を確認する。",
+    "preconditions": "利用者は認証済みで、対象ブログの下書き編集権限がある。既存記事は対象ブログに存在し、記事別の書込判定に通ること。題名は必須かつ255文字以内。本文・言語・当該ブログのカテゴリも必須で、単一言語の場合は言語が画面に表示されなくても値が必要。",
+    "postconditions": "投稿・レビュー依頼の保存後は「投稿済み」「スケジュール済み」「中途」のいずれかとなる。タグの公開件数に含めるのは公開済みのみ。予約は表示対象のブログで指定時刻を迎え、定期処理が該当記事を取得して保存を確定すると公開済みに移る。非表示のブログや審査待ちの記事はこの処理の対象外。",
+    "entry": "EntryEdit.jspは「投稿する」と「レビュー依頼を送信」を切り替え、いずれも!publishに送る。下書き保存は!saveDraft。struts.xmlのentryAdd／entryEditはEntryEditに対応。myPrepareは新規なら利用者とブログを設定し、既存ならブログとIDで取得してcanWriteEntryを呼ぶ。EntryEdit-validation.xmlは題名（必須、最大255文字）と本文・言語・カテゴリID（必須）を検証する。",
+    "processing": "既存記事の書込は全体管理者、ブログの管理者・投稿者、または下書き・審査待ちに対する下書き編集者に許可する。publishはPOST権限なしならPENDING。ありならEntryBean.getPubTimeで日付（M/d/yy）と時分秒をブログの時刻帯で解釈し、判定時点から60秒超はSCHEDULED、それ以外はPUBLISHED。saveは添付情報・埋込画像を確認後に転記する。saveWeblogEntryは集計前に公開記事の未来日時を再判定。ScheduledEntriesTaskはブログ未指定でvisible=true、SCHEDULED、pubTime≦実行時刻のものを取得し、PUBLISHEDに変えて集計更新付きで保存する。",
+    "data": "WeblogEntryはweblogentry表、主キーはid。検索定義は「SELECT w FROM WeblogEntry w WHERE w.website = ?1 AND w.id = ?2」（JPQL）。statusは文字列。EntryEdit.saveはまず更新日時（updateTime）を設定し、公開済みで投稿日時がnullのときだけ、その初回更新時刻をgetUpdateTime()からpubtimeに補う。JPAWeblogEntryManagerImpl.saveWeblogEntryはstore直前にupdatetimeを再設定する。最終更新日時と投稿日時が同じ値とは限らない。実際の発行SQLは未確認。",
+    "transaction": "saveWeblogEntry内のstoreは未管理のオブジェクトをpersistし、管理中のものは再登録しない。画面処理は保存後にflushを呼び、復帰後にentrySavedを真にする。JPA実装のflushはcommit、releaseは有効な未確定トランザクションをrollbackして管理セッションを閉じる。検索索引・キャッシュ等の後処理はこの確定後。予約処理は対象記事をループで保存し、その後にまとめてflushする。",
+    "failure": "書込拒否はpublishでDENIED、記事なしはエラーを追加してINPUT。日付変換例外は記録してnullを返すため、投稿権限者が他の検証を通れば日時未指定と同様に投稿済みになり得る。添付情報・埋込画像の検証失敗は記事保存前に入力へ戻る。カテゴリ不正等で確定前に例外が起きると、release後に本文・要約を戻して作成済み画像の削除を試みる。確定後の後処理例外はこの補償対象外。いずれも保存処理のcatchではエラーを記録しINPUTに戻る。新規画面では未保存表示でも記事が残り得る。",
+    "regression": "時計を固定し、日時未指定（最初の更新時刻を投稿日時に補完した後、保存直前に更新日時を再設定）、60秒後、61秒後と、日付変換で例外が起きた場合を比較。題名255・256文字、必須欄不足、レビュー権限、別ブログのカテゴリも確認する。公開済みを予約に戻した場合のタグ減算と予約実行後の再加算、表示・非表示ブログでの対象差を照合する。新規の保存後に通知等が失敗した場合は、画面表示とは別に記事の有無・状態を再照会する。",
+    "readSet": "認証利用者、対象ブログの権限・時刻帯、記事ID、公開日時、カテゴリIDを参照。既存記事はブログとIDで取得し、従前の公開状態とタグを読む。カテゴリの所属ブログを照合する。予約処理はブログの表示フラグ、状態、投稿日時を条件とする。標準設定では予約処理が有効で、実行間隔は1分。実環境の設定は未確認。",
+    "writeSet": "weblogentryの題名・本文・要約・言語・状態・投稿日時・更新日時・カテゴリ等を登録または更新する。アンカーが空なら生成。添付情報があればURL・種類・長さを属性に設定し、編集時に空なら属性の削除を試みる。非公開から公開で現在のタグを加算し、公開から予約で従前のタグを減算する。公開時はブログも保存し、自動Pingの登録を呼ぶ。",
+    "normalCondition": "表示対象のブログの有効なカテゴリを使い、必須欄を満たしたタグ付き下書きを投稿権限者が公開する。時計を固定し、投稿日時を判定時点の60秒後と61秒後に分ける。別に、下書き編集だけの執筆者が同条件でレビューを依頼する。",
+    "normalExpected": "60秒後は投稿済みとなりタグ件数に算入。61秒後は予約となり、指定時刻以後に予約処理が記事を取得して公開を確定すると算入する。下書き編集者はどちらも審査待ちとなり、メール設定があれば審査通知を依頼する。既存記事は状態メッセージとともに編集画面に戻る。新規は記事IDを引き継いでentryEdit!firstSaveへ遷移する。",
+    "errorCondition": "① 下書き編集権限だけの利用者が公開済みまたは予約中の記事を変更しようとする。② 投稿権限者が既存記事で対象ブログに属さないカテゴリを指定し、転記処理に到達する。",
+    "errorExpected": "① 既存記事の書込みが拒否され、公開処理は保存に進まない。審査待ちにも変わらない。② カテゴリ照合で例外となり、未確定の編集を取り消して入力画面に戻る。いずれも元記事の状態・内容とタグ集計が変更されていないことを照合する。"
+  },
+  "claims": {
+    "rules": [
+      "buttons",
+      "publish",
+      "form",
+      "store",
+      "validation",
+      "fields",
+      "labels",
+      "review"
+    ],
+    "exceptions": [
+      "prepare",
+      "guard",
+      "rights",
+      "publish",
+      "form",
+      "save",
+      "validation"
+    ],
+    "preconditions": [
+      "prepare",
+      "rights",
+      "guard",
+      "form",
+      "validation",
+      "fields"
+    ],
+    "postconditions": [
+      "publish",
+      "save",
+      "store",
+      "schedule",
+      "query",
+      "fields",
+      "labels",
+      "reserved",
+      "guard"
+    ],
+    "data": [
+      "mapping",
+      "publish",
+      "store",
+      "form",
+      "lookup"
+    ],
+    "transaction": [
+      "save",
+      "store",
+      "tx",
+      "schedule"
+    ],
+    "failure": [
+      "prepare",
+      "publish",
+      "guard",
+      "form",
+      "save",
+      "tx",
+      "validation"
+    ],
+    "readSet": [
+      "prepare",
+      "rights",
+      "publish",
+      "form",
+      "mapping",
+      "store",
+      "query",
+      "schedule",
+      "lookup",
+      "task"
+    ],
+    "writeSet": [
+      "form",
+      "mapping",
+      "publish",
+      "store",
+      "save"
+    ],
+    "normalCondition": [
+      "publish",
+      "form",
+      "rights",
+      "store",
+      "validation",
+      "query"
+    ],
+    "normalExpected": [
+      "publish",
+      "store",
+      "schedule",
+      "save",
+      "guard",
+      "query",
+      "routes"
+    ],
+    "errorCondition": [
+      "prepare",
+      "rights",
+      "form",
+      "guard"
+    ],
+    "errorExpected": [
+      "prepare",
+      "rights",
+      "guard",
+      "publish",
+      "form",
+      "save",
+      "tx"
+    ]
+  }
+}

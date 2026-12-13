@@ -1,4 +1,5 @@
 import Evaluation from './Evaluation';
+import ReviewPriorities from './ReviewPriorities';
 import Investigation from './Investigation';
 import {Discovery} from './Discovery';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
@@ -11,13 +12,13 @@ type Evidence = { evidenceId: string; file: { sourceId: string }; startLine: num
 type Side = 'business' | 'implementation';
 type SourceRef = { sourceId: string; startLine: number; endLine: number; evidenceId: string; side: Side };
 type Finding = 'observed' | 'candidate' | 'unresolved' | 'conflict';
-type Statement = { id: string; profileId: string; sectionId: string; text: string; status: Finding; reason?: string; sourceRefs: SourceRef[]; claimEvidence?: Record<string,string[]>; fields?: Record<string,string> };
+export type Statement = { id: string; profileId: string; sectionId: string; text: string; status: Finding; reason?: string; sourceRefs: SourceRef[]; claimEvidence?: Record<string,string[]>; fields?: Record<string,string> };
 type TemplateField = { key:string; label:string; required:boolean };
 type TemplateSection = {sectionId:string; sheet:string; fields:TemplateField[]};
 type TemplateProfile = {profileId:string; label:string; sections:TemplateSection[]};
 type Disposition = 'confirmed' | 'deferred' | 'rejected';
 type DeliveryReceipt={deliveryId:string;revision:number;mode:string;issuedAt:number;sha256:string;bytes:number};
-type Decision = { statementId: string; decision: Disposition; reason?: string; nextOwner?: string; nextAction?: string };
+export type Decision = { statementId: string; decision: Disposition; reason?: string; nextOwner?: string; nextAction?: string };
 type Workflow = {
   runId: string;
   snapshotId: string;
@@ -38,6 +39,7 @@ type Props = {
   onProgress?:(progress:{runId:string;draft:boolean;formal:boolean;limited:boolean})=>void;
   onOpenGraph?:()=>void;
   onOpenEvidenceWorkspace?:()=>void;
+  sources?: {sourceId:string;sourceSetId:string;relativePath:string}[];
   evidence?: Evidence | null;
   onEvidence?: (sourceId: string, startLine: number, endLine: number) => void;
 };
@@ -96,12 +98,13 @@ async function responseError(res: Response) {
   return new RequestFailure(res.status, data?.message ?? `リクエストに失敗しました（HTTP ${res.status}）`);
 }
 
-function validateDraft(rows: Statement[], generated: boolean): string | undefined {
+function validateDraft(rows: Statement[], generated: boolean, refLimit: (row: Statement) => number): string | undefined {
   const rowLimit = generated ? 10000 : 250, quoteLimit = generated ? 30000 : 500;
   if (!rows.length || rows.length > rowLimit) return `記述は 1〜${rowLimit} 件にしてください。`;
   if (rows.reduce((n, row) => n + row.sourceRefs.length, 0) > quoteLimit) return `草案全体の根拠は ${quoteLimit} 件までです。`;
   for (const [i, row] of rows.entries()) {
     const field = `記述 ${i + 1}`;
+    if (row.sourceRefs.length > refLimit(row)) return `${field}の根拠は ${refLimit(row)} 箇所までです。文書種別を確認するか、不要な引用を外してください。`;
     if (!row.text.trim()) return `${field}の本文を入力してください。`;
     if (!row.sectionId.trim() || bytes(row.sectionId.trim()) > 160) return `${field}のセクションを 160 バイト以内で入力してください。`;
     if (bytes(row.text.trim()) > 4000 || bytes(row.reason?.trim()) > 1500) return `${field}の本文（4,000 バイト）または理由（1,500 バイト）が長すぎます。`;
@@ -133,14 +136,20 @@ function DecisionsView({ decisions }: { decisions: Decision[] }) {
   </ul>;
 }
 
-export default function RunReview({ onProgress, runId, evidence, onEvidence, generationPhase, generationStarting, studioRun=false, deliveryOnly=false, focusStatement='', onFocusStatement, onOpenGraph, onOpenEvidenceWorkspace }: Props) {
+export default function RunReview({ onProgress, runId, sources, evidence, onEvidence, generationPhase, generationStarting, studioRun=false, deliveryOnly=false, focusStatement='', onFocusStatement, onOpenGraph, onOpenEvidenceWorkspace }: Props) {
   const root = `/api/v1/projects/workspace/runs/${encodeURIComponent(runId)}`;
   const [templates, setTemplates] = useState<TemplateProfile[]>([]);
+  const [limits, setLimits] = useState<{default: number; use_case?: number}>({default: 12});
+  const refLimit = (row: Statement) => row.profileId === 'use_case' ? limits.use_case ?? limits.default : limits.default;
   const [graphRevision, setGraphRevision] = useState('');
   useEffect(() => {
     const signal = new AbortController();
     fetch('/api/v1/templates', {headers:{'X-Genzu-Local':'1'},signal:signal.signal})
-      .then(r=>r.ok ? r.json() : null).then(data=>{if(data?.profiles && !signal.signal.aborted) setTemplates(data.profiles);})
+      .then(r=>r.ok ? r.json() : null).then(data=>{
+        if (!data?.profiles || signal.signal.aborted) return;
+        setTemplates(data.profiles);
+        if (data.sourceRefLimits) setLimits(data.sourceRefLimits);
+      })
       .catch(()=>{});
     return () => signal.abort();
   }, []);
@@ -221,6 +230,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
   const [overwrite, setOverwrite] = useState(false);
   const retryKeys = useRef(new Map<string, string>());
   const inFlight = useRef(false);
+  const repairAction = useRef<HTMLButtonElement>(null);
   const loadVersion = useRef(0);
   const currentRun = useRef(runId);
   currentRun.current = runId;
@@ -343,14 +353,14 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
     setRows(previous => previous.map(row => row.id === id ? { ...row, ...patch } : row));
   }
   function cite(row: Statement, side: Side) {
-    if (!evidence || row.sourceRefs.length >= 12) return;
+    if (!evidence || row.sourceRefs.length >= refLimit(row)) return;
     const ref: SourceRef = { side, sourceId: evidence.file.sourceId, evidenceId: evidence.evidenceId, startLine: evidence.startLine, endLine: evidence.endLine };
     if (!row.sourceRefs.some(x => sameRef(x, ref))) changeRow(row.id, { sourceRefs: [...row.sourceRefs, ref] });
   }
   function saveDraft(event: FormEvent) {
     event.preventDefault();
     if (draftBase === null || draftBase !== workflow?.revision || !canAuthor(workflow) || generationActive) return;
-    const issue = validateDraft(rows,workflow.draft?.origin === 'generated');
+    const issue = validateDraft(rows,workflow.draft?.origin === 'generated',refLimit);
     if (issue) { setError(issue); return; }
     const statements = rows.map(row => ({
       ...row, text: row.text.trim(), sectionId: row.sectionId.trim(), reason: row.reason?.trim() || undefined,
@@ -411,7 +421,14 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
       const updated = await mutate(studioRun?'/review-decisions':'/review', { expectedRevision: reviewBase, reviewer: reviewer.trim(), decisions: ordered });
       if (updated?.state !== 'reviewed' && !(studioRun && updated?.state==='review_ready')) return;
       clearReview();
-      setNotice(ordered.some(x => x.decision === 'rejected') ? '照合を保存しました。差し戻しがあるため、交付範囲を再確認してください。' : '照合を保存しました。引継ぎパッケージで交付可否を確認してください。');
+      const returned=new Set(ordered.filter(d=>d.decision!=='confirmed').map(d=>d.statementId));
+      if(studioRun && updated.draft?.origin==='generated' && updated.draft.statements.some(row=>
+        row.profileId!=='book_coverage'&&returned.has(row.id))){
+        setNotice('照合を保存しました。差し戻し・留保を再調査するには、対象件数を確認して同じ Run で続けてください。');
+        requestAnimationFrame(()=>repairAction.current?.focus());
+      } else {
+        setNotice(ordered.some(x => x.decision === 'rejected') ? '照合を保存しました。差し戻しがあるため、交付範囲を再確認してください。' : '照合を保存しました。引継ぎパッケージで交付可否を確認してください。');
+      }
     });
   }
 
@@ -560,11 +577,20 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
     return current && JSON.stringify(current)!==JSON.stringify(savedDecisions.get(row.id));
   }).length;
   const problem = error || pollError;
+  const managedReview = studioRun && workflow?.draft?.origin==='generated' &&
+    (workflow.state==='review_ready'||workflow.state==='reviewed');
+  function inspect(row:Statement, technical:boolean) {
+    if(!workflow||!managedReview||busy||staleReview||draftBase!==null)return;
+    if(workflow.state==='review_ready'&&reviewBase===null)beginReview(workflow);
+    setBookSide(technical?'technical':'business');
+    onFocusStatement?.(row.id);
+    requestAnimationFrame(()=>document.querySelector<HTMLElement>('#review .compare-mode .rr-card')?.focus());
+  }
 
   return <section className="panel rr-panel" id={deliveryOnly?'deliver':'review'} aria-labelledby="review-heading">
     <div className="rr-head">
-      <div><div className="tag">{deliveryOnly?'04 / HANDOFF':'03 / DOCUMENT REVIEW'}</div><h2 id="review-heading">{deliveryOnly?'引継ぎパッケージ':'設計書の草案・照合'}</h2>
-      <p>{deliveryOnly?'確認済みの範囲と留保を確認し、Genzu なしで引き継げる ZIP にまとめます。':'固定された原文を見ながら記述を整え、人の判断を残します。'}</p></div>
+      <div><h2 id="review-heading">{deliveryOnly?'引継ぎパッケージ':'設計書の草案・照合'}</h2>
+      {deliveryOnly && <p>確認済みの範囲と留保を確認し、Genzu なしで引き継げる ZIP にまとめます。</p>}</div>
       {workflow && <div className="rr-meta"><span className="rr-pill">{workflowLabels[workflow.state]}</span><details><summary>改訂 {workflow.revision}</summary><p>固定版 <code>{short(workflow.snapshotId)}</code></p></details></div>}
     </div>
     {(problem || notice) && <div className={`status${problem ? ' error' : ''}`} role={problem ? 'alert' : 'status'}>{problem || notice}</div>}
@@ -605,7 +631,25 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
         </details>}
       </div>}
       <div hidden={deliveryOnly} className="rs-workspace">
+      {!deliveryOnly && managedReview && <div className="review-start">
+        {coverage.value ? <ReviewPriorities key={workflow.revision} coverage={coverage.value}
+          statements={statements} sources={sources} decisions={workflow.review?.decisions}
+          missingClaims={row=>(templateSection(row)?.fields??[]).filter(f=>claimKeys.has(f.key) &&
+            (f.required||row.fields?.[f.key]?.trim()) && !row.sourceRefs.some(r=>row.claimEvidence?.[f.key]?.includes(r.evidenceId)))}
+          canReview={workflow.state==='review_ready'} disabled={busy||staleReview||draftBase!==null}
+          onRead={onEvidence} onFind={onOpenEvidenceWorkspace} onSelect={inspect}/>
+          : coverage.status==='pending'?<p role="status">未確認の記述を照合中です。</p>:
+          <p role="alert">最新の照合状況を確認できません。<button type="button" className="secondary" onClick={()=>setRefresh(x=>x+1)}>照合状況を再取得</button></p>}
+        {repairCount>0 && <div className="rr-actions">
+          <button ref={repairAction} type="button" className="secondary" disabled={busy||reviewBase!==null||draftBase!==null} onClick={reopenForRepair}>差戻し・留保を同じ Run で再調査</button>
+          <small>保存済み {repairCount} 件が対象です。{reviewBase!==null && '照合入力を保存するか閉じてください。'}</small>
+        </div>}
+      </div>}
       {generationActive && !workflow.draft && <p className="rr-band">集約済みの草案ができると、ここに全章を表示します。<a href="#book">一式作成の状況を確認</a></p>}
+      {studioRun && workflow.draft?.origin==='generated' && (repairCount>0) &&
+        (workflow.state==='scope_frozen'||workflow.state==='investigating') && <LocalAgentRepair runId={runId} snapshotId={workflow.snapshotId}
+          count={repairCount}
+          active={workflow.state==='investigating' && (workflow.leaseUntil??0)>Date.now()/1000}/>}
       {!generationActive && canAuthor(workflow) && draftBase === null && <div className="rr-actions">
         <button type="button" disabled={busy} onClick={() => openAuthor(workflow.revision, workflow.draft?.origin==='generated' ? workflow.draft.statements : undefined)}>{workflow.draft?.origin==='generated' ? '一式の草案の改訂を再開' : '手入力で草案を作成'}</button>
         <p>ローカル Agent に渡した場合、提出されると自動で表示します。</p>
@@ -659,7 +703,8 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
               </fieldset>)}
           </details>}
           <div className="rr-actions">
-            <button type="button" className="secondary" disabled={!evidence || row.sourceRefs.length >= 12 || row.sourceRefs.some(x => x.evidenceId === evidence.evidenceId)} onClick={() => cite(row, citeSide)}>表示中の原文を根拠に追加</button>
+            <span className="rr-small">根拠 {row.sourceRefs.length} / {refLimit(row)} 箇所</span>
+            <button type="button" className="secondary" disabled={!evidence || row.sourceRefs.length >= refLimit(row) || row.sourceRefs.some(x => x.evidenceId === evidence.evidenceId)} onClick={() => cite(row, citeSide)}>表示中の原文を根拠に追加</button>
             <button type="button" className="secondary" onClick={() => setRows(previous => previous.filter(x => x.id !== row.id))}>記述を外す</button>
           </div>
         </fieldset>)}
@@ -674,10 +719,6 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
         </div>
       </form>}
 
-      {studioRun && workflow.draft?.origin==='generated' && (repairCount>0) &&
-        (workflow.state==='scope_frozen'||workflow.state==='investigating') && <LocalAgentRepair runId={runId} snapshotId={workflow.snapshotId}
-          count={repairCount}
-          active={workflow.state==='investigating' && (workflow.leaseUntil??0)>Date.now()/1000}/>}
       {studioRun&&!deliveryOnly&&workflow.draft?.origin==='generated'&&<Evaluation key={'eval-'+workflow.revision} runId={runId} revision={workflow.revision} onEvidence={onEvidence} cases={workflow.draft.statements.flatMap(s=>s.profileId==='use_case'&&s.fields?.useCaseId?[{id:s.fields.useCaseId,name:s.fields.title??''}]:[])}/>}
       {studioRun&&!deliveryOnly&&workflow.draft&&<Investigation key={workflow.revision} runId={runId} revision={workflow.revision} onEvidence={onEvidence} onFocus={onFocusStatement}/>}
       {studioRun&&coverage.value?.discovery&&<Discovery key={coverage.value.discovery.inventoryHash} audit={coverage.value.discovery} revision={workflow.revision} root={root} open={onEvidence} refresh={()=>setRefresh(x=>x+1)}/>}
@@ -755,7 +796,7 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
           {visibleStatements.map(({row, i}) => {
             const existing = savedDecisions.get(row.id);
             const local = decisions[row.id];
-            return <article className="rr-card" key={row.id} id={wholeBook && chapterStart.has(i) ? `rr-chapter-${i}` : undefined}>
+            return <article className="rr-card" key={row.id} tabIndex={-1} id={wholeBook && chapterStart.has(i) ? `rr-chapter-${i}` : undefined}>
               <div className="body-copy"><div className="rr-title-line"><strong>{wholeBook ? (templateSection(row)?.sheet ?? profileName(row.profileId)) : `記述 ${i + 1} · ${profileName(row.profileId)} / ${row.sectionId}`}</strong><span className={`rr-pill rr-${row.status}`}>{statusLabels[row.status]}</span></div>
               {row.id === overview?.id ? <p><a href="#rr-overview-title">上段の全体像を読み直す</a></p> : <>
                 <p className="rr-statement">{row.profileId === 'use_case' ? `${row.fields?.useCaseId ?? ''} · ${row.fields?.title ?? row.text}` : row.text}</p>
@@ -798,10 +839,6 @@ export default function RunReview({ onProgress, runId, evidence, onEvidence, gen
           </>}
         </form>
         {workflow.review && <p className="muted">保存済みの確認者：{workflow.review.reviewer}</p>}
-        {studioRun && reviewBase===null && draftBase===null && workflow.draft?.origin==='generated'
-          && (workflow.state==='review_ready'||workflow.state==='reviewed')
-          && repairCount>0
-          && <button type="button" className="secondary" disabled={busy} onClick={reopenForRepair}>差戻し・留保を同じ Run で再調査</button>}
         {workflow.state !== 'scope_frozen' && !studioRun && <div className="rr-delivery">
           <div><strong>オフライン引継ぎ（旧 Run）</strong><p>{canDeliver ? '確認済みの記述と留保を編集可能な ZIP にまとめます。' : hasReturned ? '差し戻しがあるため交付版は出力できません。' : '照合後、固定版の交付条件を確認します。'}</p></div>
           <div className="rr-actions"><details className="rr-book-evidence"><summary>根拠の付録オプション</summary><label>ZIP に追加する Graph 版（任意）<input inputMode="numeric" value={graphRevision} size={6} onChange={e=>setGraphRevision(e.target.value)} placeholder="なし"/></label></details>

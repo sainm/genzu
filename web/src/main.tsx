@@ -17,6 +17,7 @@ import ProjectBook, {getGeneration, type Generation, type GenerationPhase} from 
 import {Guide, Icon} from './StudioGuide';
 import ImportPreview from './ImportPreview';
 import './finish.css';
+import './first-use.css';
 
 type Source = { sourceId: string; sourceSetId: string; relativePath: string; bytes: number; lines: number; contentHash: string };
 type Snapshot = { snapshotId: string; files: Source[]; excluded?: Excluded[]; vcsOrigins?: VcsOrigin[] };
@@ -27,6 +28,7 @@ type DocumentLine = { line:number; locator:{kind:string; sheet?:string; cell?:st
 type Evidence = { evidenceId: string; snapshotId: string; file: Source; startLine: number; endLine: number; excerptHash: string; excerpt: string; documentLines?:DocumentLine[] };
 type CaseHeader = {caseId:string;title:string;initialSnapshotId:string};
 type CaseView = CaseHeader & {snapshotIds:string[];runIds:string[]};
+type FrozenScope = {runId:string; caseId:string; snapshotId:string; planRevision:string; sourceSetIds:string[]; businessDocumentIds?:string[]};
 type Run = { runId: string; state: 'scope_frozen'; caseId?:string; bookPlanRevision?:string; input: { snapshotId: string; target: string } };
 
 const ROOT = '/api/v1/projects/workspace';
@@ -339,6 +341,13 @@ function App() {
       }
       const next=bookRetryRun?.input.snapshotId===fixed.snapshotId?bookRetryRun:await api<Run>('/runs',body);
       setRun(next); setLookupId(next.runId); setBookRetryRun(next); setBookInitial(null); setBookPhase(undefined);
+      // The Run and its immutable selection are durable before generation starts.
+      // A reload during a lost/failed response must not start a second Run.
+      if(next.caseId && next.bookPlanRevision){
+        setCaseId(next.caseId);
+        history.replaceState(history.state,'',`/?run=${encodeURIComponent(next.runId)}#profile`);
+        resource.current=resourceKey();
+      }
       const plan = await getGeneration(next.runId, {start:true,sourceSetIds:bookGroups});
       if (!plan || plan.snapshotId !== fixed.snapshotId) throw Error('固定版の一式作成計画を確認できません。');
       setBookInitial(plan); setBookPhase(plan.phase); setBookRetryRun(null);
@@ -371,6 +380,21 @@ function App() {
     const found = await api<Run>(`/runs/${id}`);
     const saved = await api<Snapshot>(`/snapshots/${found.input.snapshotId}`);
     showSnapshot(saved,false); setRun(found); setCaseId(found.caseId); setLookupId(id);
+    if(!navigate && location.hash==='#profile' && found.caseId && found.bookPlanRevision){
+      const opened=resource.current;
+      const frozen=await api<FrozenScope>(`/runs/${id}/book-plan`);
+      if(resource.current!==opened)return;
+      if(frozen.runId!==id || frozen.snapshotId!==saved.snapshotId || frozen.caseId!==found.caseId ||
+        frozen.planRevision!==found.bookPlanRevision || !frozen.sourceSetIds?.length)
+        throw Error('この Run の保存済み範囲を確認できません。');
+      setBookGroups(frozen.sourceSetIds);
+      setBusinessDocs(frozen.businessDocumentIds??[]);
+      const plan=await getGeneration(id);
+      if(resource.current!==opened)return;
+      if(!plan)setBookRetryRun(found);
+      else if(plan.snapshotId===saved.snapshotId)setBookInitial(plan);
+      else throw Error('この Run の固定版が作成計画と一致しません。');
+    }
     if(navigate){
       history.replaceState(history.state,'',`/?run=${encodeURIComponent(found.runId)}#book`);setReviewFocus('');go('book','book',true);
     }
@@ -409,6 +433,9 @@ function App() {
     aria-current={workspace===name?'page':undefined} onClick={e=>chapterNav(e,name,hash)}>
       <Icon name={name}/>{workspaceNames[name]}
   </a>;
+  const preparing = !run || Boolean(bookRetryRun);
+  const setupPath = preparing && (workspace==='intake'||workspace==='profile');
+  const scopeSize = snap?.files.filter(file=>!bookGroups.length||bookGroups.includes(file.sourceSetId)).length;
   const startAction=snap && <>
     {needsRegistration && caseId && <p>登録先の案件：{caseHistory?.title ?? caseList.find(c=>c.caseId===caseId)?.title ?? short(caseId)}</p>}
     {sourceGroups.length > 1 && (!run || bookRetryRun) && <details className="pb-groups">
@@ -444,6 +471,11 @@ function App() {
       <small>作成開始時に案件を保存します。案件名を省略すると自動で設定されます。</small>
     </div>}
     {!run&&caseId&&<label>調査対象・追加の確認事項<input value={target} disabled={busy} maxLength={160} onChange={e=>setTarget(e.target.value)}/></label>}
+    {preparing && <div className="start-scope" aria-live="polite">
+      <strong>{bookGroups.length?'選択した資料群：'+bookGroups.join('、'):'すべての資料群'}</strong>
+      <span>対象 {scopeSize?.toLocaleString('ja-JP')} 件 · 業務資料の指定 {selectedDocs.length} 件</span>
+      {bookRetryRun && <span>対象業務：{bookRetryRun.input.target}</span>}
+    </div>}
     {run && !bookRetryRun ? <a className="pb-review-link" href="#book" onClick={e=>chapterNav(e,'book')}>現在の作成状況を開く</a> :
       <button type="button" disabled={busy} onClick={()=>void startBook()}>{bookRetryRun ? '同じ Run で一式作成を再試行' : needsRegistration ? 'この案件に固定版を登録して一式作成を始める' : '設計書一式の作成を始める'}</button>}
   </>;
@@ -462,18 +494,22 @@ function App() {
     </aside>
     <main>
       <div className="studio-topline"><span>GENZU</span><span aria-hidden="true">/</span><h1 ref={navHeading} tabIndex={-1}>{workspaceNames[workspace]}</h1><span className="studio-local">● ローカル</span></div>
-      <header className="hero studio-hero" hidden={workspace!=='overview' && workspace!=='intake'}><div><div className="eyebrow">GENZU　/　復元・引継ぎスタジオ</div>
+      <header className="hero studio-hero" hidden={workspace!=='overview'}><div><div className="eyebrow">GENZU　/　復元・引継ぎスタジオ</div>
         <h2>既存システムから設計書を復元</h2>
         <p>原文と照合しながら、業務仕様書とシステム詳細設計書を作成します。</p></div>
         <div className="book-art" aria-hidden="true">
           <span>02<small>詳細設計</small></span><span>01<small>業務仕様</small></span>
         </div>
       </header>
-      <ol className="studio-progress" aria-label="復元作業の段階">
+      {setupPath ? <ol className="setup-path" aria-label="設計書の作成手順">
+        <li aria-current={snap?'false':'step'}><Icon name="intake"/><span>{snap?'取込済み':'ソースを取り込む'}</span></li>
+        <li aria-current={snap?'step':'false'}><Icon name="profile"/><span>自動提案を確認</span></li>
+        <li><Icon name="book"/><span>一度の依頼で二冊の草案を作成</span></li>
+      </ol> : <ol className="studio-progress" aria-label="復元作業の段階">
         {progress.map((item,i)=><li key={item.title} data-current={i===step} data-done={i<step}>
           <a href={'#'+item.to} onClick={e=>chapterNav(e,item.to)} aria-current={i===step?'step':undefined}><span className="studio-step">{i<step?'✓':i+1}</span><span><strong>{item.title}</strong><small>{item.status}</small></span></a>
         </li>)}
-      </ol>
+      </ol>}
       <Guide page={workspace}/>
       {(error || message) && <div className={error ? 'status error' : 'status'} role={error ? 'alert' : 'status'}>{error || message}</div>}
       <section className="panel rs-case" id="overview" hidden={workspace!=='overview'}>
@@ -505,8 +541,8 @@ function App() {
       </section>
       <div className="grid studio-work" hidden={workspace!=='intake'}>
         <section className="panel studio-intake" id="intake" aria-labelledby="intake-title">
-          <div className="tag">01 / 資料準備</div><h2 id="intake-title">ソースを取り込む</h2>
-          <p>保管場所に合わせて選択してください。取り込む前にパスワードや秘密鍵、個人情報が含まれていないか確認します。</p>
+          <h2 id="intake-title">ソースを取り込む</h2>
+          <p>パスワード・秘密鍵・個人情報を除いてから、取込方法を選びます。</p>
           <div className="studio-source-tabs" role="tablist" aria-label="ソースの取り込み方法">
             {sources.map((entry,index)=><button key={entry.id} id={'tab-'+entry.id} role="tab" type="button" aria-label={entry.title}
               aria-selected={sourceEntry===entry.id} aria-controls={'source-'+entry.id} tabIndex={sourceEntry===entry.id?0:-1}
@@ -530,11 +566,7 @@ function App() {
           }}/>
           </div>
           <div className="studio-source-content" id="source-local" role="tabpanel" aria-labelledby="tab-local" hidden={sourceEntry!=='local'}>
-            <p>プロジェクトの最上位フォルダーを選択します。複数のフォルダーやファイルも、一覧で確認してからまとめて保存できます。</p>
-          <details><summary>取得済みファイルの版を手入力する（任意）</summary>
-            <VcsSource value={vcs} change={setVcs} disabled={busy}/>
-            <label>ソース群 ID<input value={sourceSet} disabled={busy} onChange={e => setSourceSet(e.target.value)}/></label>
-          </details>
+            <p>プロジェクトの最上位フォルダー、または個別のファイルを追加します。</p>
           <div className="actions">
             <label className="upload">フォルダーを追加<input type="file" multiple {...folderAttributes} disabled={busy} onChange={e => {
               const files = Array.from(e.currentTarget.files ?? []); e.currentTarget.value = '';
@@ -546,6 +578,10 @@ function App() {
             }}/></label>
           </div>
           <small>UTF-8 のテキスト形式。1 件 1 MiB、合計 64 MiB、8,000 件まで。Excel・Word・PDF は下の「既存の設計資料」から追加します。</small>
+          <details><summary>取得済みファイルの版を手入力する（任意）</summary>
+            <VcsSource value={vcs} change={setVcs} disabled={busy}/>
+            <label>ソース群 ID<input value={sourceSet} disabled={busy} onChange={e => setSourceSet(e.target.value)}/></label>
+          </details>
           {queued.length>0&&<ImportPreview files={queued} busy={busy} locked={queuedOrigins.map(v=>v.sourceSetId)} remove={file=>setQueued(list=>list.filter(f=>f!==file))}/>}
           {(queued.length > 0 || skipped.length>0) && <div className="actions"><span>{queued.length} 件を準備中</span><button disabled={busy || !queued.length} onClick={() => void handling(importNow)}>固定版として保存</button><button className="secondary" disabled={busy || (!queued.length && !skipped.length)} onClick={() => {setQueued([]); setSkipped([]); setQueuedOrigins([]);}}>選択をクリア</button></div>}
           <VcsOrigins list={queuedOrigins}/>
@@ -565,7 +601,7 @@ function App() {
           </details>
         </section>
         <section className="panel studio-next" id="run" aria-labelledby="next-title">
-          <div className="tag">成果物と次の手順</div><h2 id="next-title">{snap?'設計書一式の作成':'作成する設計書'}</h2>
+          <h2 id="next-title">{snap?'設計書一式の作成':'作成する設計書'}</h2>
           {snap ? <><div className="studio-ready"><span aria-hidden="true">✓</span><p><strong>資料を固定済み</strong><small>{snap.files.length} 件を索引済み{snap.excluded?.length ? ' · 索引外 '+snap.excluded.length+' 件' : ''}</small></p></div>
             <p>次に、資料の件数と設計書の構成を確認します。AI に調査を依頼するのは、その後です。</p>
             <div className="actions">
@@ -580,7 +616,7 @@ function App() {
               <div><dt>業務仕様書</dt><dd>利用者、業務の流れ、判断条件と例外</dd></div>
               <div><dt>システム詳細設計書</dt><dd>処理の入口、データ更新、障害時の動作</dd></div>
             </dl>
-            <p>取込後に対象範囲と生成計画を確認できます。</p>
+            <p>取込後に Genzu が必要な章を提案します。連携先の AI にまとめて依頼し、草案を原文と照合してから交付します。</p>
             {caseList.length>0 && <a className="resume" href="#overview" onClick={e=>chapterNav(e,'overview')}>保存済みの案件から再開（{caseList.length} 件） →</a>}
           </>}
           {roots.length>0 && <details className="studio-extra"><summary>保存済みの固定版を開く</summary>
@@ -598,7 +634,7 @@ function App() {
       </div>
       {snap && <div className="rs-workspace" hidden={workspace!=='profile'}>
         {caseId&&workspace==='profile'&&<VersionDiff key={caseId+snap.snapshotId+(run?.runId??'')} caseId={caseId} current={snap} runId={run?.runId}/>}
-        <RestorationOverview key={snap.snapshotId} snapshotId={snap.snapshotId} scopeSelected={Boolean(bookGroups.length)}
+        <RestorationOverview key={snap.snapshotId} snapshotId={snap.snapshotId} scopeSelected={Boolean(bookGroups.length && sourceGroups.some(group=>!bookGroups.includes(group)))} showStart={preparing} retryRun={Boolean(bookRetryRun)}
           onEvidence={r=>openEvidence(r.sourceId,r.startLine,r.endLine)} onPlanRevision={setPreviewRevision}>{startAction}</RestorationOverview>
       </div>}
       {!snap && workspace==='profile' && <section className="panel"><p>固定版を読み込むと鳥瞰を表示します。</p><a href="#intake">資料を取り込む</a></section>}
@@ -606,9 +642,12 @@ function App() {
       {run && <>
         {snap && <div className="rs-workspace" hidden={workspace!=='book'}><ProjectBook active={workspace==='book'} caseId={run.caseId} key={run.runId + "-book"} runId={run.runId} initial={bookInitial}
           scope={{snapshotId:snap.snapshotId,target:run.input.target,files:snap.files,excludedCount:snap.excluded?.length}}
-          onPlan={plan=>setBookPhase(plan?.phase)} onEvidence={openEvidence}/></div>}
+          onPlan={plan=>{
+            setBookPhase(plan?.phase);
+            if(plan?.scope?.sourceSetIds.length && !bookRetryRun)setBookGroups(plan.scope.sourceSetIds);
+          }} onEvidence={openEvidence}/></div>}
         <div className="rs-workspace" hidden={workspace!=='review' && workspace!=='deliver'}>
-          <RunReview key={run.runId + "-review"} runId={run.runId} evidence={evidence} onEvidence={openEvidence}
+          <RunReview key={run.runId + "-review"} runId={run.runId} sources={snap?.files} evidence={evidence} onEvidence={openEvidence}
             generationPhase={bookPhase} generationStarting={Boolean(busy && bookRetryRun)} deliveryOnly={workspace==='deliver'}
             studioRun={Boolean(run.caseId)} focusStatement={focusStatement} onFocusStatement={setReviewFocus}
             onProgress={setReview} onOpenGraph={()=>go('graph')} onOpenEvidenceWorkspace={()=>go('evidence')}/>

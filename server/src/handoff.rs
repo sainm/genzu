@@ -17,7 +17,13 @@ pub(crate) fn author_fields(profile: &str) -> &'static [templates::TemplateField
     templates::select(profile, "main").map_or(&[], |s| s.fields)
 }
 pub fn template_schema() -> serde_json::Value {
-    json!({"profiles": templates::PROFILES})
+    json!({
+        "profiles": templates::PROFILES,
+        "sourceRefLimits": {
+            "default": crate::workflow::DEFAULT_SOURCE_REFS,
+            "use_case": crate::workflow::USE_CASE_SOURCE_REFS
+        }
+    })
 }
 
 pub fn validate_template_fields(

@@ -1,0 +1,50 @@
+/* Before a Run exists these steps explain the path, not three links back to import. */
+.setup-path {display:flex;align-items:stretch;gap:12px;list-style:none;margin:0;padding:0}
+.setup-path li {display:flex;align-items:center;gap:10px;font-size:.92rem;font-weight:600;color:#455b69}
+.setup-path li:not(:last-child)::after {content:"";width:8px;height:8px;border:solid #8ea5ac;border-width:1px 1px 0 0;transform:rotate(45deg);margin-right:8px}
+.setup-path li[aria-current=step] {color:var(--pine)}
+.setup-path svg {background:#fff;border-radius:10px;padding:7px;width:36px;height:36px}
+.setup-path li[aria-current=step] svg {color:white;background:var(--pine)}
+.studio .studio-intake .actions {margin-block:12px}
+#source-local .upload:first-child {background:var(--pine);color:#fff;border-color:var(--pine)}
+.rs-proposal {display:grid;grid-template-columns:1fr 1.1fr;align-items:start;gap:1rem}
+.rs-proposal h3,.review-priority h3 {font-size:1.06rem;margin:0 0 .5rem}
+.rs-proposal>div {min-width:0}
+.suggested-books {padding:.85rem 1rem .85rem 0}
+.suggested-books dl {margin:.5rem 0}
+.suggested-books dl>div {margin-bottom:.55rem;border-inline-start:3px solid #69b9a7;padding-left:.7rem}
+.suggested-books dt {font-size:.9rem;font-weight:700}
+.suggested-books dd {color:var(--mute);margin:.12rem 0;font-size:.82rem;line-height:1.7}
+#rs-reasons:focus,.rr-card:focus {outline:3px solid #227ba6;outline-offset:3px}
+.rs-proposal .rs-next {background:#eff8f5;border:1px solid #c3dfd7;padding:1rem;margin:0;border-radius:10px}
+.rs-next .project-fields {padding:0;background:none;margin:.6rem 0;gap:10px;grid-template-columns:1fr 1fr}
+.rs-next .project-fields small {grid-column:1/-1}
+.rs-next fieldset {min-inline-size:0}
+.rs-next .start-scope {display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 10px;font-size:.83rem;margin:.75rem 0}
+.rs-next>button {width:100%;padding:.72rem}
+.rs-next>.pb-review-link {margin-bottom:.6rem}
+.rs-overview .rs-columns {margin-top:1rem}
+.review-start {display:grid;min-width:0;gap:10px}
+.review-priority {border-radius:10px;border:1px solid #bed8d4;background:#f5faf9;padding:.75rem 1rem;min-width:0}
+.review-priority header {display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;justify-content:space-between;color:var(--pine);font-size:.85rem}
+.review-priority h3 {margin-top:.7rem}
+.review-priority dl {font-size:.89rem;margin:.7rem 0}
+.review-priority dl>div {display:grid;grid-template-columns:6em 1fr;margin:.3rem 0}
+.review-priority dt {color:#35545b;font-weight:700}
+.review-priority dd {margin:0}
+.review-priority button {overflow-wrap:anywhere;text-align:left;max-width:100%}
+@media(max-width:1060px) {
+  .setup-path li {font-size:.84rem;gap:6px}
+  .rs-proposal {grid-template-columns:minmax(0,1fr);gap:.6rem}
+  .suggested-books {padding:0}
+}
+@media(max-width:660px) {
+  .setup-path {display:grid;grid-template-columns:1fr 1fr 1.3fr;gap:8px}
+  .setup-path li {align-items:flex-start;flex-direction:column;font-size:.76rem;gap:4px}
+  .setup-path li:not(:last-child)::after {content:none}
+  .setup-path svg {width:28px;height:28px;padding:5px}
+  .rs-next .project-fields {grid-template-columns:1fr}
+  .review-priority dl>div {grid-template-columns:1fr}
+  .review-priority {padding:.7rem}
+  .review-priority .rr-actions {gap:5px}
+}

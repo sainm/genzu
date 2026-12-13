@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 const MAX_REV: u64 = 2_000;
 const LEASE_SECONDS: u64 = 1200;
+pub(crate) const DEFAULT_SOURCE_REFS: usize = 12;
+pub(crate) const USE_CASE_SOURCE_REFS: usize = 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -578,8 +580,22 @@ impl Repository {
                 crate::handoff::validate_template_fields(&s.profile_id, &s.section_id, fields)?;
             }
             total_quotes += s.source_refs.len();
-            if !ids.insert(&s.id) || s.source_refs.len() > 12 || total_quotes > max_quotes {
-                return Err(Error::Invalid("記述 ID の重複または根拠件数の上限超過です"));
+            if !ids.insert(&s.id) {
+                return Err(Error::Invalid("記述 ID が重複しています"));
+            }
+            if total_quotes > max_quotes {
+                return Err(Error::Invalid("草案全体の根拠件数が上限を超えています"));
+            }
+            // A paired UC binds both books and their field-level evidence in a single row.
+            let row_limit = if s.profile_id == "use_case" {
+                USE_CASE_SOURCE_REFS
+            } else {
+                DEFAULT_SOURCE_REFS
+            };
+            if s.source_refs.len() > row_limit {
+                return Err(Error::Invalid(
+                    "根拠はユースケース 1 件につき 20 箇所、その他の記述は 1 件につき 12 箇所までです",
+                ));
             }
             let mut sides = BTreeSet::new();
             let mut refs = BTreeSet::new();
@@ -1013,5 +1029,92 @@ impl Repository {
                 },
             )?
             .view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Import, InputFile};
+
+    #[test]
+    fn only_paired_cases_expand_citations_and_all_quotes_still_require_verification() {
+        let root = std::env::temp_dir().join(format!("genzu-refs-{}", Uuid::new_v4()));
+        let repo = Repository::open(root.clone()).unwrap();
+        let snap = repo
+            .import(
+                "p",
+                Import {
+                    files: vec![InputFile {
+                        source_set_id: "source".into(),
+                        relative_path: "Handler.java".into(),
+                        text: "a\n".repeat(21),
+                        archive_origin: None,
+                    }],
+                    excluded: Some(vec![]),
+                    vcs_origins: vec![],
+                },
+            )
+            .unwrap();
+        let limits = crate::handoff::template_schema()["sourceRefLimits"].clone();
+        assert_eq!(limits["default"], 12);
+        assert_eq!(limits["use_case"], 20);
+        let quote = |line| {
+            let id = snap.files[0].source_id.clone();
+            let e = repo
+                .evidence(
+                    "p",
+                    &snap.snapshot_id,
+                    ReadRequest {
+                        source_id: id.clone(),
+                        start_line: line,
+                        end_line: line,
+                    },
+                )
+                .unwrap();
+            SourceRef {
+                source_id: id,
+                start_line: line,
+                end_line: line,
+                evidence_id: e.evidence_id,
+                side: Side::Implementation,
+            }
+        };
+        let mut row = Statement {
+            id: "one".into(),
+            profile_id: "use_case".into(),
+            section_id: "main".into(),
+            status: Status::Observed,
+            reason: None,
+            text: "受付から保存まで".into(),
+            fields: None,
+            claim_evidence: BTreeMap::new(),
+            source_refs: (1..=20).map(quote).collect(),
+        };
+        let validate = |row: &Statement, total| {
+            repo.validate_statements_with_limits(
+                "p",
+                &snap.snapshot_id,
+                std::slice::from_ref(row),
+                1,
+                total,
+            )
+        };
+        validate(&row, 20).unwrap();
+        assert!(validate(&row, 19).is_err());
+        row.source_refs.push(quote(21));
+        assert!(validate(&row, 21).is_err());
+        row.source_refs.pop();
+        row.source_refs[19] = quote(1);
+        assert!(validate(&row, 20).is_err());
+        row.source_refs[19] = quote(20);
+        row.source_refs[19].evidence_id = "0".repeat(64);
+        assert!(validate(&row, 20).is_err());
+        row.profile_id = "implementation_map".into();
+        row.source_refs.truncate(13);
+        assert!(validate(&row, 20).is_err());
+        row.source_refs.pop();
+        validate(&row, 20).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 }

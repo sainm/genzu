@@ -203,18 +203,19 @@ export default function ProjectBook({active,caseId,runId,scope,initial,onPlan,on
     </div>}
     {plan && <>
       {plan.increment&&<p role="status">差分調査を適用済み　比較元 {plan.increment.baseRunId.slice(0,12)} · 要確認 {plan.increment.affectedFiles} ファイル · 草案に再利用 {plan.increment.reusedUnits} 単位</p>}
+      {Boolean(plan.scope?.sourceSetIds.length) && <p><strong>対象の資料群：</strong>{plan.scope!.sourceSetIds.join('、')}</p>}
+      <p><strong>作成する章：</strong>{profiles.length ? profiles.map(id=>bookNames[id] ?? id).join('、') : '該当する章を確認できません。'}</p>
+      <LocalAgentHandoff runId={runId} snapshotId={scope.snapshotId} stage={agentStage}/>
+      {plan.phase==='assembled' && <p className="pb-next"><a className="pb-review-link" href={`/?run=${encodeURIComponent(runId)}#review`}>一式の草案を開く</a></p>}
       <Investigation runId={runId} caseId={caseId} onEvidence={onEvidence} onApply={!busy&&!plan.increment&&plan.phase==='planned'?(baseRunId,baseRevision)=>void mutate(async()=>{
         const r=await fetch(actionPath+'/increment',{method:'POST',headers:{'X-Genzu-Local':'1','Content-Type':'application/json'},body:JSON.stringify({baseRunId,baseRevision})});
         if(!r.ok)throw Error('計画を更新できません。調査の開始状況と比較元の版をご確認ください。');
         return r.json();
       }):undefined}/>
-      <LocalAgentHandoff runId={runId} snapshotId={scope.snapshotId} stage={agentStage}/>
       <div className="pb-phase">
         <strong>章ごとの作成状況</strong>
         <button type="button" className="secondary" disabled={busy || refreshing} onClick={()=>setRetry(x=>x+1)}>最新の状態を取得</button>
       </div>
-      {Boolean(plan.scope?.sourceSetIds.length) && <p><strong>対象の資料群：</strong>{plan.scope!.sourceSetIds.join('、')}</p>}
-      <p><strong>作成する章：</strong>{profiles.length ? profiles.map(id=>bookNames[id] ?? id).join('、') : '該当する章を確認できません。'}</p>
       {Boolean(plan.planAdditions?.length) && <details className="pb-units">
         <summary>調査中に追加された章（{plan.planAdditions!.length} 件／計画 Rev. {plan.planRevision}）</summary>
         <ul>{plan.planAdditions!.map(addition => <li key={addition.revision}>
@@ -258,9 +259,7 @@ export default function ProjectBook({active,caseId,runId,scope,initial,onPlan,on
           })}</ul></details>}
         </li>)}</ul>
       </details>
-      {plan.phase === 'assembled'
-        ? <p className="pb-next"><strong>次：人が読み、記述と留保を照合します。</strong><br/><a className="pb-review-link" href={`/?run=${encodeURIComponent(runId)}#review`}>一式の草案を開く</a></p>
-        : <div className="pb-next">
+      {plan.phase !== 'assembled' && <div className="pb-next">
           <a href={runLink}>再開用の Run リンク</a>
           {plan.phase === 'ready_to_assemble' && <details><summary>Agent が統合前に停止した場合</summary>
             <p>提出済みの担当分と留保を一つにまとめます。AI による追加の処理は行いません。</p>

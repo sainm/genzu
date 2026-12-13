@@ -36,7 +36,13 @@ async function main() {
     assert.equal(await page.locator('.logo img').evaluate(img=>img.naturalWidth>0),true);
     assert.equal(await page.locator('link[rel=icon]').count(),1);
     assert.equal(await page.locator('[role=tab] svg').count(),3);
+    const steps=page.getByRole('list',{name:'設計書の作成手順'});
+    assert.equal(await steps.getByRole('listitem').count(),3);
+    assert.equal(await steps.getByRole('link').count(),0);
     await capture('intake');
+    await page.getByRole('tab',{name:'フォルダー・ファイル'}).press('ArrowRight');
+    await page.getByRole('tab',{name:'リポジトリ URL',selected:true}).waitFor();
+    await page.getByRole('tab',{name:'リポジトリ URL'}).press('Home');
     await page.getByRole('tab',{name:'フォルダー・ファイル'}).click();
     const file=(name,text)=>({name,mimeType:'text/plain',buffer:Buffer.from(text)});
     const source=file('OrderMapper.java','package app;\n@Mapper public interface OrderMapper { Order load(long id); }');
@@ -53,6 +59,16 @@ async function main() {
     await page.getByRole('button',{name:'固定版として保存'}).click();
     await page.getByText('MyBatis',{exact:true}).waitFor();
     await page.getByText('JPA／Spring Data JPA',{exact:true}).waitFor();
+    const recommendation=page.getByRole('region',{name:'推奨の設計書と作成範囲'});
+    assert.match(await recommendation.innerText(),/業務仕様書/);
+    assert.match(await recommendation.innerText(),/システム詳細設計書/);
+    assert.match(await recommendation.innerText(),/データ設計・テーブル定義/);
+    assert(!((await recommendation.innerText()).includes('バッチ処理設計')));
+    const start=await recommendation.getByRole('button',{name:'設計書一式の作成を始める'}).boundingBox();
+    assert(start && start.y+start.height < desktop.height,'start action should be above long module lists');
+    await capture('book-recommendation');
+    await recommendation.getByRole('button',{name:/採用理由・判定待ち/}).press('Enter');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'rs-reasons');
     await page.getByLabel('案件名（任意）',{exact:true}).fill('受注管理');
     await page.getByRole('button',{name:'設計書一式の作成を始める'}).click();
     await page.waitForURL(/run=.*#book/);
@@ -83,12 +99,50 @@ async function main() {
         assert(scroll<=width,await page.title()+' overflow '+width+' / '+scroll);
       }
     }
-    // A declaration on the second page must be reachable from page one by search.
     const post=async (pathname,body)=>{
       const res=await fetch(url+api+pathname,{method:'POST',headers,body:JSON.stringify(body)});
       assert(res.ok,await res.clone().text());
       return res.json();
     };
+    // Interrupt only generation. Snapshot, Run, frozen selection and recovery use the real API.
+    const sources=await post('/snapshots',{files:[
+      {sourceSetId:'orders',relativePath:'Order.java',text:'class Order {}'},
+      {sourceSetId:'orders',relativePath:'rules.md',text:'注文条件'},
+      {sourceSetId:'other',relativePath:'Audit.java',text:'class Audit {}'}
+    ],excluded:[]});
+    await page.goto(url+'/?snapshot='+sources.snapshotId+'#profile');
+    await page.getByText('資料群を絞る（指定なしは全体）').click();
+    await page.getByRole('checkbox',{name:'orders',exact:true}).check();
+    await page.getByText(/業務資料の指定（任意）/).click();
+    await page.getByRole('checkbox',{name:/rules.md/}).check();
+    let intercepted=0, runPosts=0;
+    page.on('request',req=>{
+      if(req.method()==='POST' && new URL(req.url()).pathname===api+'/runs')runPosts++;
+    });
+    await page.route('**/runs/*/generation',route=>{
+      if(route.request().method()==='POST' && ++intercepted===1)
+        return route.fulfill({status:503,json:{message:'一時停止'}});
+      return route.continue();
+    });
+    await recommendation.getByRole('button',{name:'設計書一式の作成を始める'}).click();
+    await page.getByRole('alert').filter({hasText:'一時停止'}).waitFor();
+    const frozenId=new URL(page.url()).searchParams.get('run');
+    assert(frozenId,'reload must retain an already created Run');
+    await page.reload();
+    const retry=recommendation.getByRole('button',{name:'同じ Run で一式作成を再試行'});
+    await retry.waitFor();
+    assert.match(await recommendation.locator('.start-scope').innerText(),/選択した資料群：orders[\s\S]*対象 2 件 · 業務資料の指定 1 件/);
+    await retry.press('Enter');
+    await page.waitForURL(/run=.*#book/);
+    assert.equal(new URL(page.url()).searchParams.get('run'),frozenId);
+    await page.locator('#book').getByText('対象の資料群：orders',{exact:true}).waitFor();
+    assert.equal(intercepted,2);
+    assert.equal(runPosts,1,'a retry must never create another Run');
+    await page.goto(url+'/?run='+frozenId+'#profile');
+    await page.reload();
+    await recommendation.getByText(/この Run は一部の資料群に限定/).waitFor();
+    assert.equal(await retry.count(),0);
+    // A declaration on the second page must be reachable from page one by search.
     const batch=await post('/snapshots',{files:[{sourceSetId:'app',relativePath:'all.sql',
       text:Array.from({length:650},(_,i)=>'CREATE TABLE ledger_'+i+' (id int);').join('\n')}]});
     const large=await post('/runs',{snapshotId:batch.snapshotId,target:'仕訳帳',idempotencyKey:'bulk-browser'});
@@ -106,7 +160,7 @@ async function main() {
     await section.getByText('ledger_649',{exact:true}).waitFor();
     assert.equal(await section.locator('tbody tr').count(),1);
     assert.deepEqual(errors,[]);
-    console.log('Passed: import preview, duplicate, named case, MyBatis and JPA evidence, 11 workspaces and 3 widths.');
+    console.log('Passed: import preview, duplicate, named case, filtered Run reload/retry, MyBatis and JPA evidence, 11 workspaces and 3 widths.');
   } finally {
     await browser?.close();
     if (server && server.exitCode === null && server.signalCode === null) {
