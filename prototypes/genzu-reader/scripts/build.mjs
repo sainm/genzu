@@ -1,0 +1,8 @@
+import {readFile,writeFile,mkdir} from 'node:fs/promises';
+import vm from 'node:vm';
+const routes={'/':['index.html','text/html; charset=utf-8'],'/studio.css':['studio.css','text/css; charset=utf-8'],'/ai.css':['ai.css','text/css; charset=utf-8'],'/mark.svg':['mark.svg','image/svg+xml'],'/studio.js':['studio.js','text/javascript; charset=utf-8'],'/ai.js':['ai.js','text/javascript; charset=utf-8'],'/xlsx-input.js':['xlsx-input.js','text/javascript; charset=utf-8'],'/reference-input.js':['reference-input.js','text/javascript; charset=utf-8'],'/template-input.js':['template-input.js','text/javascript; charset=utf-8'],'/workbench.css':['workbench.css','text/css; charset=utf-8'],'/spec-home.css':['spec-home.css','text/css; charset=utf-8'],'/spec-home.js':['spec-home.js','text/javascript; charset=utf-8'],'/edition.css':['edition.css','text/css; charset=utf-8'],'/paper.css':['paper.css','text/css; charset=utf-8'],'/excerpts.js':['excerpts.js','text/javascript; charset=utf-8'],'/flow.css':['flow.css','text/css; charset=utf-8'],'/flow.js':['flow.js','text/javascript; charset=utf-8'],'/xlsx.js':['xlsx.js','text/javascript; charset=utf-8'],'/data.js':['data.js','text/javascript; charset=utf-8']};
+const assets={};for(const [url,[f,t]] of Object.entries(routes))assets[url]=[t,await readFile('dist/'+f,'utf8')];
+const sample=vm.runInNewContext(assets['/data.js'][1]+'\n;({ROOT,BOOK,EVIDENCE})');
+const code=await readFile('worker/index.mjs','utf8');
+await mkdir('dist/server',{recursive:true});
+await writeFile('dist/server/index.js','const ASSETS='+JSON.stringify(assets)+';\nconst SAMPLE='+JSON.stringify(sample)+';\n'+code);

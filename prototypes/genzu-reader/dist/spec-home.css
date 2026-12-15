@@ -1,0 +1,196 @@
+/* Product workbench landing. Unlike document previews, this is the application UI. */
+.spec-home {
+  --spec-text:#141925;
+  --spec-sub:#4d596c;
+  --spec-rule:#dbe1ec;
+  --spec-panel:#131b2b;
+  --spec-border:#3e506f;
+  --spec-panel-text:#f6f8fe;
+  --spec-panel-sub:#c0cde1;
+  --spec-blue:#9dbdff;
+  max-width:1230px;
+  margin-inline:auto;
+  color:var(--spec-text);
+}
+.spec-home__desk {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(19.5rem,.93fr);
+  align-items:center;
+  gap:clamp(22px,4.2vw,66px);
+  padding:clamp(15px,2.4vw,34px) 0 clamp(19px,2.8vw,37px);
+}
+.spec-home__entry { min-width:0 }
+#spec-home-title {
+  margin:0;
+  color:var(--spec-text);
+  font:760 clamp(2rem,3.25vw,3.9rem)/1.18 var(--body);
+  letter-spacing:-.055em;
+  word-break:keep-all;
+  overflow-wrap:anywhere;
+}
+.spec-home__entry>p {
+  max-width:39ch;
+  margin:16px 0 0;
+  color:var(--spec-sub);
+  font-size:clamp(.93rem,1.25vw,1.06rem);
+  line-height:1.75;
+}
+.spec-home__actions {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px 10px;
+  margin:24px 0 19px;
+}
+.spec-home__actions .spec-home__primary,.spec-home__actions .spec-home__sample {
+  min-height:46px;
+  border-radius:6px;
+  padding-inline:14px;
+  font-size:.95rem;
+}
+.spec-home__actions .spec-home__primary { gap:13px; padding-inline:17px 14px }
+.spec-home__primary svg { width:18px; height:18px }
+.spec-home__facts {
+  display:grid;
+  grid-template-columns:minmax(0,max-content);
+  gap:5px;
+  margin:0;
+  color:var(--spec-sub);
+  font-size:.835rem;
+}
+.spec-home__facts div { display:grid; grid-template-columns:minmax(4.7em,auto) minmax(0,1fr); gap:7px }
+.spec-home__facts dt { font-weight:710; color:var(--spec-text); white-space:nowrap }
+.spec-home__facts dd { margin:0; min-width:0 }
+.spec-home__entry .spec-home__disclaimer {
+  margin-top:12px;
+  color:var(--spec-sub);
+  font-size:.75rem;
+  max-width:43ch;
+}
+.spec-home__panel {
+  min-width:0;
+  align-self:stretch;
+  border-radius:10px;
+  color:var(--spec-panel-text);
+  background:var(--spec-panel);
+  border:1px solid #19263f;
+  padding:16px clamp(13px,1.75vw,24px) 18px;
+  box-shadow:0 8px 28px #111b331a;
+}
+.spec-home__panel-head {
+  display:flex;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:3px 8px;
+  padding-bottom:11px;
+}
+.spec-home__panel-head div { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 10px }
+.spec-home__panel-head span { color:var(--spec-panel-sub); font-size:.76rem }
+.spec-home__panel-head strong { color:var(--spec-panel-text); font-weight:710; font-size:.98rem }
+.spec-home__panel-head code { color:var(--spec-panel-sub); font:.75rem/1.3 var(--mono) }
+.spec-home__tabs {
+  display:flex;
+  align-items:center;
+  gap:4px;
+  margin:0 0 13px;
+  padding:3px;
+  background:#202c43;
+  border-radius:5px;
+}
+.spec-home__tabs button {
+  flex:1;
+  min-width:0;
+  min-height:33px;
+  padding:4px 5px;
+  border:1px solid transparent;
+  background:transparent;
+  border-radius:4px;
+  color:var(--spec-panel-sub);
+  font-size:.82rem;
+  font-weight:650;
+}
+.spec-home__tabs button:hover { color:#fff; background:#293a57 }
+.spec-home__tabs [aria-selected=true] { color:#fff; background:#2a416c; border-color:#a2beff65 }
+.spec-home__panel button:focus-visible,.spec-home__trace:focus-visible {
+  outline:2px solid #bbd0ff;
+  outline-offset:2px;
+  box-shadow:none;
+}
+.spec-home__trace h3 {
+  color:var(--spec-panel-text);
+  font:725 1.03rem/1.4 var(--body);
+  margin:0;
+}
+.spec-home__trace p {
+  color:var(--spec-panel-sub);
+  margin:4px 0 11px;
+  font-size:.8rem;
+  line-height:1.55;
+}
+.spec-home__trace ol { list-style:none; display:grid; gap:8px; padding:0; margin:0 }
+.spec-home__node { min-width:0; position:relative }
+.spec-home__node:not(:last-child)::after {
+  content:"";
+  position:absolute;
+  height:8px;
+  width:1px;
+  background:#819bc6;
+  left:28px;
+  top:100%;
+  pointer-events:none;
+}
+.spec-home__source {
+  width:100%;
+  display:grid;
+  grid-template-columns:minmax(2.45em,auto) minmax(0,1fr) 15px;
+  gap:8px;
+  align-items:center;
+  padding:5px 8px;
+  text-align:left;
+  color:var(--spec-panel-text);
+  background:#182338;
+  border:1px solid var(--spec-border);
+  border-radius:5px;
+}
+.spec-home__source:hover { background:#203354; border-color:var(--spec-blue) }
+.spec-home__source svg { width:15px; height:15px; color:var(--spec-blue) }
+.spec-home__kind {
+  color:var(--spec-blue);
+  text-align:center;
+  font-size:.72rem;
+  font-weight:760;
+  white-space:nowrap;
+}
+.spec-home__node-detail { min-width:0; padding-inline-start:8px; border-left:1px solid var(--spec-border) }
+.spec-home__node-detail b,.spec-home__node-detail code { display:block; overflow-wrap:anywhere }
+.spec-home__node-detail b { color:var(--spec-panel-text); font-size:.83rem; font-weight:650; line-height:1.45 }
+.spec-home__node-detail code { color:var(--spec-panel-sub); font:.69rem/1.45 var(--mono) }
+.spec-home__outputs {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+  border-block:1px solid var(--spec-rule);
+}
+.spec-home__outputs section { padding:11px 12px 12px 0 }
+.spec-home__outputs section+section { border-left:1px solid var(--spec-rule); padding-left:15px }
+.spec-home__outputs h3 { font-size:.9rem; margin:0; font-weight:710 }
+.spec-home__outputs p { font-size:.81rem; color:var(--spec-sub); margin:2px 0 0; line-height:1.45 }
+@media(max-width:930px) {
+  .spec-home__desk { grid-template-columns:minmax(0,1fr) minmax(17rem,.97fr); gap:21px }
+  .spec-home__panel { padding-inline:12px }
+}
+@media(max-width:770px) {
+  .spec-home__desk { grid-template-columns:minmax(0,1fr); gap:19px }
+  .spec-home__entry>p { max-width:54ch; margin-top:10px }
+  #spec-home-title { font-size:clamp(1.9rem,5vw,3.4rem) }
+  #spec-home-title br { display:none }
+  .spec-home__actions { margin:15px 0 13px }
+}
+@media(max-width:480px) {
+  .spec-home__desk { padding-top:8px }
+  #spec-home-title br { display:initial }
+  .spec-home__actions .spec-home__primary,.spec-home__actions .spec-home__sample { flex:1 0 auto }
+  .spec-home__outputs { grid-template-columns:minmax(0,1fr) }
+  .spec-home__outputs section+section { padding-left:0; border-left:0; border-top:1px solid var(--spec-rule) }
+}
+.spec-home__node-detail small{font-size:.73rem;color:#a9bbdd;display:block;margin-top:2px}.spec-home__source:not(button){cursor:default}.spec-home__source:not(button):hover{transform:none}
